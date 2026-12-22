@@ -15,6 +15,7 @@ path = "src/lib.rs"
 
 [dependencies]
 nexus-spirv = { path = "../../shared/nexus-spirv" }
+nexus-virgl = { path = "../../shared/nexus-virgl" }
 
 [[bin]]
 name = "guest-posix"
@@ -55,3 +56,9 @@ path = "src/bin/wlclient.rs"
 [[bin]]
 name = "guest-shader"
 path = "src/bin/shader.rs"
+
+# And one that draws on the host's GPU through `/dev/dri/renderD128`. The stream
+# encoder is a Nexus crate too; the interface it is sent through is Linux's.
+[[bin]]
+name = "guest-gpu"
+path = "src/bin/gpu.rs"

@@ -1731,8 +1731,9 @@ static NEXT_RESOURCE: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 /// The most resources one context may hold.
 const MAX_RESOURCES: usize = 256;
 
-/// The longest command stream one submission may carry.
-pub const MAX_STREAM: usize = 256 * 1024;
+/// The longest command stream one submission may carry. Mesa fills a buffer of
+/// 256 KiB and then adds to it before it submits.
+pub const MAX_STREAM: usize = 512 * 1024;
 
 /// The largest side of a texture a program may ask for.
 const MAX_SIDE: u32 = 8192;
@@ -1772,12 +1773,18 @@ struct Resource3d {
     backing: Option<alloc::sync::Arc<crate::ipc::MemoryObject>>,
 }
 
-/// What a context that went away left behind, for whoever next holds the
+/// What something that went away left behind, for whoever next holds the
 /// gate: a handle can be dropped while a lock is held, and the gate is not
 /// something to wait for there.
-struct Leftover {
-    context: u32,
-    resources: alloc::vec::Vec<Resource3d>,
+enum Leftover {
+    /// A context, and the resources only it had.
+    Context(u32, alloc::vec::Vec<Resource3d>),
+    /// A resource that was not any one context's, and the memory behind it --
+    /// never looked at, only kept until the host has been told to let go.
+    Resource(
+        u32,
+        #[expect(dead_code)] alloc::sync::Arc<crate::ipc::MemoryObject>,
+    ),
 }
 
 static LEFTOVERS: IrqSpinLock<alloc::vec::Vec<Leftover>> = IrqSpinLock::new(alloc::vec::Vec::new());
@@ -1826,18 +1833,25 @@ fn clear_leftovers(gpu: &mut Gpu) {
         let Some(leftover) = next else {
             return;
         };
-        for resource in &leftover.resources {
-            // SAFETY: the caller holds the gate for this device.
-            unsafe { destroy_resource(gpu, leftover.context, resource) };
-        }
-        let destroy = header_in(command::CTX_DESTROY, leftover.context);
-        // SAFETY: as above.
-        if unsafe { expect_ok(gpu, &destroy, "destroying a program's 3D context") } {
-            kprintln!(
-                "[gpu ] destroyed 3D context {} and the {} resource(s) in it",
-                leftover.context,
-                leftover.resources.len()
-            );
+        match &leftover {
+            Leftover::Context(context, resources) => {
+                for resource in resources {
+                    // SAFETY: the caller holds the gate for this device.
+                    unsafe { destroy_resource(gpu, *context, resource) };
+                }
+                let destroy = header_in(command::CTX_DESTROY, *context);
+                // SAFETY: as above.
+                if unsafe { expect_ok(gpu, &destroy, "destroying a program's 3D context") } {
+                    kprintln!(
+                        "[gpu ] destroyed 3D context {context} and the {} resource(s) in it",
+                        resources.len()
+                    );
+                }
+            }
+            Leftover::Resource(id, _) => {
+                // SAFETY: as above.
+                unsafe { release_resource(gpu, *id, true) };
+            }
         }
         // The backing pages go here, after the host has let go of them.
         drop(leftover);
@@ -1854,14 +1868,25 @@ unsafe fn destroy_resource(gpu: &mut Gpu, context: u32, resource: &Resource3d) {
     words(&mut detach, &[resource.id, 0]);
     // SAFETY: upheld by the caller.
     unsafe { expect_ok(gpu, &detach, "detaching a resource from a 3D context") };
-    if resource.backing.is_some() {
+    // SAFETY: upheld by the caller.
+    unsafe { release_resource(gpu, resource.id, resource.backing.is_some()) };
+}
+
+/// Take a resource that is on no context out of the host, and its memory back
+/// first if it has any.
+///
+/// # Safety
+///
+/// The caller must hold the device's gate.
+unsafe fn release_resource(gpu: &mut Gpu, resource: u32, backed: bool) {
+    if backed {
         let mut detach = header(command::RESOURCE_DETACH_BACKING);
-        words(&mut detach, &[resource.id, 0]);
+        words(&mut detach, &[resource, 0]);
         // SAFETY: upheld by the caller.
         unsafe { expect_ok(gpu, &detach, "taking a resource's memory back") };
     }
     let mut unref = header(command::RESOURCE_UNREF);
-    words(&mut unref, &[resource.id, 0]);
+    words(&mut unref, &[resource, 0]);
     // SAFETY: upheld by the caller.
     unsafe { expect_ok(gpu, &unref, "releasing a 3D resource") };
 }
@@ -2119,13 +2144,223 @@ impl Context3d {
 impl Drop for Context3d {
     fn drop(&mut self) {
         let resources = core::mem::take(&mut *self.resources.lock());
-        LEFTOVERS.lock().push(Leftover {
-            context: self.id,
-            resources,
-        });
+        LEFTOVERS.lock().push(Leftover::Context(self.id, resources));
         // Torn down now if the device is free, and by the next caller if not.
         with_render(false, |_| ());
     }
+}
+
+/// Everything the host is told about a resource when it is made.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    pub target: u32,
+    pub format: u32,
+    pub bind: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub layers: u32,
+    pub last_level: u32,
+    pub samples: u32,
+    pub flags: u32,
+}
+
+/// A piece of a resource: of one level of it, in three dimensions.
+#[derive(Clone, Copy, Debug)]
+pub struct Piece {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub level: u32,
+}
+
+/// A resource that belongs to no one context: any number may draw to it and
+/// read from it, and it lasts until the last holder lets go.
+///
+/// Unlike [`Context3d::create`], the shape is not looked at here. It is Mesa's
+/// to choose, from more formats and layouts than this driver knows the sizes
+/// of, and nothing on this side depends on it: the host checks every shape
+/// against what its GPU can do, and every transfer against the list of pages it
+/// was given -- which is this resource's memory and nothing else. A program
+/// that asks for nonsense gets an error, a copy that did not happen (QEMU does
+/// not pass on that its renderer refused one), or its own memory scribbled on.
+pub struct Shared3d {
+    id: u32,
+    memory: alloc::sync::Arc<crate::ipc::MemoryObject>,
+}
+
+impl Shared3d {
+    /// Make one, with `memory` behind all of it.
+    pub fn create(
+        shape: &Shape,
+        memory: alloc::sync::Arc<crate::ipc::MemoryObject>,
+    ) -> Result<alloc::sync::Arc<Self>, Refusal> {
+        let id = NEXT_RESOURCE.fetch_add(1, Ordering::Relaxed);
+        let made = with_render(true, |gpu| {
+            let mut create = header(command::RESOURCE_CREATE_3D);
+            words(
+                &mut create,
+                &[
+                    id,
+                    shape.target,
+                    shape.format,
+                    shape.bind,
+                    shape.width,
+                    shape.height,
+                    shape.depth,
+                    shape.layers,
+                    shape.last_level,
+                    shape.samples,
+                    shape.flags,
+                    0,
+                ],
+            );
+            // SAFETY: `with_render` holds the gate.
+            if !unsafe { expect_ok(gpu, &create, "creating a shared 3D resource") } {
+                return false;
+            }
+            // SAFETY: as above, and the memory is kept for as long as the
+            // resource is.
+            if unsafe { attach_memory(gpu, id, &memory, memory.size() as u64) } {
+                return true;
+            }
+            // SAFETY: as above.
+            unsafe { release_resource(gpu, id, false) };
+            false
+        })
+        .ok_or(Refusal::NoDevice)?;
+        if made {
+            Ok(alloc::sync::Arc::new(Self { id, memory }))
+        } else {
+            Err(Refusal::Host)
+        }
+    }
+
+    /// The number command streams name it by.
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The memory behind it.
+    #[must_use]
+    pub fn memory(&self) -> &alloc::sync::Arc<crate::ipc::MemoryObject> {
+        &self.memory
+    }
+}
+
+impl Drop for Shared3d {
+    fn drop(&mut self) {
+        LEFTOVERS.lock().push(Leftover::Resource(
+            self.id,
+            alloc::sync::Arc::clone(&self.memory),
+        ));
+        with_render(false, |_| ());
+    }
+}
+
+impl Context3d {
+    /// Let this context's command streams name `resource`, or stop letting it.
+    pub fn attach(&self, resource: &Shared3d, on: bool) -> Result<(), Refusal> {
+        let kind = if on {
+            command::CTX_ATTACH_RESOURCE
+        } else {
+            command::CTX_DETACH_RESOURCE
+        };
+        let mut request = header_in(kind, self.id);
+        words(&mut request, &[resource.id, 0]);
+        // SAFETY: `with_render` holds the gate.
+        let done = with_render(true, |gpu| unsafe {
+            expect_ok(gpu, &request, "a context's use of a shared resource")
+        })
+        .ok_or(Refusal::NoDevice)?;
+        if done {
+            Ok(())
+        } else {
+            Err(Refusal::Host)
+        }
+    }
+
+    /// Copy `piece` of a shared resource to the host or from it, `offset` bytes
+    /// into the memory behind it.
+    pub fn transfer_shared(
+        &self,
+        resource: &Shared3d,
+        piece: &Piece,
+        offset: u64,
+        to_host: bool,
+    ) -> Result<(), Refusal> {
+        let kind = if to_host {
+            command::TRANSFER_TO_HOST_3D
+        } else {
+            command::TRANSFER_FROM_HOST_3D
+        };
+        let mut transfer = header_in(kind, self.id);
+        words(
+            &mut transfer,
+            &[
+                piece.x,
+                piece.y,
+                piece.z,
+                piece.width,
+                piece.height,
+                piece.depth,
+            ],
+        );
+        transfer.extend_from_slice(&offset.to_le_bytes());
+        // The strides are zero: rows and layers follow one another.
+        words(&mut transfer, &[resource.id, piece.level, 0, 0]);
+        // SAFETY: `with_render` holds the gate, and the host keeps every copy
+        // inside the pages it was given for this resource.
+        let done = with_render(true, |gpu| unsafe {
+            expect_ok(gpu, &transfer, "a transfer of a shared resource")
+        })
+        .ok_or(Refusal::NoDevice)?;
+        if done {
+            Ok(())
+        } else {
+            Err(Refusal::Host)
+        }
+    }
+}
+
+/// One of the host's descriptions of what its renderer can do, as bytes for
+/// whoever writes command streams. `None` if there is no such set or version.
+#[must_use]
+pub fn capability_set(set: u32, version: u32) -> Option<alloc::vec::Vec<u8>> {
+    with_render(true, |gpu| {
+        for index in 0..4u32 {
+            let mut request = header(command::GET_CAPSET_INFO);
+            words(&mut request, &[index, 0]);
+            let mut reply = [0u8; 40];
+            // SAFETY: `with_render` holds the gate.
+            if unsafe { ask(gpu, &request, &mut reply) } != Some(answer::OK_CAPSET_INFO) {
+                return None;
+            }
+            let word = |at: usize| {
+                u32::from_le_bytes([reply[at], reply[at + 1], reply[at + 2], reply[at + 3]])
+            };
+            let (id, newest, size) = (word(24), word(28), word(32) as usize);
+            if id != set {
+                continue;
+            }
+            if version > newest || size == 0 || size + HEADER > 2048 {
+                return None;
+            }
+            let mut request = header(command::GET_CAPSET);
+            words(&mut request, &[set, version]);
+            let mut reply = alloc::vec![0u8; size + HEADER];
+            // SAFETY: as above.
+            if unsafe { ask(gpu, &request, &mut reply) } != Some(answer::OK_CAPSET) {
+                return None;
+            }
+            return Some(reply.split_off(HEADER));
+        }
+        None
+    })?
 }
 
 /// Give the host the pages of `memory` as a resource's backing, `needed` bytes

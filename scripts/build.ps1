@@ -436,6 +436,7 @@ $GuestPrograms = @(
     @{ Name = 'wlsrv'; File = 'guest-wlserver' },
     @{ Name = 'wlcli'; File = 'guest-wlclient' },
     @{ Name = 'shader'; File = 'guest-shader' },
+    @{ Name = 'gpu'; File = 'guest-gpu' },
     # And the one that asks the machine which calls it does not have.
     @{ Name = 'probe'; File = 'nexus-probe' },
     # And the one that moves a file and looks at where it went.
@@ -517,6 +518,7 @@ BIN/GSIGNALS.LX /usr/bin/signals
 BIN/GEXEC.LX    /usr/bin/exec
 BIN/GEXECED.LX  /usr/bin/execed
 BIN/GNET.LX     /usr/bin/net
+BIN/GGPU.LX     /usr/bin/gpu
 BIN/GWLSRV.LX   /usr/bin/wayland-server
 BIN/GWLCLI.LX   /usr/bin/wayland-client
 BIN/GSHADER.LX  /usr/bin/shader

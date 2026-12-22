@@ -723,6 +723,15 @@ fn run_a_linux_program() {
         "a Linux server and client over a socket",
     );
 
+    // The host's GPU, through the interface Linux's own driver for it has: the
+    // program opens `/dev/dri/renderD128`, draws a triangle and reads the
+    // pixels out of memory it mapped. A machine with no 3D device has no such
+    // file, and the program says that and is content.
+    run_one(
+        b"linux:/usr/bin/gpu",
+        "a Linux program that asked for the GPU",
+    );
+
     // A fourth, about threads. It makes one with `clone`, blocks on a futex
     // until the new thread writes the word it is waiting on, and then checks a
     // second value that thread left in memory they share -- because a futex

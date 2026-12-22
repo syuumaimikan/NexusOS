@@ -252,7 +252,8 @@ function Assert-DiskSize {
     if ($got -ne $want) {
         throw ("$(Split-Path -Leaf $Image) is $([math]::Round($got / 1MB)) MiB and the build " +
             "makes $([math]::Round($want / 1MB)) MiB. Something rebuilt it without asking " +
-            'Get-NexusDiskSizes. Preserve it as a backup before explicitly creating a matching image.')
+            'Get-NexusDiskSizes, or it was built with NEXUS_DISK_MIB set and this shell has not set ' +
+            'it. Preserve it as a backup before explicitly creating a matching image.')
     }
 }
 

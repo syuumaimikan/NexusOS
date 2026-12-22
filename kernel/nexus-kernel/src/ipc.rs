@@ -355,7 +355,13 @@ impl MemoryObject {
     /// still holding another process's data would be a way of reading memory
     /// nobody granted.
     pub fn new(size: usize) -> Option<Arc<Self>> {
-        if size == 0 || size > MAX_MEMORY_OBJECT {
+        Self::up_to(size, MAX_MEMORY_OBJECT)
+    }
+
+    /// [`MemoryObject::new`] for a caller with a limit of its own, which has to
+    /// be one a program cannot multiply into all of memory.
+    pub fn up_to(size: usize, limit: usize) -> Option<Arc<Self>> {
+        if size == 0 || size > limit {
             return None;
         }
         let pages = size.div_ceil(PAGE_SIZE);

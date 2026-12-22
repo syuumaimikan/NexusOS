@@ -24,11 +24,21 @@
     something. And the last check is outside the machine altogether: what the
     program wrote has to be findable in the host's copy of the disk.
 
+    One program asks for the GPU through /dev/dri/renderD128, the way Mesa
+    does. Without -Gpu3D the machine has no such file and the program has to say
+    so; with it, the program draws on the host's GPU through virgl and compares
+    the pixels it reads back.
+
 .PARAMETER Timeout
     How long to wait for the boot, in seconds.
+
+.PARAMETER Gpu3D
+    Give the machine the paravirtual 3D device, and require a Linux program to
+    draw with it. This is QEMU's virgl on the host's OpenGL, not a native driver
+    for the host's graphics card.
 #>
 [CmdletBinding()]
-param([int]$Timeout = 300, [switch]$Fresh)
+param([int]$Timeout = 300, [switch]$Fresh, [switch]$Gpu3D)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -62,7 +72,7 @@ Copy-Item (Join-Path $QemuDir 'share\edk2-i386-vars.fd') $FirmwareVars -Force
 if (Test-Path $Log) { Remove-Item $Log -Force }
 
 $QemuArgs = Get-NexusQemuArgs -BuildDir $MachineDir -EspDir $EspDir `
-    -FirmwareCode $FirmwareCode -FirmwareVars $FirmwareVars -SerialLog $Log -Headless
+    -FirmwareCode $FirmwareCode -FirmwareVars $FirmwareVars -SerialLog $Log -Headless -Gpu3D:$Gpu3D
 
 Write-Host '==> Booting NexusOS' -ForegroundColor Cyan
 $process = Start-Process -FilePath $QemuExe.Source -ArgumentList $QemuArgs -PassThru -NoNewWindow
@@ -143,8 +153,18 @@ foreach ($expected in @(
         'init: a Linux program with two threads ran and exited through the translation',
         'needs /lib/ld-nexus-x86-64.so.1: 794 bytes loaded at 0x7f0000000000',
         'loaded from /usr/bin/dyn: 441 bytes, entry 0x7f0000000078, 1 segments at 0x555555554000',
-        'init: a dynamically linked Linux program ran and exited through the translation'
-    )) {
+        'init: a dynamically linked Linux program ran and exited through the translation',
+        # The host's GPU through the interface Linux's own driver has, or a
+        # machine that says it has none. Never a node that is there and fails.
+        'init: a Linux program that asked for the GPU ran and exited through the translation'
+    ) + $(if ($Gpu3D) {
+        @(
+            'guest: drew a triangle on the GPU through /dev/dri and read it back',
+            'guest: shared a texture between two contexts, and was refused what it should be'
+        )
+    } else {
+        @('guest: there is no GPU for programs on this machine')
+    })) {
     $checks++
     if ($output.Contains($expected)) {
         Write-Host "    ok   $expected" -ForegroundColor DarkGray
@@ -270,6 +290,36 @@ $dynamicReasons = @{
     193 = 'the server read the wrong thing through the passed descriptor'
     194 = 'the server never accepted the connection'
     195 = 'poll did not report the listening socket as ready'
+    300 = 'the render node is there and would not open'
+    301 = 'DRM_IOCTL_VERSION, or the driver is not virtio_gpu'
+    302 = 'GETPARAM said there is no 3D'
+    303 = 'GET_CAPS'
+    304 = 'making the texture to draw into'
+    305 = 'making the vertex buffer'
+    306 = 'mapping a GPU buffer'
+    307 = 'copying the vertices to the host'
+    308 = 'the command stream'
+    309 = 'copying the pixels back'
+    310 = 'the pixels are not the triangle'
+    311 = 'making a descriptor for the texture'
+    312 = 'a mapping of that descriptor is not the same memory'
+    313 = 'the descriptor came back under a different handle'
+    314 = 'another open node could not use the texture'
+    315 = 'something that should have been refused was not'
+    316 = 'closing a GPU buffer or node'
+    317 = '/dev/dri does not list the node'
+}
+$stoppedGpu = [regex]::Match(
+    $output, 'a Linux program that asked for the GPU exited with status (\d+)')
+if ($stoppedGpu.Success) {
+    $status = [int]$stoppedGpu.Groups[1].Value
+    $why = if ($dynamicReasons.ContainsKey($status)) {
+        $dynamicReasons[$status]
+    } else {
+        "status $status, which no step claims"
+    }
+    $failures += "the GPU program stopped at: $why (status $status)"
+    Write-Host "    FAIL the GPU program stopped at $why" -ForegroundColor Red
 }
 $stopped32 = [regex]::Match(
     $output, 'a Linux program built for i386 exited with status (\d+)')
@@ -367,7 +417,8 @@ if ($stopped.Success) {
 # And the check from outside: the file it wrote is in the host's image. A layer
 # that accepted every byte and kept none passes everything above.
 $checks++
-$image = Join-Path $BuildDir 'nexus-disk.img'
+# The disk this run booted, which is its own copy.
+$image = Join-Path $MachineDir 'nexus-disk.img'
 $needle = [System.Text.Encoding]::ASCII.GetBytes('a linux program wrote a file and read it back')
 $found = $false
 $stream = [System.IO.File]::OpenRead($image)

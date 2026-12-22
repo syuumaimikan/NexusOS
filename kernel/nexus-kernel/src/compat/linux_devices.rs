@@ -44,7 +44,7 @@ const MAX_TRANSFER: u64 = 64 * 1024;
 
 /// Every driver there is. **Adding a device to Linux programs is adding a line
 /// here.**
-static DRIVERS: &[&dyn Driver] = &[&Plain];
+static DRIVERS: &[&dyn Driver] = &[&Plain, &super::linux_drm::RenderNode];
 
 /// The numbers a program recognises a device by, and who may use it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,13 +132,14 @@ pub(crate) trait Device: Send + Sync {
     /// Tell `set` when [`Device::ready`] may have changed. A device that is
     /// always ready has nothing to say.
     fn watch(&self, _set: Weak<WaitSet>) {}
+
+    /// Itself, for a driver handed a descriptor that may be one of its own.
+    fn any(&self) -> Option<&dyn core::any::Any> {
+        None
+    }
 }
 
 /// One `ioctl`, and the memory of the program that made it.
-///
-/// Some of this waits for a device that has something to be asked: the plain
-/// ones below answer nothing.
-#[allow(dead_code)]
 pub(crate) struct Call<'a> {
     process: &'a Process,
     /// The low thirty-two bits, which is all of a request there is.
@@ -146,7 +147,6 @@ pub(crate) struct Call<'a> {
     pub argument: u64,
 }
 
-#[allow(dead_code)]
 impl Call<'_> {
     /// Whether the caller is an i386 program. The numbers are the same for both
     /// and a structure with a pointer or a `long` in it is not.
@@ -315,6 +315,39 @@ impl Open {
             }
             What::Device { .. } => None,
         }
+    }
+}
+
+/// A new descriptor for the calling program, of a device that has no name.
+pub(super) fn hand_out(
+    device: Box<dyn Device>,
+    identity: Identity,
+    writable: bool,
+    close_on_exec: bool,
+) -> Result<u64, u64> {
+    let process = crate::sched::current_process().ok_or(error::EBADF)?;
+    let mut rights = Rights::READ | Rights::CLOSE | Rights::TRANSFER;
+    if writable {
+        rights = rights | Rights::WRITE;
+    }
+    let descriptor = u64::from(process.handles.insert(
+        Object::Device(Arc::new(Open {
+            what: What::Device { device, identity },
+            nonblocking: AtomicBool::new(false),
+        })),
+        rights,
+    ));
+    super::linux_more::remember_cloexec(process.id.0, descriptor, close_on_exec);
+    Ok(descriptor)
+}
+
+/// Do something with the device behind a descriptor of the calling program, if
+/// it is one of type `T`.
+pub(super) fn with_device<T: 'static, R>(descriptor: u64, work: impl FnOnce(&T) -> R) -> Option<R> {
+    let (_, open) = opened(descriptor, Rights::NONE).ok()?;
+    match &open.what {
+        What::Device { device, .. } => device.any()?.downcast_ref::<T>().map(work),
+        What::Folder { .. } => None,
     }
 }
 

@@ -429,9 +429,42 @@ command bar, requires every line above, saves three frames a second apart,
 closes the window and requires the context to be destroyed.
 `test-gpu3d.ps1 -NoGpu` boots without the device and requires the fallback.
 
-Still missing for programs: fences; a DRM-style interface, without which Linux
-programs (Mesa) cannot use it; and sharing a texture with the compositor, so a
-frame is read back into the window's memory and sent to the GPU again.
+Still missing for programs: fences, and sharing a texture with the compositor,
+so a frame is read back into the window's memory and sent to the GPU again.
+
+### Linux programs draw with it, through /dev/dri
+
+`kernel/nexus-kernel/src/compat/linux_drm.rs` is `/dev/dri/renderD128`: the
+interface Linux's own `virtio_gpu` driver has, which is the one Mesa's virgl
+driver is written against. Each open node is a context on the host. A program
+
+- asks what is there (`VERSION`, `GETPARAM`, `GET_CAPS`),
+- makes buffers and textures with memory it can map (`RESOURCE_CREATE`, `MAP`),
+- sends command streams that draw with them (`EXECBUFFER`),
+- has contents copied each way (`TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST`), and
+- hands a buffer to another program as a descriptor (`PRIME_HANDLE_TO_FD`,
+  `PRIME_FD_TO_HANDLE`).
+
+The version reported is 0.0.1, from before submissions could carry fences:
+every request has finished by the time it returns, because the kernel waits for
+the device's answer. `WAIT` therefore returns at once. A larger number would
+promise a program fence descriptors that are not here.
+
+There is no `card0` and no mode setting, since the screen is the compositor's.
+A machine with no 3D device has no `/dev/dri` at all.
+
+The shape of a resource is not checked in the kernel, unlike a native program's:
+it is Mesa's to choose from more formats than this driver knows the sizes of.
+The host refuses what its GPU cannot do, and keeps every copy inside the pages
+it was given, which are that resource's own.
+
+`tools/nexus-guest/src/bin/gpu.rs` is a Linux executable that does all of the
+above without Mesa. It draws a triangle, compares the pixels, gives the texture
+to a second open node and reads the same pixels there, then checks that a bad
+handle, offset, length and pointer are each refused. It runs at every boot;
+`scripts/test-linux.ps1 -Gpu3D` requires it to have drawn, and
+`scripts/test-linux.ps1` requires it to say there is no GPU. **Mesa itself has
+not been run on it yet.**
 
 ### The desktop is composed with it
 

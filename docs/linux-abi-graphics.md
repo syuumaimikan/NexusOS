@@ -60,7 +60,7 @@ Mesa is not one thing, and most of what makes it enormous is optional.
 |---|---|---|
 | **OSMesa + softpipe** | a C library, and nothing else | **the first target** |
 | llvmpipe | the above, plus LLVM | later, if ever |
-| virgl | the above, plus DRM ioctls on virtio-gpu | the way to make it fast |
+| virgl | the above, plus DRM ioctls on virtio-gpu | the way to make it fast; the ioctls are here, see [gpu.md](gpu.md#linux-programs-draw-with-it-through-devdri) |
 | radv / anv / nvk | libdrm, and a kernel DRM driver per vendor | not here |
 
 **OSMesa is the one that matters.** It is Mesa rendering off-screen into a
@@ -133,7 +133,9 @@ above touches.
 5. **virgl and the virtio-gpu DRM ioctls**, which is where speed comes from: the
    guest encodes a command stream and the *host* does the drawing. The
    virtio-gpu driver here already exists for 2D, so 3D contexts are an extension
-   of it rather than a new device.
+   of it rather than a new device. **The ioctls are done**, as
+   `/dev/dri/renderD128`, and a test program draws through them; Mesa's virgl
+   driver has not been built or run here yet.
 
 Steps 1 and 2 are an afternoon each. Step 3 is a build problem rather than a
 programming one. Step 5 is the large one, and it is the only step that needs a
