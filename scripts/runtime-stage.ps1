@@ -1,6 +1,6 @@
 # Shared staging for normal images and disposable runtime tests. Dot-source.
 function Publish-PosixRuntime {
-    param([Parameter(Mandatory)][string]$ProgramDir, [switch]$WithWayland, [switch]$WithMesa, [switch]$WithGlibc, [switch]$WithVulkan, [switch]$WithGlibc32)
+    param([Parameter(Mandatory)][string]$ProgramDir, [switch]$WithWayland, [switch]$WithMesa, [switch]$WithGlibc, [switch]$WithVulkan, [switch]$WithGlibc32, [switch]$WithSteam)
     $RuntimeRepo = Split-Path -Parent $PSScriptRoot
     $RuntimeDir = Join-Path $RuntimeRepo 'build/runtime'
     $RuntimeEntries = @(
@@ -83,6 +83,40 @@ function Publish-PosixRuntime {
         $RuntimePattern = '(?m)^\S+\s+' + [regex]::Escape($RuntimeEntry[2]) + '\s*$'
         $RuntimeText = [regex]::Replace($RuntimeText, $RuntimePattern, '')
         $RuntimeText = $RuntimeText.TrimEnd() + "`nBIN/" + $RuntimeEntry[1].ToUpperInvariant() + ' ' + $RuntimeEntry[2] + "`n"
+    }
+    if ($WithSteam) {
+        $SteamRoot = Join-Path $RuntimeDir 'steam'
+        $SteamMetadata = Get-Content -LiteralPath (Join-Path $SteamRoot 'manifest.json') -Raw | ConvertFrom-Json
+        if ($SteamMetadata.version -ne '1:1.0.0.87' -or
+            $SteamMetadata.package_sha256 -ne '765aba9a0ed339a50226ceb614fcc9879a991ba184098bc8de920efb12c714a4') {
+            throw 'Steam package provenance is not the reviewed Valve release'
+        }
+        $SteamEntries = @(
+            @('steam', 'steam32.lx', '/usr/lib/steam/ubuntu12_32/steam'),
+            @('bootstrap.tar.xz', 'steamboot.lx', '/usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz'),
+            @('steam.sh', 'steamsh.txt', '/usr/lib/steam/steam.sh'),
+            @('crashhandler.so', 'smcrash.lx', '/usr/lib/steam/ubuntu12_32/crashhandler.so'),
+            @('libgcc_s.so.1', 'smgcc.lx', '/usr/lib/steam/ubuntu12_32/steam-runtime/lib/i386-linux-gnu/libgcc_s.so.1'),
+            @('libstdc++.so.6', 'smcpp.lx', '/usr/lib/steam/ubuntu12_32/steam-runtime/usr/lib/i386-linux-gnu/libstdc++.so.6'),
+            @('copyright.txt', 'smnotice.txt', '/usr/share/doc/steam-launcher/copyright')
+        )
+        foreach ($SteamEntry in $SteamEntries) {
+            $Source = Join-Path $SteamRoot $SteamEntry[0]
+            $Evidence = $SteamMetadata.files.($SteamEntry[0])
+            if (-not (Test-Path -LiteralPath $Source) -or -not $Evidence) {
+                throw "Verified Steam runtime file is missing: $($SteamEntry[0])"
+            }
+            $File = Get-Item -LiteralPath $Source
+            $Digest = (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($File.Length -ne $Evidence.bytes -or $Digest -ne $Evidence.sha256) {
+                throw "Steam runtime file digest mismatch: $($SteamEntry[0])"
+            }
+            if ($File.Length -gt 64MB) { throw "Steam runtime file exceeds NexusFS's 64 MiB limit: $Source" }
+            Copy-Item -LiteralPath $Source -Destination (Join-Path $ProgramDir $SteamEntry[1]) -Force
+            $RuntimePattern = '(?m)^\S+\s+' + [regex]::Escape($SteamEntry[2]) + '\s*$'
+            $RuntimeText = [regex]::Replace($RuntimeText, $RuntimePattern, '')
+            $RuntimeText = $RuntimeText.TrimEnd() + "`nBIN/" + $SteamEntry[1].ToUpperInvariant() + ' ' + $SteamEntry[2] + "`n"
+        }
     }
     foreach ($RuntimeAlias in @('/lib/libc.so', '/usr/lib/libc.musl-x86_64.so.1')) {
         $RuntimeText = [regex]::Replace($RuntimeText, '(?m)^\S+\s+' + [regex]::Escape($RuntimeAlias) + '\s*$', '')

@@ -672,21 +672,21 @@ impl Assistant {
     /// Steam and gaming subsystem explanation.
     fn about_steam(&mut self) {
         self.say("=== Steam & ゲーミングサブシステム ===", Kindness::Said);
-        self.say("NexusOSはSteamworks ABI互換レイヤーとDual Subsystem（Linux + Windows）を搭載しています。", Kindness::Said);
+        self.say("NexusOSのSteam連携は未完成の互換プレビューです。Valve公式クライアントやアカウント認証はまだ統合されていません。", Kindness::Said);
         self.say(
-            "  - 収録ゲーム: 『Spacewar (Space Vanguard)』(Steam AppID 480)",
+            "  - アカウント、ライブラリ、購入済み確認、Steam実績は利用できません。",
             Kindness::Said,
         );
         self.say(
-            "  - 機能: 60 FPS ベクタースペース戦闘、実績アンロック、スコア統計",
+            "  - ローカルゲームデモはSteamとは独立して動作します。",
             Kindness::Said,
         );
         self.say(
-            "  - 起動方法: F3ランチャーまたはターミナルで 'game play' または 'steam' と入力",
+            "  - 'game play' はローカルデモ、'steam' は署名アウトの連携プレビューを開きます。",
             Kindness::Said,
         );
         self.say(
-            "  - Steamストア: ブラウザで https://store.steampowered.com/ を閲覧可能",
+            "  - SteamパスワードやSteam Guardコードは、このOSやプレビューに入力しないでください。",
             Kindness::Said,
         );
     }

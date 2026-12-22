@@ -18,7 +18,7 @@ $RunDir = Join-Path $RepoRoot ('build/model-' + [guid]::NewGuid().ToString('N'))
 $Programs = Join-Path $RunDir 'programs'
 $Esp = Join-Path $RunDir 'esp'
 New-Item -ItemType Directory -Force $Programs | Out-Null
-foreach ($item in @(@('stories260K.bin','b0a507e7ad0f626624f17112325e66691f9076d622e1d3274d103d00299f2696'), @('tok512.bin','037cb335abb25d1fa9e8ecae30ed2a3a8ace9302862ebcdc05d51a6bbb10c312'))) {
+foreach ($item in @(@('stories260K.bin','b0a507e7ad0f626624f17112325e66691f9076d622e1d3274d103d00299f2696'), @('stories260K.nq8','d4b3bf03bcba9d6dc1bcc6f1a7ab858ca128cc9702fd9ac6caa8611c79f5e506'), @('tok512.bin','037cb335abb25d1fa9e8ecae30ed2a3a8ace9302862ebcdc05d51a6bbb10c312'))) {
     $path = Join-Path $RepoRoot ('build/models/' + $item[0])
     if (-not (Test-Path $path) -or (Get-FileHash $path -Algorithm SHA256).Hash -ne $item[1]) { throw 'Run python tools/nexus-model/fetch.py: pinned model assets missing or altered' }
 }
@@ -31,6 +31,7 @@ function Invoke-Cargo {
 Push-Location $RepoRoot
 try {
     Invoke-Cargo @('test', '--offline', '-p', 'nexus-ai-core', '--features', 'model')
+    Invoke-Cargo @('run', '--offline', '--release', '-p', 'nexus-ai-core', '--features', 'model', '--example', 'efficiency')
     Invoke-Cargo @('bootloader', '--offline')
     Invoke-Cargo @('kernel', '--offline')
     Invoke-Cargo @('user', '--offline')
@@ -68,7 +69,7 @@ $Args = Get-NexusQemuArgs -BuildDir $RunDir -EspDir $Esp -FirmwareCode $Code -Fi
 # ProcessStartInfo/Start-Process accept a single joined command line on Windows.
 # Quote each argument so workspace paths containing spaces remain one argument.
 $Quoted = @($Args | ForEach-Object { '"' + $_ + '"' })
-$Process = Start-Process -FilePath $Qemu -ArgumentList $Quoted -PassThru -NoNewWindow
+$Process = Start-Process -FilePath $Qemu -ArgumentList $Quoted -PassThru -WindowStyle Hidden
 $Passed = $false
 try {
     $Until = [DateTime]::UtcNow.AddSeconds($Timeout)
@@ -81,7 +82,9 @@ try {
         if ($Log.Contains($marker)) {
             # Require a subsequent OS monitor tick, proving the kernel continues.
             $tail = $Log.Substring($Log.IndexOf($marker) + $marker.Length)
-            if ($tail -match '\[mon \]') { $Passed = $true; break }
+            $capacity = 'model-probe: maximum IPC prompt and output capacity allocated, advanced and cancelled'
+            $measured = [regex]::Matches($Log, 'model-metrics: load_ms=\d+ compute_ms=\d+ passes=36 generated=32 heap_live_bytes=\d+ weights_bytes=295392').Count
+            if ($tail -match '\[mon \]' -and $Log.Contains($capacity) -and $measured -eq 3) { $Passed = $true; break }
         }
     }
 } finally {

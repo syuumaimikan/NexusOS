@@ -57,12 +57,23 @@ Secret-classified entries are always excluded. Defense-in-depth marker checking
 also excludes entire entries containing common password/API-key/auth-header,
 private-key and token-prefix markers, including Japanese password/private-key
 labels. No credential prefix or partial value survives in selected storage.
-Matching is deliberately conservative and can exclude benign text. Unknown,
+Credential prefixes (`sk-`, `ghp_`, `github_pat_`) match only at the start or
+after a byte other than ASCII alphanumeric, hyphen or underscore. Ordinary
+words such as `task-list`, `disk-usage`, `risk-free`, `ask-me-anything` and
+`desk-side` therefore remain available. Word markers intentionally retain
+conservative substring matching: `secretary` and prose about `authorization`
+are excluded, with an explicit reason available to the caller. Unknown,
 encoded or obfuscated credentials are not universally detectable: correct
 classification and minimal authorized collection remain the primary boundary.
 
-No text is logged or persisted. Reports contain counts only; content-bearing
-types omit Debug. `clear()` and Drop overwrite selected storage and metadata.
+No text is logged or persisted. `Report` retains its three count fields.
+`Context::redactions()` separately returns the input index and a non-sensitive
+reason enum for each redacted entry, in input order, without marker values or
+input text. Policy exclusions count as `filtered` and are not scanned for
+redaction reasons; when multiple markers match, only the first reason is kept.
+Content-bearing types omit Debug. `clear()` and Drop overwrite the entire text
+buffer using volatile writes and a compiler fence, then reset metadata,
+diagnostics and counts. This prevents the owned-buffer wipe being optimized away.
 This does not erase caller-owned inputs or compiler/stack copies and is not a
 cryptographic memory-erasure guarantee. There is no conversation history here.
 

@@ -13,6 +13,17 @@ unpacking a Debian archive is not a runnable Steam installation. Do not mark
 Steam installed or create a working Steam launcher until the runtime and its
 dependencies actually execute.
 
+An opt-in `scripts/build.ps1 -WithSteamRuntime` now stages Valve's pinned,
+SHA256-verified i386 bootstrap and update archive alongside the i386 glibc
+runtime. On boot, the kernel installs the files into the Linux root and creates
+the bootstrap's expected persistent `/root/.steam` links without overwriting
+conflicting user files. `steam launch` starts the genuine bootstrap ELF, which
+can attempt its own official update. This is a bootstrap/update path only: the
+official bash launcher is not executed, update extraction and graphical client
+startup are not yet verified, and this does not provide Steam sign-in. The
+option is intentionally opt-in because it downloads Valve's package during the
+build and consumes persistent storage when the bootstrap runs.
+
 This page keeps two things apart that are easy to run together: what the machine
 can now *do*, each line of which has a script that boots it in QEMU and fails if
 the claim stops holding, and what Steam would *need*, most of which is not

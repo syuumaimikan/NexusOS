@@ -31,6 +31,9 @@
 .PARAMETER WithGlibc32Runtime
     Also embed the i386 GNU loader, libraries and pthread/dlopen probes.
     Implies WithGlibcRuntime.
+.PARAMETER WithSteamRuntime
+    Stage Valve's SHA256-pinned i386 Steam bootstrap and its official update archive.
+    Implies WithGlibc32Runtime; this does not provide a working Steam UI or sign-in.
 .PARAMETER WithVulkanRuntime
     Build and embed the upstream SwiftShader CPU Vulkan ICD and SPIR-V probe.
 .PARAMETER WithRtxFirmware
@@ -49,6 +52,7 @@ param(
     [switch]$WithMesaRuntime,
     [switch]$WithGlibcRuntime,
     [switch]$WithGlibc32Runtime,
+    [switch]$WithSteamRuntime,
     [switch]$WithVulkanRuntime,
     [switch]$WithRtxFirmware,
     [switch]$WithGspFirmware,
@@ -63,6 +67,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($WithSteamRuntime) { $WithGlibc32Runtime = $true }
 if ($WithGlibc32Runtime) { $WithGlibcRuntime = $true }
 if ($WithGspFirmware) { $WithRtxFirmware = $true }
 
@@ -511,7 +516,7 @@ BIN/GSHADER.LX  /usr/bin/shader
 BIN/G32.LX      /usr/bin/thirty-two
 '@, $utf8NoBom)
 
-if ($WithPosixRuntime -or $WithWaylandRuntime -or $WithMesaRuntime -or $WithGlibcRuntime -or $WithVulkanRuntime) {
+if ($WithPosixRuntime -or $WithWaylandRuntime -or $WithMesaRuntime -or $WithGlibcRuntime -or $WithVulkanRuntime -or $WithSteamRuntime) {
     & (Join-Path $PSScriptRoot 'build-posix-runtime.ps1')
     if ($WithWaylandRuntime) {
         & (Join-Path $PSScriptRoot 'build-wayland-runtime.ps1') -SkipPosixBuild
@@ -521,7 +526,11 @@ if ($WithPosixRuntime -or $WithWaylandRuntime -or $WithMesaRuntime -or $WithGlib
     }
     if ($WithGlibcRuntime) { & (Join-Path $PSScriptRoot 'build-glibc-runtime.ps1') -WithI386:$WithGlibc32Runtime }
     if ($WithVulkanRuntime) { & (Join-Path $PSScriptRoot 'build-vulkan-runtime.ps1') }
-    Publish-PosixRuntime -ProgramDir $ProgramDir -WithWayland:$WithWaylandRuntime -WithMesa:$WithMesaRuntime -WithGlibc:$WithGlibcRuntime -WithVulkan:$WithVulkanRuntime -WithGlibc32:$WithGlibc32Runtime
+    if ($WithSteamRuntime) {
+        & python (Join-Path $PSScriptRoot '../tools/nexus-runtime/fetch-steam.py')
+        if ($LASTEXITCODE -ne 0) { throw 'could not fetch and verify Valve Steam bootstrap' }
+    }
+    Publish-PosixRuntime -ProgramDir $ProgramDir -WithWayland:$WithWaylandRuntime -WithMesa:$WithMesaRuntime -WithGlibc:$WithGlibcRuntime -WithVulkan:$WithVulkanRuntime -WithGlibc32:$WithGlibc32Runtime -WithSteam:$WithSteamRuntime
 }
 
 # A package, built on this machine by the tool that makes them and read on the

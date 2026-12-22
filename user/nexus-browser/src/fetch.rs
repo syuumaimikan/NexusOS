@@ -90,11 +90,7 @@ impl Stage {
     pub const fn is_busy(&self) -> bool {
         matches!(
             self,
-            Self::Resolving
-                | Self::Connecting
-                | Self::Securing
-                | Self::Sending
-                | Self::Reading(_)
+            Self::Resolving | Self::Connecting | Self::Securing | Self::Sending | Self::Reading(_)
         )
     }
 }
@@ -125,9 +121,7 @@ impl Carrier {
         match self {
             Self::Plain => Ok(bytes.to_vec()),
             Self::Secure(client) => {
-                client
-                    .send(bytes)
-                    .map_err(|why| alloc::format!("{why}"))?;
+                client.send(bytes).map_err(|why| alloc::format!("{why}"))?;
                 Ok(client.take_outgoing())
             }
         }
@@ -253,9 +247,7 @@ impl Fetch {
         // name in order to fail for a reason that was true before anybody
         // asked.
         if fetch.url.secure && fetch.trust.is_none() {
-            fetch.stage = Stage::Failed(
-                nexus_i18n::text("browse.https.noroots").to_string(),
-            );
+            fetch.stage = Stage::Failed(nexus_i18n::text("browse.https.noroots").to_string());
             return fetch;
         }
 
@@ -396,7 +388,7 @@ impl Fetch {
         match net::open(self.service, address, self.url.port) {
             Ok(id) => {
                 self.connection = Some(id);
-                self.outgoing = nexus_http::request(&self.url);
+                self.outgoing = nexus_http::request(&self.url, nexus_http::Method::Get);
                 self.stage = Stage::Connecting;
             }
             Err(error) => self.fail(&format!("{error}")),
@@ -412,14 +404,14 @@ impl Fetch {
     /// it does not fall back to `http://`.
     fn secure(&mut self) -> bool {
         let Some(trust) = self.trust.clone() else {
-            self.fail(&nexus_i18n::text("browse.https.noroots").to_string());
+            self.fail(nexus_i18n::text("browse.https.noroots"));
             return true;
         };
 
         let mut random = [0u8; 32];
         let mut private = [0u8; 32];
         if nexus_user::random(&mut random).is_err() || nexus_user::random(&mut private).is_err() {
-            self.fail(&nexus_i18n::text("browse.https.norandom").to_string());
+            self.fail(nexus_i18n::text("browse.https.norandom"));
             return true;
         }
 
@@ -496,7 +488,7 @@ impl Fetch {
                 // A server that hangs up during a handshake has said something
                 // by doing it: usually that it does not speak TLS 1.3, or does
                 // not have the one cipher suite this machine offers.
-                self.fail(&nexus_i18n::text("browse.https.hungup").to_string());
+                self.fail(nexus_i18n::text("browse.https.hungup"));
                 return true;
             }
             return false;

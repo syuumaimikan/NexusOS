@@ -1,0 +1,17 @@
+{
+  "agent": "gpt6_astra",
+  "task": "ASTRA-BUGFIX-001",
+  "paths": [
+    "user/nexus-assist/src/main.rs",
+    "user/nexus-compositor/src/main.rs",
+    "user/nexus-ai/src/gemini.rs",
+    "shared/nexus-json/src/lib.rs",
+    "shared/nexus-http/src/lib.rs",
+    "user/nexus-browser/src/fetch.rs",
+    "kernel/nexus-kernel/src/drivers/virtio_blk.rs",
+    "kernel/nexus-kernel/src/percpu.rs",
+    "scripts/test-gemini.ps1"
+  ],
+  "created_at": "2026-09-16T07:46:35+00:00",
+  "heartbeat_at": "2026-09-16T07:46:35+00:00"
+}

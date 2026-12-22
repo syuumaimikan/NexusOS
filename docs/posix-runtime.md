@@ -32,7 +32,15 @@ boot/install image, an installed Steam client, or evidence of RTX rendering.
 ./scripts/test-posix-runtime.ps1 -WithWayland -WithMesa -WithGlibc -WithVulkan -SkipRuntimeBuild
 ./scripts/build.ps1 -WithWaylandRuntime -WithMesaRuntime -WithGlibc32Runtime -WithVulkanRuntime -SkipDiskImage
 ./scripts/test-posix-runtime.ps1 -WithGlibc32 -SkipRuntimeBuild
+./scripts/build.ps1 -WithSteamRuntime
 ```
+
+`-WithSteamRuntime` downloads Valve's SHA256-pinned i386 bootstrap package,
+stages its ELF and official update archive, and implies the i386 glibc runtime.
+After boot, `steam launch` starts that bootstrap so it can attempt the official
+self-update. It does not run Valve's bash launcher and is not acceptance of a
+working client, sign-in, audio, or GPU acceleration; see
+[Steam and graphics compatibility](steam-graphics.md).
 
 For libc alone, use `build.ps1 -WithPosixRuntime`. The first build downloads
 Zig 0.15.2 and fixed Alpine v3.22 packages, checks their recorded SHA256

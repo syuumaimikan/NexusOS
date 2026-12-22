@@ -390,9 +390,9 @@ mod desk {
     pub const UNPACK: &[u8] = b"unpk";
     /// Draw a solid, in three dimensions, with the processor.
     pub const SOLID: &[u8] = b"sold";
-    /// Start the Steamworks-compatible interactive game.
+    /// Start the local game demo; no Steam account is involved.
     pub const GAME: &[u8] = b"game";
-    /// Start the Steam Client GUI application.
+    /// Start the signed-out Steam integration preview.
     pub const STEAM: &[u8] = b"stim";
     /// Start the Task Manager.
     pub const TASKMGR: &[u8] = b"task";
@@ -690,9 +690,9 @@ const ASSISTANT: &[u8] = b"BIN/ASSIST.ELF";
 /// it puts on that surface was worked out by the processor. See
 /// `docs/three-d.md`.
 const SOLID: &[u8] = b"BIN/SOLID.ELF";
-/// The Steamworks game client.
+/// The local game demo; it is not a Valve or Steam client.
 const GAME: &[u8] = b"BIN/GAME.ELF";
-/// The Steam client application.
+/// The signed-out Steam integration preview.
 const STEAM: &[u8] = b"BIN/STEAM.ELF";
 const TASKMGR: &[u8] = b"BIN/TASKMGR.ELF";
 const CALC: &[u8] = b"BIN/CALC.ELF";
@@ -3388,9 +3388,9 @@ enum What {
     /// because there is nothing to lend: this system has no graphics interface
     /// to hand out, and the program's whole claim is that it does not need one.
     Solid,
-    /// An interactive Steamworks game.
+    /// A local game demo unrelated to a Steam account.
     Game,
-    /// The graphical Steam client.
+    /// The signed-out Steam integration preview.
     Steam,
     /// Task Manager & Resource Monitor.
     TaskMgr,
@@ -4583,10 +4583,10 @@ fn open_window(
                 "compositor: started the three-dimensional drawing, and gave it a surface"
             }
             What::Game => {
-                "compositor: started the interactive game client with Steamworks compatibility"
+                "compositor: started the local game demo"
             }
             What::Steam => {
-                "compositor: started the graphical Steam client application"
+                "compositor: started the Steam integration preview"
             }
             What::TaskMgr => {
                 "compositor: started the task manager and performance monitor"

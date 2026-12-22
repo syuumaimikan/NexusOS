@@ -1538,6 +1538,49 @@ const LINUX_INTERPRETER_BASE: u64 = 0x0000_7F00_0000_0000;
 /// Nothing here is fatal. A machine with no list has no Linux runtime, which is
 /// a machine on which a dynamically linked program will not start and says so
 /// by name when one is asked for.
+fn ensure_linux_directory(
+    path: &str,
+) -> Result<alloc::sync::Arc<fs::store::Node>, fs::store::StoreError> {
+    let mut current = fs::store::root()?;
+    for component in path.split('/').filter(|part| !part.is_empty()) {
+        let next = match fs::store::open_child(&current, component) {
+            Ok(node) if node.is_directory() => node,
+            Ok(_) => return Err(fs::store::StoreError::Fs(fs::nexusfs::FsError::WrongKind)),
+            Err(fs::store::StoreError::Fs(fs::nexusfs::FsError::NotFound)) => {
+                fs::store::create_child(&current, component, true)?
+            }
+            Err(error) => return Err(error),
+        };
+        current = next;
+    }
+    Ok(current)
+}
+
+/// Install Valve's expected persistent bootstrap links without replacing user data.
+fn prepare_steam_links() -> Result<(), fs::store::StoreError> {
+    for (path, target) in [
+        ("/root/.steam/steam", "/usr/lib/steam"),
+        ("/root/.steam/root", "/usr/lib/steam"),
+        ("/root/.steam/bin32", "/usr/lib/steam/ubuntu12_32"),
+        ("/root/.steam/bin64", "/usr/lib/steam/ubuntu12_64"),
+        ("/root/.steam/sdk32", "/usr/lib/steam/linux32"),
+        ("/root/.steam/sdk64", "/usr/lib/steam/linux64"),
+        ("/root/.steam/bin", "/root/.steam/bin32"),
+    ] {
+        let (parent_path, name) = path.rsplit_once('/').expect("absolute link path");
+        let parent = ensure_linux_directory(parent_path)?;
+        match fs::store::open_child(&parent, name) {
+            Ok(link) if link.is_symlink() && fs::store::read_link(&link)?.as_str() == target => {}
+            Ok(_) => return Err(fs::store::StoreError::Fs(fs::nexusfs::FsError::Exists)),
+            Err(fs::store::StoreError::Fs(fs::nexusfs::FsError::NotFound)) => {
+                fs::store::create_link(&parent, name, target)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn install_linux_runtime() {
     const LIST: &str = "BIN/LINUX.LST";
 
@@ -1596,6 +1639,16 @@ fn install_linux_runtime() {
     }
     if installed > 0 {
         kprintln!("[linux] {installed} file(s) of Linux runtime installed into the Linux root");
+    }
+    if crate::compat::linux_files::exists("/usr/lib/steam/ubuntu12_32/steam") {
+        match prepare_steam_links() {
+            Ok(()) => {
+                kprintln!("[linux] prepared Valve Steam bootstrap data links under /root/.steam")
+            }
+            Err(error) => {
+                kprintln!("[linux] could not prepare Valve Steam bootstrap links: {error:?}")
+            }
+        }
     }
 }
 

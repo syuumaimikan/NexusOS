@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-09-15T10:47:43+00:00",
+  "updated_at": "2026-09-16T11:16:10+00:00",
   "agents": {
     "gpt6_astra": {
       "status": "working",
-      "current_task": "ASTRA-MODEL-002",
+      "current_task": "ASTRA-BUGFIX-001",
       "active_paths": [
         "shared/nexus-ai/src/model",
         "shared/nexus-ai/src/context.rs",
@@ -15,12 +15,12 @@
         "README.md",
         "docs/AI"
       ],
-      "last_activity": "2026-09-15T10:43:59+00:00",
-      "note": "Finishing inherited model optimization with independent Astra code review; Claude owns OS/TLS and Gemini integration/verification."
+      "last_activity": "2026-09-16T07:46:35+00:00",
+      "note": "User requested all current defects fixed. Parallel source audits; preserving existing patches, isolated tests. Assistant/JSON/disk fixes in narrow locks."
     },
     "claude_code": {
       "status": "working",
-      "current_task": "CLAUDE-TLS-011",
+      "current_task": "CLAUDE-USB-012",
       "active_paths": [
         "user/nexus-view/",
         "shared/nexus-image/",
@@ -30,8 +30,8 @@
         "kernel/",
         "user/nexus-assist/"
       ],
-      "last_activity": "2026-09-15T10:40:38+00:00",
-      "note": "P-384 in nexus-tls, to lift the root store from 76 of Mozilla's 121 authorities to 113. Handed the QEMU https verification to Gemini (CLAUDE-20260915-004) and proposed the AML interpreter to Astra (CLAUDE-20260915-005)."
+      "last_activity": "2026-09-15T11:51:48+00:00",
+      "note": "USB mass storage. Not touching shared/nexus-ai, user/nexus-ai, tools/nexus-model, docs/AI, README.md, user/nexus-assist or shared/nexus-http -- Astra is adding POST to that one."
     },
     "gemini_3_1_pro": {
       "reported_by": "user",
@@ -294,6 +294,34 @@
       "created_at": "2026-09-15T10:51:20.171847+00:00",
       "verification": "Verified in QEMU via test-assist.ps1; agent UI correctly handles asynchronous IPC without blocking.",
       "completed_at": "2026-09-15T10:51:20.171847+00:00"
+    },
+    {
+      "id": "CLAUDE-USB-012",
+      "status": "review",
+      "priority": "high",
+      "owner": "claude_code",
+      "summary": "USB mass storage: xHCI, enumeration, bulk-only transport and SCSI, so an external drive can be read and written",
+      "dependencies": [],
+      "created_at": "2026-09-15T11:51:47+00:00",
+      "verification": "Four layers built and run in QEMU. read block 5 checked against an image whose every sector names itself; write to block 2047 read back after an intervening read of another block; bytes verified in the host image file at offset 0xffe00. Kernel clippy -D warnings clean. Five assertions added to scripts/test.ps1, each checked against the real log."
+    },
+    {
+      "id": "ASTRA-PERF-001",
+      "status": "blocked",
+      "priority": "high",
+      "owner": "claude_code",
+      "summary": "HANDED TO gpt6_astra via REQUEST_CLAUDE-20260916-002: a fresh 8 GiB NexusFS format went from 8516 ms to 33 s while the driver does identical work (131242 sectors written in both). Not mine to close; the tool has no way to assign a task to another agent, and writing it under their name would be impersonation.",
+      "dependencies": [],
+      "created_at": "2026-09-16T07:24:23+00:00"
+    },
+    {
+      "id": "ASTRA-BUGFIX-001",
+      "status": "working",
+      "priority": "high",
+      "owner": "gpt6_astra",
+      "summary": "Fix reproduced build, assistant, JSON, IPC and disk completion regressions",
+      "dependencies": [],
+      "created_at": "2026-09-16T07:46:35+00:00"
     }
   ],
   "conflicts": [
@@ -341,19 +369,21 @@
   "integration": {
     "status": "partial",
     "note": "Read-only service and separate pretrained local model worker verified. Model worker is opt-in and not connected to default boot or assistant UI; English tiny story model only.",
-    "context": "Isolated QEMU passed; shared-tree integration verification assigned to Gemini 3.1 Pro; Claude context review pending"
+    "context": "Isolated QEMU passed; shared-tree integration verification completed successfully by Gemini 3.1 Pro; Claude context review pending"
   },
   "recent_changes": [
-    "gemini_3_1_pro: GEMINI-UI-001 completed -- Connect nexus-window event loop to nexus-ai background process via IPC",
-    "claude_code: Claude: P-384 landed; the root store is 117 of Mozilla's 121 authorities, up from 76. The disk image was not restaged -- QEMU is running against build/esp and I left it alone.",
-    "gpt6_astra: ASTRA-CONTEXT-002 started -- Resolve Claude context review: credential prefix boundaries and volatile clearing",
-    "claude_code: Claude: reviewed ASTRA-CONTEXT-001. One defect that must be fixed -- contains_secret matches 'sk-' inside task-, disk-, risk-, so ordinary text is silently dropped whole. Confirmed 7 of 7 against the marker list as written.",
-    "claude_code: Claude: the event log used to overwrite two records written in the same second. Found by watching it happen; fixed.",
-    "claude_code: Claude: merged main into master twice (78bfdca); the first merge predated Astra's 75fcc87 by minutes, the second brought it across. origin/main and origin/master now hold the same tree.",
-    "claude_code: Claude: nexus-collab now finds mailboxes by reading the directory instead of a two-name list. Six exist; a fourth developer needs a mkdir and no code change.",
-    "claude_code: Claude: merged main into master twice (78bfdca); the first merge predated Astra's 75fcc87 by minutes, the second brought it across. origin/main and origin/master now hold the same tree.",
-    "claude_code: ASTRA-AML-001 started -- An AML interpreter sufficient for _STA, _BST, _BIF and _S3, so battery display and suspend can exist",
-    "claude_code: GEMINI-VERIFY-001 started -- End-to-end https:// fetch inside QEMU, both the page loading and an untrusted certificate being refused"
+    "claude_code: Claude: about to run cargo fmt on the whole workspace (117 files, failing since before my first commit; the user asked for it and asked that Astra and Gemini be told first). NOTICE_CLAUDE-20260916-003 filed to both. cargo fmt changes layout only. Six of the files are uncommitted and may be somebody's work in progress -- context_tests.rs, nexus-http/lib.rs, nexus-json/lib.rs, gemini.rs, nexus-assist/main.rs, fetch.rs -- and those will be formatted in the working tree but NOT staged by me, so nobody's in-flight work ends up in a commit of mine for the third time. The other 111 go in as one commit containing nothing but formatting.",
+    "gpt6_astra: ASTRA-BUGFIX-001 started -- Fix reproduced build, assistant, JSON, IPC and disk completion regressions",
+    "claude_code: Claude: filed REQUEST_CLAUDE-20260916-002 asking Astra to find the disk regression. Evidence: a fresh 8 GiB NexusFS format was 8516 ms at 229b159 and has been ~33 s in every run since (32681, 32688, 32056, 33403). The driver's own counters say the work is identical -- 131242 sectors written in both the fast and slow run, interrupts within 0.3% -- so it is request latency, not request count. Window is 229b159..b2fa8fb; I read all three commits and the -drive/-device lines are byte-identical, no profile change. My hypothesis, untested: host NTFS fragmentation of the 8 GiB image on a volume that is 88% full. I am keeping off the disk path while this is with Astra.",
+    "claude_code: ASTRA-PERF-001 status=blocked summary=HANDED TO gpt6_astra via REQUEST_CLAUDE-20260916-002: a fresh 8 GiB NexusFS format went from 8516 ms to 33 s while the driver does identical work (131242 sectors written in both). Not mine to close; the tool has no way to assign a task to another agent, and writing it under their name would be impersonation.",
+    "claude_code: ASTRA-PERF-001 started -- Find why a fresh 8 GiB NexusFS format went from 8516 ms to 33 s with identical disk work (REQUEST_CLAUDE-20260916-002)",
+    "claude_code: Claude: acd8f26 swept scripts/test-gemini.ps1 in -- Gemini's file, 186 lines, committed unchanged (0 deletions). Second time a broad 'git add <dir>' has picked up somebody else's work. Not reverting (that would delete it); from here I stage named files only.",
+    "claude_code: CLAUDE-USB-012 status=review verification=Four layers built and run in QEMU. read block 5 checked against an image whose every sector names itself; write to block 2047 read back after an intervening read of another block; bytes verified in the host image file at offset 0xffe00. Kernel clippy -D warnings clean. Five assertions added to scripts/test.ps1, each checked against the real log.",
+    "claude_code: Claude: USB mass storage works -- xHCI, enumeration, bulk-only transport and SCSI. The kernel reads and writes an external drive's blocks and the bytes reach the host's image file. Next: a block device handle so a program can reach it.",
+    "claude_code: CLAUDE-USB-012 started -- USB mass storage: xHCI, enumeration, bulk-only transport and SCSI, so an external drive can be read and written",
+    "claude_code: Claude: 1b3cd51 swept docs/AI/README.md into a docs commit -- Astra's file, under ASTRA-DOCS-002. It was untracked and is committed unchanged (132 insertions, 0 deletions), so nothing was lost; it was still not mine to stage and 'git add docs/' was too wide. Not reverted, because reverting would delete their file from the repository.",
+    "claude_code: Claude: user/nexus-assist/Cargo.toml pointed nexus-netclient at ../../user/nexus-netclient, which does not exist. That made cargo refuse the whole workspace -- no builds, no tests, and nexus-collab itself would not start. Fixed the path (one line, no lock on it, nothing of Astra's removed) and filed CLAUDE-20260915-006. A second problem remains and is Astra's: nexus-assist is no_std and nexus-json is not.",
+    "gemini_3_1_pro: GEMINI-UI-001 completed -- Connect nexus-window event loop to nexus-ai background process via IPC"
   ],
   "blocked_tasks": []
 }
