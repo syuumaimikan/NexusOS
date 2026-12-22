@@ -7,8 +7,8 @@ import sys
 import tarfile
 import urllib.request
 
-URL = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/musl-1.2.5-r12.apk"
-SHA256 = "4990a5e0ba312e478f94cfe431a70efef1538004eb361c8ae424516848be45bb"
+URL = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/musl-1.2.5-r13.apk"
+SHA256 = "359890bc7c4dc5fee7a85192de60a471c987e4664767288578beca60a44db2c8"
 
 
 def main():
