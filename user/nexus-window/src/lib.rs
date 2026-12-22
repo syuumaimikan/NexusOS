@@ -215,6 +215,17 @@ pub trait App {
         let _ = (width, height);
     }
 
+    /// The memory the surface is, as a handle: once before the first frame,
+    /// and again after every resize, which replaces it.
+    ///
+    /// For a program that has something other than the processor fill its
+    /// window -- the GPU, through `nexus_user::gpu3d`, which can take this as
+    /// the backing of a render target and write a frame straight into it.
+    /// The handle stays this crate's: borrow it, do not close it.
+    fn surface(&mut self, handle: Handle, width: u32, height: u32) {
+        let _ = (handle, width, height);
+    }
+
     /// A decoration requested closing. Editors can decline while data is dirty.
     fn close_requested(&mut self) -> bool {
         true
@@ -546,6 +557,7 @@ impl Window {
         let mut sent_at: Option<u64> = None;
         let mut drawn = 0u32;
         let mut ended = Ended::OutOfPatience;
+        app.surface(self.surface, self.width, self.height);
 
         for _ in 0..PATIENCE {
             if !app.running() {
@@ -696,6 +708,7 @@ impl Window {
             self.width = width;
             self.height = height;
             app.resized(self.width, self.height);
+            app.surface(self.surface, self.width, self.height);
             return Heard::Changed;
         }
 

@@ -1,0 +1,19 @@
+[package]
+name = "nexus-cube"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "A cube drawn by the host's GPU through virgl, straight into its window."
+
+[[bin]]
+name = "nexus-cube"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+nexus-user = { path = "../nexus-user" }
+nexus-ui = { path = "../nexus-ui" }
+nexus-window = { path = "../nexus-window" }
+nexus-i18n = { path = "../../shared/nexus-i18n" }
+nexus-virgl = { path = "../../shared/nexus-virgl" }

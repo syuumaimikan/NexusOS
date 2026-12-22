@@ -321,7 +321,7 @@ and the Control Center shows it. On the development machine the renderer is
 ANGLE over Direct3D 11 on the GeForce RTX 5060: the RTX 5060 does the work,
 through QEMU and the host's driver. **This is paravirtual 3D, not a native
 NexusOS driver for the RTX 5060** -- see `rtx-5060.md` for that, which remains
-unfinished. Nothing above the kernel submits 3D work yet; the desktop is still
+unfinished. Programs can draw with it (below); the desktop itself is still
 composed by the CPU.
 
 ### Why the 3D device is a second GPU
@@ -354,6 +354,85 @@ renderer, the triangle and the render device in the log, and takes the
 picture over VNC -- the path a person uses -- with the same colour checks as the
 2D test (23 checks). Without `-Gpu3D` it requires
 `3D: unavailable: not offered by this device` instead (19 checks).
+
+### Programs draw with it
+
+A program gets a 3D context of its own and draws into its own window. Five
+calls, wrapped by `nexus_user::gpu3d`:
+
+| Call | Number | What it does |
+|---|---|---|
+| `Gpu3dOpen` | 37 | Make a virgl context for this program; write the host renderer's name. Returns a handle (read and write, not transferable). `ENODEV` with no 3D device. |
+| `Gpu3dResource` | 38 | Make a 2D texture or a buffer in the context, optionally backed by a memory handle the program holds -- its window surface, for instance. |
+| `Gpu3dSubmit` | 39 | Run a command stream (at most 256 KiB) in the context. |
+| `Gpu3dTransfer` | 40 | Copy a rectangle between a resource and its backing memory, either way. |
+| `Gpu3dFree` | 41 | Destroy a resource. |
+
+The command stream is passed to the host as Linux's virtio-gpu driver passes
+it: virglrenderer decodes and checks it, per context, and a bad stream ruins
+only the context that sent it (the host logs `context N failed to dispatch`).
+What the kernel checks is everything that touches guest memory: a backing must
+be at least `width * height * bytes per pixel` (a short list of formats whose
+size the kernel knows), a transfer's rectangle must lie inside its resource,
+and a context holds at most 256 resources of at most 8192 pixels a side.
+Closing the handle -- or exiting, or crashing -- destroys the context and every
+resource in it on the host (`[gpu ] destroyed 3D context N and the M
+resource(s) in it`); if the GPU is busy at that moment the clean-up is queued
+and done by whoever uses it next. 3D work has its own lock, so a program's
+readback never makes the display's flush wait or fail.
+
+`shared/nexus-virgl` builds the streams: surfaces, framebuffer, viewport,
+clear, blend/rasterizer/depth state, TGSI shaders, vertex elements, inline
+buffer writes, constant buffers and draws, plus the 4x4 matrix arithmetic a
+program needs and a processor without a maths library can do. It has host
+tests (`cargo test -p nexus-virgl`).
+
+**The GPU cube** (`user/nexus-cube`, "3D on the GPU" in the command bar) is
+the program that uses all of it. Its render target is its own window surface,
+so the GPU's frame lands in the memory the compositor shows with no copy by
+the processor: per frame the processor computes one matrix, submits about a
+hundred words, asks for the readback, and draws a line of text on top. The
+transform, lighting, depth test and rasterising happen on the host's GPU.
+Before the first frame it draws a red triangle into the top half of a blue
+screen and reads its own window back -- red at the top, blue at the bottom --
+which proves the format and the orientation; then it checks that the first
+frame has the cube in the middle and the background in the corners:
+
+```
+[gpu ] process p33 "spawned" opened a 3D context
+[user] cube: opened a 3D context on the host's GPU through virgl (ANGLE (NVIDIA, NVIDIA GeForce RTX 5060 (0x00002D05) Direct3D11)
+[user] cube: the GPU drew a test triangle into the window's own memory, the right way up (top #ff0000, bottom #0000ff)
+[user] cube: the first frame has the cube in the middle (#3780bf) and the background in the corners
+[user] cube: 120 frames on the GPU (ANGLE (...)), 1 ms each to draw and read back, 14 frames a second, window 792x453
+[gpu ] destroyed 3D context 2 and the 3 resource(s) in it
+```
+
+Drawing and reading back a 792x453 frame takes about a millisecond. The 10
+to 14 frames a second are the compositor's: it repaints the window, with its
+blur, on the processor, and acknowledges each frame only after that. On a
+machine without the 3D device the same program says why and draws its cube
+with the processor (`raster3d`), so it is never an empty window.
+
+Two things it took to get there, both now in the code:
+
+- A GLES host -- ANGLE is one -- has no `Z24_UNORM_S8_UINT` (19); the host
+  logs `Unknown format is 19`, refuses the resource, and with it the whole
+  stream. `S8_UINT_Z24_UNORM` (20) is GL's `DEPTH24_STENCIL8` and every host
+  has it.
+- The compositor draws its title bar over the top `nexus_ui::TITLE_BAR` (32)
+  rows of every window's surface. The cube is drawn into the rows below it
+  (`Commands::set_viewport_area`), or its centre and its text sit under the
+  title bar.
+
+`scripts/test-gpu3d.ps1` boots with `-Gpu3D`, starts the cube from the
+command bar, requires every line above, saves three frames a second apart,
+closes the window and requires the context to be destroyed.
+`test-gpu3d.ps1 -NoGpu` boots without the device and requires the fallback.
+
+Still missing for programs: sampling textures and fences are untested; there
+is no DRM-style interface, so Linux programs (Mesa) cannot use it; and each
+frame still ends with a readback into memory the compositor reads, rather than
+the compositor itself drawing with the GPU.
 
 ## What is not here
 

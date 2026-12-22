@@ -313,6 +313,10 @@ $CalcElf = Join-Path $RepoRoot "target/x86_64-nexus-user/$Profile/nexus-calc"
 $StagedCalc = Publish-Program -Elf $CalcElf -ProgramDir $ProgramDir -Name 'calc.elf'
 $calcSize = [math]::Round((Get-Item $StagedCalc).Length / 1KB, 1)
 
+$CubeElf = Join-Path $RepoRoot "target/x86_64-nexus-user/$Profile/nexus-cube"
+$StagedCube = Publish-Program -Elf $CubeElf -ProgramDir $ProgramDir -Name 'cube.elf'
+$cubeSize = [math]::Round((Get-Item $StagedCube).Length / 1KB, 1)
+
 $DevmgrElf = Join-Path $RepoRoot "target/x86_64-nexus-user/$Profile/nexus-devmgr"
 $StagedDevmgr = Publish-Program -Elf $DevmgrElf -ProgramDir $ProgramDir -Name 'devmgr.elf'
 $devmgrSize = [math]::Round((Get-Item $StagedDevmgr).Length / 1KB, 1)
@@ -787,6 +791,7 @@ Write-Host "  game       : $gameSize KiB  -> BIN\GAME.ELF on the disk"
 Write-Host "  steam      : $steamSize KiB  -> BIN\STEAM.ELF on the disk"
 Write-Host "  taskmgr    : $taskmgrSize KiB  -> BIN\TASKMGR.ELF on the disk"
 Write-Host "  calc       : $calcSize KiB  -> BIN\CALC.ELF on the disk"
+Write-Host "  cube       : $cubeSize KiB  -> BIN\CUBE.ELF on the disk (draws on the GPU)"
 Write-Host "  devmgr     : $devmgrSize KiB  -> BIN\DEVMGR.ELF on the disk"
 Write-Host "  music      : $musicSize KiB  -> BIN\MUSIC.ELF on the disk"
 Write-Host "  paint      : $paintSize KiB  -> BIN\PAINT.ELF on the disk"

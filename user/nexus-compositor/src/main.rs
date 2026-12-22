@@ -398,6 +398,8 @@ mod desk {
     pub const TASKMGR: &[u8] = b"task";
     /// Start the Calculator.
     pub const CALC: &[u8] = b"calc";
+    /// Start the cube the host's GPU draws.
+    pub const CUBE: &[u8] = b"cube";
     /// Start the Device Manager.
     pub const DEVMGR: &[u8] = b"devm";
     /// Start the Synthesizer & Music Studio.
@@ -694,6 +696,7 @@ const GAME: &[u8] = b"BIN/GAME.ELF";
 const STEAM: &[u8] = b"BIN/STEAM.ELF";
 const TASKMGR: &[u8] = b"BIN/TASKMGR.ELF";
 const CALC: &[u8] = b"BIN/CALC.ELF";
+const CUBE: &[u8] = b"BIN/CUBE.ELF";
 const DEVMGR: &[u8] = b"BIN/DEVMGR.ELF";
 const MUSIC: &[u8] = b"BIN/MUSIC.ELF";
 const PAINT: &[u8] = b"BIN/PAINT.ELF";
@@ -2464,6 +2467,7 @@ fn start_program(
             LAUNCHER => "Command bar",
             CONTROL => "Control Center",
             SETTINGS_WINDOW => "Appearance",
+            CUBE => "GPU 3D",
             _ => "Nexus",
         },
         workspace: wm::current_workspace(),
@@ -3392,6 +3396,9 @@ enum What {
     TaskMgr,
     /// Calculator & Programmer Tool.
     Calc,
+    /// A cube drawn by the host's GPU, lent nothing: the GPU is reached
+    /// through the kernel, like the clock.
+    Cube,
     /// Device Manager.
     DevMgr,
     /// Synthesizer & Music Studio.
@@ -3514,6 +3521,7 @@ fn launched(asked: &[u8]) -> Option<Launched> {
         tag if tag == desk::STEAM => Launched::Window(What::Steam),
         tag if tag == desk::TASKMGR => Launched::Window(What::TaskMgr),
         tag if tag == desk::CALC => Launched::Window(What::Calc),
+        tag if tag == desk::CUBE => Launched::Window(What::Cube),
         tag if tag == desk::DEVMGR => Launched::Window(What::DevMgr),
         tag if tag == desk::MUSIC => Launched::Window(What::Music),
         tag if tag == desk::PAINT => Launched::Window(What::Paint),
@@ -3773,6 +3781,9 @@ fn read_shell(
 
     if message == desk::CALC {
         return open_window(screen, set, tiles, focus, order, What::Calc);
+    }
+    if message == desk::CUBE {
+        return open_window(screen, set, tiles, focus, order, What::Cube);
     }
     if message == desk::NETOOL {
         return open_window(screen, set, tiles, focus, order, What::Netool);
@@ -4063,6 +4074,18 @@ fn open_window(
         }
         What::Calc => start_program(
             CALC,
+            Placement {
+                index: slot,
+                x: screen.x + GAP + step,
+                y: screen.y + GAP + step,
+                width,
+                height,
+            },
+            0,
+            &[],
+        )?,
+        What::Cube => start_program(
+            CUBE,
             Placement {
                 index: slot,
                 x: screen.x + GAP + step,
@@ -4570,6 +4593,9 @@ fn open_window(
             }
             What::Calc => {
                 "compositor: started the graphical calculator"
+            }
+            What::Cube => {
+                "compositor: started the GPU cube, which draws through virgl into its own surface"
             }
             What::DevMgr => {
                 "compositor: started the hardware device manager"

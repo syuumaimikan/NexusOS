@@ -169,6 +169,11 @@ const ENTRIES: &[Entry] = &[
         grave: false,
     },
     Entry {
+        key: "shell.cube",
+        tag: b"cube",
+        grave: false,
+    },
+    Entry {
         key: "shell.devmgr",
         tag: b"devm",
         grave: false,

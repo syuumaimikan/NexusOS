@@ -431,3 +431,6 @@ boot.stage.clock = 時計
 boot.stage.input = 入力
 boot.stage.services = サービス
 boot.stage.desktop = デスクトップ
+shell.cube = GPUで3D描画
+cube.gpu = GPU: {renderer} (virgl経由), 1フレーム {ms} ms
+cube.cpu = GPUではなくCPUで描画中 ({why})

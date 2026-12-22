@@ -570,11 +570,30 @@ pub enum Call {
     PipeCreate = 34,
     NodeSymlink = 35,
     NodeReadLink = 36,
+    /// Open a 3D context on the host's GPU. `(pointer, capacity)`: the
+    /// renderer's name is written there, cut to fit, and the handle returned.
+    ///
+    /// The calls from here to [`Call::Gpu3dFree`] are what a program draws on
+    /// the GPU with: resources in its own context, command streams passed to
+    /// the host's virglrenderer, and transfers between resources and memory
+    /// the program holds. See `docs/gpu.md`.
+    Gpu3dOpen = 37,
+    /// Make a resource in a context. `(context, target | format << 8 |
+    /// bind << 32, width | height << 32, memory)`, where `memory` is a memory
+    /// handle to back it or `u64::MAX` for none. Returns its identifier.
+    Gpu3dResource = 38,
+    /// Run a command stream. `(context, pointer, length)`.
+    Gpu3dSubmit = 39,
+    /// Copy a rectangle between a resource and its memory. `(context,
+    /// resource, x | y << 32, width | height << 32, to_host)`.
+    Gpu3dTransfer = 40,
+    /// Destroy a resource. `(context, resource)`.
+    Gpu3dFree = 41,
 }
 
 impl Call {
     /// How many calls exist.
-    pub const COUNT: usize = 37;
+    pub const COUNT: usize = 42;
 
     /// The call `number` names, if it names one.
     fn from_number(number: u64) -> Option<Self> {
@@ -616,6 +635,11 @@ impl Call {
             34 => Some(Self::PipeCreate),
             35 => Some(Self::NodeSymlink),
             36 => Some(Self::NodeReadLink),
+            37 => Some(Self::Gpu3dOpen),
+            38 => Some(Self::Gpu3dResource),
+            39 => Some(Self::Gpu3dSubmit),
+            40 => Some(Self::Gpu3dTransfer),
+            41 => Some(Self::Gpu3dFree),
             _ => None,
         }
     }
@@ -839,6 +863,13 @@ extern "sysv64" fn dispatch(
         Some(Call::Random) => random(argument0, argument1),
         Some(Call::DisplayFlush) => display_flush(argument0, argument1, argument2),
         Some(Call::PipeCreate) => pipe_create(),
+        Some(Call::Gpu3dOpen) => gpu3d_open(argument0, argument1),
+        Some(Call::Gpu3dResource) => gpu3d_resource(argument0, argument1, argument2, argument3),
+        Some(Call::Gpu3dSubmit) => gpu3d_submit(argument0, argument1, argument2),
+        Some(Call::Gpu3dTransfer) => {
+            gpu3d_transfer(argument0, argument1, argument2, argument3, argument4)
+        }
+        Some(Call::Gpu3dFree) => gpu3d_free(argument0, argument1),
         None => {
             UNKNOWN.fetch_add(1, Ordering::Relaxed);
             kprintln!("[sys ] unimplemented system call {number}");
@@ -1768,6 +1799,172 @@ fn random(pointer: u64, length: u64) -> u64 {
     // about to be reused by whatever runs next on this kernel stack.
     scratch.fill(0);
     written
+}
+
+// -- 3D on the host's GPU --------------------------------------------------------
+
+/// What a driver refusal looks like from user mode.
+fn gpu3d_error(refusal: crate::drivers::virtio_gpu::Refusal) -> u64 {
+    use crate::drivers::virtio_gpu::Refusal;
+    match refusal {
+        Refusal::NoDevice => ENODEV,
+        Refusal::Invalid | Refusal::Host => EINVAL,
+        Refusal::Limit => ETOOBIG,
+    }
+}
+
+/// The context a handle names, for a caller that may draw with it.
+fn caller_gpu3d(
+    handle: u64,
+) -> Result<alloc::sync::Arc<crate::drivers::virtio_gpu::Context3d>, u64> {
+    let process = caller()?;
+    let handle = u32::try_from(handle).map_err(|_| EBADF)?;
+    process
+        .handles
+        .gpu3d(handle, crate::ipc::Rights::READ | crate::ipc::Rights::WRITE)
+        .map_err(handle_error)
+}
+
+/// [`Call::Gpu3dOpen`]: a context of the caller's own on the host's GPU.
+///
+/// The handle carries read and write and not transfer: a context is one
+/// program's state on the host, and handing it to another would be two
+/// programs drawing into each other's resources.
+fn gpu3d_open(pointer: u64, capacity: u64) -> u64 {
+    let process = match caller() {
+        Ok(process) => process,
+        Err(error) => return error,
+    };
+    let context = match crate::drivers::virtio_gpu::Context3d::open(process.name.as_str()) {
+        Ok(context) => context,
+        Err(refusal) => return gpu3d_error(refusal),
+    };
+    if capacity > 0 {
+        let name = crate::drivers::virtio_gpu::renderer().unwrap_or_default();
+        let Some((pointer, length)) = user_range_for(&process, pointer, capacity, 4096, true)
+        else {
+            return EINVAL;
+        };
+        let shown = name.len().min(length);
+        // SAFETY: checked above to be writable user memory of `length` bytes.
+        unsafe {
+            core::ptr::write_bytes(pointer as *mut u8, 0, length);
+            core::ptr::copy_nonoverlapping(name.as_ptr(), pointer as *mut u8, shown);
+        }
+    }
+    let handle = process.handles.insert(
+        crate::ipc::Object::Gpu3d(context),
+        crate::ipc::Rights::READ | crate::ipc::Rights::WRITE,
+    );
+    kprintln!(
+        "[gpu ] process {} \"{}\" opened a 3D context",
+        process.id,
+        process.name.as_str()
+    );
+    u64::from(handle)
+}
+
+/// [`Call::Gpu3dResource`]: a texture or buffer in the caller's context.
+///
+/// The backing, when there is one, is a memory object the caller may write:
+/// the host writes rendered pixels into it, so read-only memory would be a
+/// way to change what the caller was only lent to look at.
+fn gpu3d_resource(context: u64, kind: u64, size: u64, memory: u64) -> u64 {
+    let context = match caller_gpu3d(context) {
+        Ok(context) => context,
+        Err(error) => return error,
+    };
+    let backing = if memory == u64::MAX {
+        None
+    } else {
+        let process = match caller() {
+            Ok(process) => process,
+            Err(error) => return error,
+        };
+        let Ok(memory) = u32::try_from(memory) else {
+            return EBADF;
+        };
+        match process
+            .handles
+            .memory(memory, crate::ipc::Rights::READ | crate::ipc::Rights::WRITE)
+        {
+            Ok(memory) => Some(memory),
+            Err(error) => return handle_error(error),
+        }
+    };
+    let target = (kind & 0xff) as u32;
+    let format = ((kind >> 8) & 0xff_ffff) as u32;
+    let bind = (kind >> 32) as u32;
+    match context.create(
+        target,
+        format,
+        bind,
+        size as u32,
+        (size >> 32) as u32,
+        backing,
+    ) {
+        Ok(id) => u64::from(id),
+        Err(refusal) => gpu3d_error(refusal),
+    }
+}
+
+/// [`Call::Gpu3dSubmit`]: run a command stream in the caller's context.
+///
+/// Copied in before it is handed over, so the program cannot change the
+/// stream while the host is reading it.
+fn gpu3d_submit(context: u64, pointer: u64, length: u64) -> u64 {
+    let context = match caller_gpu3d(context) {
+        Ok(context) => context,
+        Err(error) => return error,
+    };
+    let limit = crate::drivers::virtio_gpu::MAX_STREAM as u64;
+    let Some((pointer, length)) = user_range(pointer, length, limit) else {
+        return EINVAL;
+    };
+    // SAFETY: checked above to lie inside the caller's mapped user memory.
+    let stream = unsafe { core::slice::from_raw_parts(pointer as *const u8, length) }.to_vec();
+    match context.submit(&stream) {
+        Ok(()) => 0,
+        Err(refusal) => gpu3d_error(refusal),
+    }
+}
+
+/// [`Call::Gpu3dTransfer`]: copy a rectangle between a resource and the
+/// memory behind it.
+fn gpu3d_transfer(context: u64, resource: u64, origin: u64, size: u64, to_host: u64) -> u64 {
+    let context = match caller_gpu3d(context) {
+        Ok(context) => context,
+        Err(error) => return error,
+    };
+    let Ok(resource) = u32::try_from(resource) else {
+        return EINVAL;
+    };
+    match context.transfer(
+        resource,
+        origin as u32,
+        (origin >> 32) as u32,
+        size as u32,
+        (size >> 32) as u32,
+        to_host != 0,
+    ) {
+        Ok(()) => 0,
+        Err(refusal) => gpu3d_error(refusal),
+    }
+}
+
+/// [`Call::Gpu3dFree`]: destroy one resource.
+fn gpu3d_free(context: u64, resource: u64) -> u64 {
+    let context = match caller_gpu3d(context) {
+        Ok(context) => context,
+        Err(error) => return error,
+    };
+    let Ok(resource) = u32::try_from(resource) else {
+        return EINVAL;
+    };
+    match context.free(resource) {
+        Ok(()) => 0,
+        Err(refusal) => gpu3d_error(refusal),
+    }
 }
 
 // -- Processes -----------------------------------------------------------------

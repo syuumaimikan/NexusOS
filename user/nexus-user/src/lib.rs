@@ -176,6 +176,11 @@ enum Call {
     DisplayFlush = 33,
     NodeSymlink = 35,
     NodeReadLink = 36,
+    Gpu3dOpen = 37,
+    Gpu3dResource = 38,
+    Gpu3dSubmit = 39,
+    Gpu3dTransfer = 40,
+    Gpu3dFree = 41,
 }
 
 /// Make a system call.
@@ -1269,5 +1274,170 @@ pub mod heap {
             // with this layout.
             lock(|heap| unsafe { heap.deallocate(pointer, layout) });
         }
+    }
+}
+
+/// Drawing on the host's GPU, through virgl.
+///
+/// A program opens a context, makes resources in it -- textures to draw into
+/// and buffers to draw from -- and submits command streams that the host's
+/// virglrenderer runs on its GPU. Rendered pixels come back by a transfer into
+/// memory the program holds, and that memory can be the window's own surface,
+/// so a frame goes from the GPU to the screen without passing through the
+/// processor. `nexus-virgl` builds the command streams.
+///
+/// This is paravirtual 3D: the guest has no driver for the physical GPU, and
+/// the host's driver does the work. On a machine whose display device has no
+/// 3D, [`open`] answers [`Error::NoDevice`].
+pub mod gpu3d {
+    use super::{check, syscall, Call, Error, Handle};
+
+    /// The two kinds of resource the kernel allows.
+    pub const TARGET_BUFFER: u32 = 0;
+    pub const TARGET_TEXTURE_2D: u32 = 2;
+
+    /// Formats, as virgl numbers them.
+    pub const FORMAT_B8G8R8A8_UNORM: u32 = 1;
+    pub const FORMAT_B8G8R8X8_UNORM: u32 = 2;
+    pub const FORMAT_Z16_UNORM: u32 = 16;
+    pub const FORMAT_Z32_FLOAT: u32 = 18;
+    /// The depth format to use: GL's DEPTH24_STENCIL8. A GLES host (ANGLE)
+    /// has no Z24_UNORM_S8_UINT (19).
+    pub const FORMAT_S8_UINT_Z24_UNORM: u32 = 20;
+    pub const FORMAT_Z24X8_UNORM: u32 = 21;
+    pub const FORMAT_R32_FLOAT: u32 = 28;
+    pub const FORMAT_R32G32B32A32_FLOAT: u32 = 31;
+    pub const FORMAT_R8_UNORM: u32 = 64;
+    pub const FORMAT_R8G8B8A8_UNORM: u32 = 67;
+
+    /// What a resource will be bound as.
+    pub const BIND_DEPTH_STENCIL: u32 = 1 << 0;
+    pub const BIND_RENDER_TARGET: u32 = 1 << 1;
+    pub const BIND_SAMPLER_VIEW: u32 = 1 << 3;
+    pub const BIND_VERTEX_BUFFER: u32 = 1 << 4;
+    pub const BIND_INDEX_BUFFER: u32 = 1 << 5;
+    pub const BIND_CONSTANT_BUFFER: u32 = 1 << 6;
+
+    /// Open a context. The host renderer's name is written into `name`, cut
+    /// to fit and padded with zeros; pass an empty slice to skip it.
+    pub fn open(name: &mut [u8]) -> Result<Handle, Error> {
+        // SAFETY: the kernel checks the buffer and writes at most its length.
+        let result = unsafe {
+            syscall(
+                Call::Gpu3dOpen,
+                name.as_mut_ptr() as u64,
+                name.len() as u64,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        check(result).map(|handle| Handle(handle as u32))
+    }
+
+    /// Make a resource. `backing` is the memory the host reads and writes for
+    /// transfers; a resource only drawn into on the GPU, such as a depth
+    /// buffer, needs none.
+    pub fn resource(
+        context: Handle,
+        target: u32,
+        format: u32,
+        bind: u32,
+        width: u32,
+        height: u32,
+        backing: Option<Handle>,
+    ) -> Result<u32, Error> {
+        let kind = u64::from(target) | (u64::from(format) << 8) | (u64::from(bind) << 32);
+        let size = u64::from(width) | (u64::from(height) << 32);
+        let memory = backing.map_or(u64::MAX, |handle| u64::from(handle.0));
+        // SAFETY: takes integers only.
+        let result = unsafe {
+            syscall(
+                Call::Gpu3dResource,
+                u64::from(context.0),
+                kind,
+                size,
+                memory,
+                0,
+                0,
+            )
+        };
+        check(result).map(|id| id as u32)
+    }
+
+    /// Run a command stream.
+    pub fn submit(context: Handle, stream: &[u32]) -> Result<(), Error> {
+        // SAFETY: the kernel copies the stream in before it is used.
+        let result = unsafe {
+            syscall(
+                Call::Gpu3dSubmit,
+                u64::from(context.0),
+                stream.as_ptr() as u64,
+                (stream.len() * 4) as u64,
+                0,
+                0,
+                0,
+            )
+        };
+        check(result).map(|_| ())
+    }
+
+    fn transfer(
+        context: Handle,
+        resource: u32,
+        rectangle: (u32, u32, u32, u32),
+        to_host: bool,
+    ) -> Result<(), Error> {
+        let (x, y, width, height) = rectangle;
+        // SAFETY: takes integers only; the kernel checks the rectangle against
+        // the resource.
+        let result = unsafe {
+            syscall(
+                Call::Gpu3dTransfer,
+                u64::from(context.0),
+                u64::from(resource),
+                u64::from(x) | (u64::from(y) << 32),
+                u64::from(width) | (u64::from(height) << 32),
+                u64::from(to_host),
+                0,
+            )
+        };
+        check(result).map(|_| ())
+    }
+
+    /// Bring a rectangle of a resource from the GPU into its backing memory.
+    pub fn read(
+        context: Handle,
+        resource: u32,
+        rectangle: (u32, u32, u32, u32),
+    ) -> Result<(), Error> {
+        transfer(context, resource, rectangle, false)
+    }
+
+    /// Send a rectangle of a resource's backing memory to the GPU.
+    pub fn write(
+        context: Handle,
+        resource: u32,
+        rectangle: (u32, u32, u32, u32),
+    ) -> Result<(), Error> {
+        transfer(context, resource, rectangle, true)
+    }
+
+    /// Destroy a resource.
+    pub fn free(context: Handle, resource: u32) -> Result<(), Error> {
+        // SAFETY: takes integers only.
+        let result = unsafe {
+            syscall(
+                Call::Gpu3dFree,
+                u64::from(context.0),
+                u64::from(resource),
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        check(result).map(|_| ())
     }
 }

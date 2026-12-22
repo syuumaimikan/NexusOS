@@ -107,7 +107,7 @@ $HostLibraries = @(
     'nexus-inflate', 'nexus-json', 'nexus-look', 'nexus-machine', 'nexus-mm', 'nexus-net',
     'nexus-netclient', 'nexus-nvidia', 'nexus-pkg', 'nexus-shellwords', 'nexus-time', 'nexus-tls', 'nexus-update',
     'nexus-user', 'nexus-utf8', 'nexus-window', 'nexus-lang', 'nexus-archive', 'nexus-render3d', 'nexus-netscan',
-    'nexus-spirv'
+    'nexus-spirv', 'nexus-virgl'
 )
 
 # Programs that run on the development machine rather than on Nexus: the package
@@ -129,7 +129,7 @@ $Programs = @(
     'nexus-api', 'nexus-count', 'nexus-solid', 'nexus-netool', 'nexus-launch', 'nexus-control', 'nexus-ls', 'nexus-nex', 'nexus-settings',
     'nexus-setup', 'nexus-shell', 'nexus-store', 'nexus-term', 'nexus-text', 'nexus-ui',
     'nexus-unpack', 'nexus-updater', 'nexus-view', 'nexus-wall', 'nexus-game', 'nexus-steam',
-    'nexus-taskmgr', 'nexus-calc', 'nexus-devmgr',
+    'nexus-taskmgr', 'nexus-calc', 'nexus-cube', 'nexus-devmgr',
     'nexus-music', 'nexus-paint', 'nexus-archiver'
 )
 

@@ -164,6 +164,17 @@ name = "nexus-crypto"
 version = "0.1.0"
 
 [[package]]
+name = "nexus-cube"
+version = "0.1.0"
+dependencies = [
+ "nexus-i18n",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-virgl",
+ "nexus-window",
+]
+
+[[package]]
 name = "nexus-devmgr"
 version = "0.1.0"
 dependencies = [
@@ -630,6 +641,10 @@ dependencies = [
  "nexus-user",
  "nexus-window",
 ]
+
+[[package]]
+name = "nexus-virgl"
+version = "0.1.0"
 
 [[package]]
 name = "nexus-wall"

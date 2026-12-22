@@ -521,6 +521,9 @@ pub enum Object {
     /// it calls `listen` or `connect`: the socket it made is the socket it now
     /// has a connection on. See [`crate::socket::Socket`].
     Socket(Arc<crate::socket::Socket>),
+    /// A context on the host's GPU, through virgl. See
+    /// [`crate::drivers::virtio_gpu::Context3d`].
+    Gpu3d(Arc<crate::drivers::virtio_gpu::Context3d>),
 }
 
 /// A view of the machine's log, and which of a program's streams it is.
@@ -559,6 +562,7 @@ impl Object {
                 }
             }
             Self::Console(_) => "console",
+            Self::Gpu3d(_) => "3D context",
             Self::Counter(_) => "event counter",
             Self::ProcessData(_) => "process information",
             Self::Random(_) => "random source",
@@ -691,6 +695,23 @@ impl HandleTable {
         }
         match &handle.object {
             Object::Memory(memory) => Ok(Arc::clone(memory)),
+            _ => Err(HandleError::WrongKind),
+        }
+    }
+
+    /// The 3D context `id` names, if it names one and carries `needed`.
+    pub fn gpu3d(
+        &self,
+        id: u32,
+        needed: Rights,
+    ) -> Result<Arc<crate::drivers::virtio_gpu::Context3d>, HandleError> {
+        let entries = self.entries.lock();
+        let handle = entries.get(&id).ok_or(HandleError::NotFound)?;
+        if !handle.rights.contains(needed) {
+            return Err(HandleError::Denied);
+        }
+        match &handle.object {
+            Object::Gpu3d(context) => Ok(Arc::clone(context)),
             _ => Err(HandleError::WrongKind),
         }
     }

@@ -431,3 +431,6 @@ boot.stage.clock = Clock
 boot.stage.input = Input
 boot.stage.services = Services
 boot.stage.desktop = Desktop
+shell.cube = 3D on the GPU
+cube.gpu = GPU: {renderer} via virgl, {ms} ms a frame
+cube.cpu = Drawn by the processor, not the GPU ({why})

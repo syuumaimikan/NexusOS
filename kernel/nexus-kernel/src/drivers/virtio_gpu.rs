@@ -116,12 +116,17 @@ mod command {
     pub const SET_SCANOUT: u32 = 0x0103;
     pub const RESOURCE_FLUSH: u32 = 0x0104;
     pub const TRANSFER_TO_HOST_2D: u32 = 0x0105;
+    pub const RESOURCE_UNREF: u32 = 0x0102;
     pub const RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+    pub const RESOURCE_DETACH_BACKING: u32 = 0x0107;
     pub const GET_CAPSET_INFO: u32 = 0x0108;
     pub const GET_CAPSET: u32 = 0x0109;
     pub const CTX_CREATE: u32 = 0x0200;
+    pub const CTX_DESTROY: u32 = 0x0201;
     pub const CTX_ATTACH_RESOURCE: u32 = 0x0202;
+    pub const CTX_DETACH_RESOURCE: u32 = 0x0203;
     pub const RESOURCE_CREATE_3D: u32 = 0x0204;
+    pub const TRANSFER_TO_HOST_3D: u32 = 0x0205;
     pub const TRANSFER_FROM_HOST_3D: u32 = 0x0206;
     pub const SUBMIT_3D: u32 = 0x0207;
 }
@@ -1082,6 +1087,11 @@ fn order_for(bytes: usize) -> usize {
 /// plain device, and this one renders.
 static RENDER: IrqSpinLock<Option<Gpu>> = IrqSpinLock::new(None);
 
+/// The render device's own gate. Not [`BUSY`]: that one guards the display's
+/// queue, and a flush that found it held by a long readback on the other
+/// device would give up and leave the screen a frame behind.
+static RENDER_BUSY: AtomicBool = AtomicBool::new(false);
+
 /// What the 3D self-test found, for the monitor and for programs to ask.
 static VIRGL_RESULT: IrqSpinLock<Option<alloc::string::String>> = IrqSpinLock::new(None);
 
@@ -1393,7 +1403,8 @@ pub fn virgl_self_test() -> bool {
         );
         return false;
     }
-    if BUSY.swap(true, Ordering::Acquire) {
+    let gate = if render { &RENDER_BUSY } else { &BUSY };
+    if gate.swap(true, Ordering::Acquire) {
         return false;
     }
     // SAFETY: the queue is live, the gate is held, and every command is built
@@ -1403,7 +1414,7 @@ pub fn virgl_self_test() -> bool {
     if let Some(held) = home.lock().as_mut() {
         held.seen = gpu.seen;
     }
-    BUSY.store(false, Ordering::Release);
+    gate.store(false, Ordering::Release);
     match outcome {
         Ok(renderer) => {
             *VIRGL_RESULT.lock() = Some(renderer);
@@ -1698,4 +1709,482 @@ fn longest_text(bytes: &[u8]) -> Option<alloc::string::String> {
             .trim_end()
             .into()
     })
+}
+
+// -- 3D for programs -----------------------------------------------------------
+//
+// What a program gets is what Linux's virtio-gpu driver gives one: a virgl
+// context of its own, resources attached to it, and a pipe for command streams.
+// The streams are passed through unread. That is safe for the same reason it is
+// on Linux: the host's virglrenderer decodes every stream against the context
+// it arrived in, and a context can name only the resources attached to it --
+// which only this driver attaches. What the kernel does check is everything
+// that touches guest memory: which pages back a resource, and which rectangle of
+// them a transfer may write.
+
+/// Context identifiers for programs start here; 1 is the self-test's.
+static NEXT_CONTEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2);
+
+/// Resource identifiers on the render device; the self-test holds 2 and 3.
+static NEXT_RESOURCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(16);
+
+/// The most resources one context may hold.
+const MAX_RESOURCES: usize = 256;
+
+/// The longest command stream one submission may carry.
+pub const MAX_STREAM: usize = 256 * 1024;
+
+/// The largest side of a texture a program may ask for.
+const MAX_SIDE: u32 = 8192;
+
+/// Why a program's 3D request was not carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// There is no working virgl device.
+    NoDevice,
+    /// The request does not describe anything this driver allows.
+    Invalid,
+    /// A limit: too many resources, too long a stream, no memory to stage it.
+    Limit,
+    /// The host refused it, or never answered.
+    Host,
+}
+
+/// One program's 3D context and what is attached to it.
+///
+/// Held through a handle. When the last handle goes -- closed, or the process
+/// ends -- the context and every resource in it are destroyed on the host, and
+/// only then are the pages that backed them let go.
+pub struct Context3d {
+    id: u32,
+    resources: IrqSpinLock<alloc::vec::Vec<Resource3d>>,
+}
+
+/// A resource, and what is needed to check transfers against it.
+struct Resource3d {
+    id: u32,
+    target: u32,
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u32,
+    /// The pages the host reads and writes, kept alive for as long as the
+    /// host may touch them.
+    backing: Option<alloc::sync::Arc<crate::ipc::MemoryObject>>,
+}
+
+/// What a context that went away left behind, for whoever next holds the
+/// gate: a handle can be dropped while a lock is held, and the gate is not
+/// something to wait for there.
+struct Leftover {
+    context: u32,
+    resources: alloc::vec::Vec<Resource3d>,
+}
+
+static LEFTOVERS: IrqSpinLock<alloc::vec::Vec<Leftover>> = IrqSpinLock::new(alloc::vec::Vec::new());
+
+/// The device programs' 3D goes to, and its gate.
+fn render_device() -> Option<(&'static IrqSpinLock<Option<Gpu>>, &'static AtomicBool)> {
+    if RENDER.lock().is_some() {
+        return Some((&RENDER, &RENDER_BUSY));
+    }
+    if GPU.lock().is_some_and(|gpu| gpu.virgl) {
+        return Some((&GPU, &BUSY));
+    }
+    None
+}
+
+/// Run `work` with the render device to itself.
+///
+/// `wait` says whether to yield until the gate is free or to give up at once.
+/// Leftovers are cleared on the way in and on the way out, so a context dropped
+/// while somebody else held the gate is torn down by the next one through.
+fn with_render<R>(wait: bool, work: impl FnOnce(&mut Gpu) -> R) -> Option<R> {
+    let (home, gate) = render_device()?;
+    while gate.swap(true, Ordering::Acquire) {
+        if !wait {
+            return None;
+        }
+        crate::sched::yield_now();
+    }
+    let Some(mut gpu) = *home.lock() else {
+        gate.store(false, Ordering::Release);
+        return None;
+    };
+    clear_leftovers(&mut gpu);
+    let answer = work(&mut gpu);
+    clear_leftovers(&mut gpu);
+    if let Some(held) = home.lock().as_mut() {
+        held.seen = gpu.seen;
+    }
+    gate.store(false, Ordering::Release);
+    Some(answer)
+}
+
+fn clear_leftovers(gpu: &mut Gpu) {
+    loop {
+        let next = LEFTOVERS.lock().pop();
+        let Some(leftover) = next else {
+            return;
+        };
+        for resource in &leftover.resources {
+            // SAFETY: the caller holds the gate for this device.
+            unsafe { destroy_resource(gpu, leftover.context, resource) };
+        }
+        let destroy = header_in(command::CTX_DESTROY, leftover.context);
+        // SAFETY: as above.
+        if unsafe { expect_ok(gpu, &destroy, "destroying a program's 3D context") } {
+            kprintln!(
+                "[gpu ] destroyed 3D context {} and the {} resource(s) in it",
+                leftover.context,
+                leftover.resources.len()
+            );
+        }
+        // The backing pages go here, after the host has let go of them.
+        drop(leftover);
+    }
+}
+
+/// Take a resource off its context and out of the host.
+///
+/// # Safety
+///
+/// The caller must hold the device's gate.
+unsafe fn destroy_resource(gpu: &mut Gpu, context: u32, resource: &Resource3d) {
+    let mut detach = header_in(command::CTX_DETACH_RESOURCE, context);
+    words(&mut detach, &[resource.id, 0]);
+    // SAFETY: upheld by the caller.
+    unsafe { expect_ok(gpu, &detach, "detaching a resource from a 3D context") };
+    if resource.backing.is_some() {
+        let mut detach = header(command::RESOURCE_DETACH_BACKING);
+        words(&mut detach, &[resource.id, 0]);
+        // SAFETY: upheld by the caller.
+        unsafe { expect_ok(gpu, &detach, "taking a resource's memory back") };
+    }
+    let mut unref = header(command::RESOURCE_UNREF);
+    words(&mut unref, &[resource.id, 0]);
+    // SAFETY: upheld by the caller.
+    unsafe { expect_ok(gpu, &unref, "releasing a 3D resource") };
+}
+
+/// Bytes per pixel of the formats a program may create, or `None` for the
+/// rest. A short list on purpose: each entry is a size this driver trusts
+/// when it works out how much memory a transfer may write.
+fn bytes_per_pixel(format: u32) -> Option<u32> {
+    match format {
+        // B8G8R8A8, B8G8R8X8, Z32_FLOAT, the three 24-bit depth formats
+        // (Z24_UNORM_S8_UINT, S8_UINT_Z24_UNORM, Z24X8_UNORM), R32_FLOAT,
+        // R8G8B8A8.
+        1 | 2 | 18 | 19 | 20 | 21 | 28 | 67 => Some(4),
+        // Z16_UNORM.
+        16 => Some(2),
+        // R32G32B32A32_FLOAT.
+        31 => Some(16),
+        // R8_UNORM, which is what a buffer is.
+        64 => Some(1),
+        _ => None,
+    }
+}
+
+/// Bind flags a program may ask for: depth/stencil, render target, sampler
+/// view, vertex, index and constant buffer.
+const ALLOWED_BINDS: u32 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6);
+
+impl Context3d {
+    /// Make a context for a program, named after it on the host.
+    pub fn open(name: &str) -> Result<alloc::sync::Arc<Self>, Refusal> {
+        if renderer().is_none() {
+            return Err(Refusal::NoDevice);
+        }
+        let id = NEXT_CONTEXT.fetch_add(1, Ordering::Relaxed);
+        let bytes = name.as_bytes();
+        let bytes = &bytes[..bytes.len().min(63)];
+        // SAFETY: `with_render` holds the gate.
+        let made = with_render(true, |gpu| unsafe { create_context(gpu, id, bytes) })
+            .ok_or(Refusal::NoDevice)?;
+        if !made {
+            return Err(Refusal::Host);
+        }
+        Ok(alloc::sync::Arc::new(Self {
+            id,
+            resources: IrqSpinLock::new(alloc::vec::Vec::new()),
+        }))
+    }
+
+    /// Create a resource in this context, optionally backed by `backing`, and
+    /// return the identifier a command stream names it by.
+    ///
+    /// Only 2D textures and buffers, with one level, one layer and one sample:
+    /// enough to draw with, and every size below can be checked.
+    pub fn create(
+        &self,
+        target: u32,
+        format: u32,
+        bind: u32,
+        width: u32,
+        height: u32,
+        backing: Option<alloc::sync::Arc<crate::ipc::MemoryObject>>,
+    ) -> Result<u32, Refusal> {
+        let bytes_per_pixel = bytes_per_pixel(format).ok_or(Refusal::Invalid)?;
+        if bind & !ALLOWED_BINDS != 0 || width == 0 || height == 0 {
+            return Err(Refusal::Invalid);
+        }
+        match target {
+            virgl::TARGET_BUFFER => {
+                if format != virgl::FORMAT_R8_UNORM
+                    || height != 1
+                    || width as usize > crate::ipc::MAX_MEMORY_OBJECT
+                {
+                    return Err(Refusal::Invalid);
+                }
+            }
+            virgl::TARGET_TEXTURE_2D => {
+                if width > MAX_SIDE || height > MAX_SIDE {
+                    return Err(Refusal::Invalid);
+                }
+            }
+            _ => return Err(Refusal::Invalid),
+        }
+        let needed = u64::from(width) * u64::from(height) * u64::from(bytes_per_pixel);
+        if let Some(memory) = &backing {
+            if (memory.size() as u64) < needed {
+                return Err(Refusal::Invalid);
+            }
+        }
+        if self.resources.lock().len() >= MAX_RESOURCES {
+            return Err(Refusal::Limit);
+        }
+
+        let id = NEXT_RESOURCE.fetch_add(1, Ordering::Relaxed);
+        let context = self.id;
+        let resource = Resource3d {
+            id,
+            target,
+            width,
+            height,
+            bytes_per_pixel,
+            backing,
+        };
+        let outcome = with_render(true, |gpu| {
+            let mut create = header(command::RESOURCE_CREATE_3D);
+            words(
+                &mut create,
+                &[id, target, format, bind, width, height, 1, 1, 0, 0, 0, 0],
+            );
+            // SAFETY: `with_render` holds the gate.
+            if !unsafe { expect_ok(gpu, &create, "creating a program's 3D resource") } {
+                return Err(Refusal::Host);
+            }
+            let mut attach = header_in(command::CTX_ATTACH_RESOURCE, context);
+            words(&mut attach, &[id, 0]);
+            // SAFETY: as above.
+            let attached = unsafe { expect_ok(gpu, &attach, "attaching a program's resource") };
+            let backed = match &resource.backing {
+                // SAFETY: as above, and the object outlives the resource.
+                Some(memory) if attached => unsafe { attach_memory(gpu, id, memory, needed) },
+                _ => attached,
+            };
+            if !backed {
+                let mut unref = header(command::RESOURCE_UNREF);
+                words(&mut unref, &[id, 0]);
+                // SAFETY: as above.
+                unsafe { expect_ok(gpu, &unref, "releasing a resource that failed") };
+                return Err(Refusal::Host);
+            }
+            Ok(())
+        })
+        .ok_or(Refusal::NoDevice)?;
+        outcome?;
+        self.resources.lock().push(resource);
+        Ok(id)
+    }
+
+    /// Run a command stream in this context.
+    pub fn submit(&self, stream: &[u8]) -> Result<(), Refusal> {
+        if stream.is_empty() || stream.len() > MAX_STREAM || !stream.len().is_multiple_of(4) {
+            return Err(Refusal::Invalid);
+        }
+        let order = order_for(stream.len());
+        let physical = memory::allocate_block(order).ok_or(Refusal::Limit)?;
+        // SAFETY: the block was just allocated and is at least this long.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                stream.as_ptr(),
+                layout::phys_to_virt(physical) as *mut u8,
+                stream.len(),
+            );
+        }
+        let context = self.id;
+        let answered = with_render(true, |gpu| {
+            let mut submit = header_in(command::SUBMIT_3D, context);
+            words(&mut submit, &[stream.len() as u32, 0]);
+            let mut reply = [0u8; 64];
+            // SAFETY: the gate is held and the stream memory is this driver's.
+            unsafe {
+                ask_with(
+                    gpu,
+                    &submit,
+                    Some((physical, stream.len() as u32)),
+                    &mut reply,
+                )
+            }
+        });
+        // SAFETY: the device has answered, or there was no device to read it.
+        unsafe { memory::free_block(physical, order) };
+        match answered {
+            None => Err(Refusal::NoDevice),
+            Some(Some(answer::OK_NODATA)) => Ok(()),
+            Some(_) => Err(Refusal::Host),
+        }
+    }
+
+    /// Copy a rectangle between a resource and the memory behind it: from the
+    /// host when `to_host` is false, which is how rendered pixels arrive.
+    pub fn transfer(
+        &self,
+        resource: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        to_host: bool,
+    ) -> Result<(), Refusal> {
+        let context = self.id;
+        with_render(true, |gpu| {
+            // Looked up under the gate, so a resource freed by another thread
+            // of the same program cannot go between the check and the copy.
+            let (offset, stride, id) = {
+                let resources = self.resources.lock();
+                let found = resources
+                    .iter()
+                    .find(|candidate| candidate.id == resource)
+                    .ok_or(Refusal::Invalid)?;
+                if found.backing.is_none()
+                    || width == 0
+                    || height == 0
+                    || x.checked_add(width).is_none_or(|end| end > found.width)
+                    || y.checked_add(height).is_none_or(|end| end > found.height)
+                {
+                    return Err(Refusal::Invalid);
+                }
+                let stride = found.width * found.bytes_per_pixel;
+                let offset = u64::from(y) * u64::from(stride)
+                    + u64::from(x) * u64::from(found.bytes_per_pixel);
+                let stride = if found.target == virgl::TARGET_BUFFER {
+                    0
+                } else {
+                    stride
+                };
+                (offset, stride, found.id)
+            };
+            let kind = if to_host {
+                command::TRANSFER_TO_HOST_3D
+            } else {
+                command::TRANSFER_FROM_HOST_3D
+            };
+            let mut transfer = header_in(kind, context);
+            words(&mut transfer, &[x, y, 0, width, height, 1]);
+            transfer.extend_from_slice(&offset.to_le_bytes());
+            words(&mut transfer, &[id, 0, stride, 0]);
+            // SAFETY: the gate is held, and the rectangle was checked to lie
+            // inside memory the resource owns.
+            if unsafe { expect_ok(gpu, &transfer, "a program's 3D transfer") } {
+                Ok(())
+            } else {
+                Err(Refusal::Host)
+            }
+        })
+        .ok_or(Refusal::NoDevice)?
+    }
+
+    /// Destroy one resource.
+    pub fn free(&self, resource: u32) -> Result<(), Refusal> {
+        let context = self.id;
+        with_render(true, |gpu| {
+            let taken = {
+                let mut resources = self.resources.lock();
+                let at = resources
+                    .iter()
+                    .position(|candidate| candidate.id == resource)
+                    .ok_or(Refusal::Invalid)?;
+                resources.swap_remove(at)
+            };
+            // SAFETY: the gate is held.
+            unsafe { destroy_resource(gpu, context, &taken) };
+            Ok(())
+        })
+        .ok_or(Refusal::NoDevice)?
+    }
+}
+
+impl Drop for Context3d {
+    fn drop(&mut self) {
+        let resources = core::mem::take(&mut *self.resources.lock());
+        LEFTOVERS.lock().push(Leftover {
+            context: self.id,
+            resources,
+        });
+        // Torn down now if the device is free, and by the next caller if not.
+        with_render(false, |_| ());
+    }
+}
+
+/// Give the host the pages of `memory` as a resource's backing, `needed` bytes
+/// of them, as a list of runs of contiguous frames.
+///
+/// The list goes in a block of its own after the request: a surface of a few
+/// megabytes is hundreds of runs, far past what the scratch page holds.
+///
+/// # Safety
+///
+/// The caller must hold the gate, and `memory` must outlive the resource.
+unsafe fn attach_memory(
+    gpu: &mut Gpu,
+    resource: u32,
+    memory: &crate::ipc::MemoryObject,
+    needed: u64,
+) -> bool {
+    let mut runs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    let mut left = needed;
+    let mut index = 0;
+    while left > 0 {
+        let Some(frame) = memory.frame(index) else {
+            return false;
+        };
+        let length = left.min(4096);
+        match runs.last_mut() {
+            Some((start, run)) if *start + *run == frame => *run += length,
+            _ => runs.push((frame, length)),
+        }
+        left -= length;
+        index += 1;
+    }
+    let bytes = runs.len() * 16;
+    let order = order_for(bytes);
+    let Some(physical) = memory::allocate_block(order) else {
+        return false;
+    };
+    let list = layout::phys_to_virt(physical) as *mut u8;
+    for (number, (start, length)) in runs.iter().enumerate() {
+        let mut entry = [0u8; 16];
+        entry[0..8].copy_from_slice(&start.to_le_bytes());
+        entry[8..12].copy_from_slice(&(*length as u32).to_le_bytes());
+        // SAFETY: the block holds `bytes`, and this entry is inside it.
+        unsafe { core::ptr::copy_nonoverlapping(entry.as_ptr(), list.add(number * 16), 16) };
+    }
+    let mut attach = header(command::RESOURCE_ATTACH_BACKING);
+    words(&mut attach, &[resource, runs.len() as u32]);
+    let mut reply = [0u8; 64];
+    // SAFETY: upheld by the caller; the list is this driver's memory.
+    let got = unsafe { ask_with(gpu, &attach, Some((physical, bytes as u32)), &mut reply) };
+    // SAFETY: the device has answered, so it has read the list.
+    unsafe { memory::free_block(physical, order) };
+    if got == Some(answer::OK_NODATA) {
+        true
+    } else {
+        kprintln!(
+            "[gpu ] the GPU answered {got:?} to a program's backing of {} runs",
+            runs.len()
+        );
+        false
+    }
 }
