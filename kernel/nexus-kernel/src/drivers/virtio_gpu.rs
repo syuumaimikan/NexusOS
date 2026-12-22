@@ -103,6 +103,12 @@ mod status {
 /// a device that does not offer it is one this driver cannot talk to at all.
 const VERSION_1: u32 = 1; // bit 0 of the second word of features
 
+/// Bit 0 of the first word: the device runs a 3D renderer behind its control
+/// queue -- virgl, which turns Gallium command streams into OpenGL calls on
+/// the host's GPU. QEMU offers it only on `virtio-gpu-gl-pci` with a display
+/// that has an OpenGL context.
+const VIRGL: u32 = 1;
+
 /// What the control queue carries.
 mod command {
     pub const GET_DISPLAY_INFO: u32 = 0x0100;
@@ -111,12 +117,21 @@ mod command {
     pub const RESOURCE_FLUSH: u32 = 0x0104;
     pub const TRANSFER_TO_HOST_2D: u32 = 0x0105;
     pub const RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+    pub const GET_CAPSET_INFO: u32 = 0x0108;
+    pub const GET_CAPSET: u32 = 0x0109;
+    pub const CTX_CREATE: u32 = 0x0200;
+    pub const CTX_ATTACH_RESOURCE: u32 = 0x0202;
+    pub const RESOURCE_CREATE_3D: u32 = 0x0204;
+    pub const TRANSFER_FROM_HOST_3D: u32 = 0x0206;
+    pub const SUBMIT_3D: u32 = 0x0207;
 }
 
 /// What comes back.
 mod answer {
     pub const OK_NODATA: u32 = 0x1100;
     pub const OK_DISPLAY_INFO: u32 = 0x1101;
+    pub const OK_CAPSET_INFO: u32 = 0x1102;
+    pub const OK_CAPSET: u32 = 0x1103;
 }
 
 /// Eight-bit blue, green, red and an ignored byte -- the order the framebuffer
@@ -186,6 +201,8 @@ struct Gpu {
     seen: u16,
     /// The interrupt status register, read only to acknowledge.
     isr: Option<u64>,
+    /// Whether the device agreed to the 3D feature.
+    virgl: bool,
 }
 
 // SAFETY: every field is a plain number, and all access goes through the lock
@@ -282,13 +299,69 @@ struct Window {
 /// Call once, after PCI enumeration, with the frame allocator and the kernel's
 /// page tables running.
 pub unsafe fn init(devices: &[Device]) -> bool {
-    let Some(device) = devices
+    // Every virtio GPU, up to two: one for the display and one for 3D. A
+    // machine may have a plain one that scans out and a virgl one that only
+    // renders -- which is how this machine runs with -Gpu3D, because on that
+    // host a virgl device's scanout cannot be shown (see `RENDER`).
+    let mut found: alloc::vec::Vec<(Gpu, &Device)> = alloc::vec::Vec::new();
+    for device in devices
         .iter()
-        .find(|device| device.vendor == VIRTIO_VENDOR && device.device == GPU_DEVICE)
-    else {
+        .filter(|device| device.vendor == VIRTIO_VENDOR && device.device == GPU_DEVICE)
+        .take(2)
+    {
+        // SAFETY: upheld by the caller.
+        if let Some(gpu) = unsafe { start(device) } {
+            found.push((gpu, device));
+        }
+    }
+    if found.is_empty() {
         return false;
-    };
+    }
+    // The display: the first without 3D, so that the 3D device is left to
+    // render; or the only one there is.
+    let display = found.iter().position(|(gpu, _)| !gpu.virgl).unwrap_or(0);
+    let (mut gpu, device) = found.remove(display);
+    if let Some(at) = found.iter().position(|(gpu, _)| gpu.virgl) {
+        let (render, where_) = found.remove(at);
+        kprintln!(
+            "[gpu ] 3D render device at {}: virgl, no scanout",
+            where_.address
+        );
+        *RENDER.lock() = Some(render);
+    }
 
+    // SAFETY: the queue is live and the device answered.
+    if !unsafe { make_screen(&mut gpu) } {
+        kprintln!("[gpu ] the virtio GPU would not take a scanout");
+        // A virgl device whose scanout the host cannot show can still render:
+        // keep it for that, if there is not another already.
+        if gpu.virgl && RENDER.lock().is_none() {
+            kprintln!("[gpu ] keeping it as a 3D render device without a scanout");
+            gpu.frame = 0;
+            gpu.width = 0;
+            gpu.height = 0;
+            *RENDER.lock() = Some(gpu);
+        }
+        return false;
+    }
+
+    kprintln!(
+        "[gpu ] virtio GPU at {}: {}x{} scanout, {} KiB framebuffer, resource {SCREEN} attached",
+        device.address,
+        gpu.width,
+        gpu.height,
+        (gpu.width as usize * gpu.height as usize * 4) / 1024
+    );
+    *GPU.lock() = Some(gpu);
+    true
+}
+
+/// Find one GPU's registers and bring it up, without a screen.
+///
+/// # Safety
+///
+/// As [`init`], for this one device.
+unsafe fn start(device: &Device) -> Option<Gpu> {
     // SAFETY: the device answered enumeration, so its configuration space is
     // readable, and this is the only driver touching it. `enable` turns on bus
     // mastering, without which the device cannot read the rings.
@@ -344,7 +417,7 @@ pub unsafe fn init(devices: &[Device]) -> bool {
     }
     let (Some(common_window), Some(notify_window)) = (common, notify) else {
         kprintln!("[gpu ] the virtio GPU has no common or notify capability; not driving it");
-        return false;
+        return None;
     };
     let _ = config;
 
@@ -375,39 +448,23 @@ pub unsafe fn init(devices: &[Device]) -> bool {
     // SAFETY: as above; the windows named belong to this device.
     let Some(common) = (unsafe { map_window(device, common_window) }) else {
         kprintln!("[gpu ] could not map the virtio GPU's common configuration");
-        return false;
+        return None;
     };
     let Some(notify) = (unsafe { map_window(device, notify_window) }) else {
         kprintln!("[gpu ] could not map the virtio GPU's notify window");
-        return false;
+        return None;
     };
 
     // SAFETY: the structures are mapped and this driver is the only thing
     // touching the device.
     let started = unsafe { bring_up(common, notify, notify_window.multiplier, isr) };
-    let Some(mut gpu) = started else {
+    if started.is_none() {
         // SAFETY: as above. Telling the device the driver gave up is the last
         // thing the protocol asks for, and a device left half-configured is one
         // the next boot may find in a state it does not expect.
         unsafe { put8(common + common::DEVICE_STATUS, status::FAILED) };
-        return false;
-    };
-
-    // SAFETY: the queue is live and the device answered.
-    if !unsafe { make_screen(&mut gpu) } {
-        kprintln!("[gpu ] the virtio GPU would not take a scanout");
-        return false;
     }
-
-    kprintln!(
-        "[gpu ] virtio GPU at {}: {}x{} scanout, {} KiB framebuffer, resource {SCREEN} attached",
-        device.address,
-        gpu.width,
-        gpu.height,
-        (gpu.width as usize * gpu.height as usize * 4) / 1024
-    );
-    *GPU.lock() = Some(gpu);
-    true
+    started
 }
 
 /// Map one capability's window, and say where it landed.
@@ -475,12 +532,17 @@ unsafe fn bring_up(common: u64, notify: u64, multiplier: u32, isr: Option<u64>) 
             kprintln!("[gpu ] the virtio GPU does not offer VERSION_1, so this cannot drive it");
             return None;
         }
-        // Word nought: no optional feature is claimed. Every one of them
-        // changes the layout or the meaning of something, and accepting one
-        // this does not implement would be agreeing to a protocol it does not
-        // speak.
+        // Word nought: only VIRGL, and only when offered. It adds commands
+        // and changes nothing about the 2D ones, so the screen works the same
+        // either way. Every other optional feature changes the layout or the
+        // meaning of something this driver does not implement.
+        put32(common + common::DEVICE_FEATURE_SELECT, 0);
+        let virgl = get32(common + common::DEVICE_FEATURE) & VIRGL != 0;
         put32(common + common::DRIVER_FEATURE_SELECT, 0);
-        put32(common + common::DRIVER_FEATURE, 0);
+        put32(
+            common + common::DRIVER_FEATURE,
+            if virgl { VIRGL } else { 0 },
+        );
         put32(common + common::DRIVER_FEATURE_SELECT, 1);
         put32(common + common::DRIVER_FEATURE, VERSION_1);
 
@@ -573,6 +635,7 @@ unsafe fn bring_up(common: u64, notify: u64, multiplier: u32, isr: Option<u64>) 
             scratch,
             scratch_physical,
             isr,
+            virgl,
             frame: 0,
             frame_physical: 0,
             width: 0,
@@ -704,13 +767,14 @@ unsafe fn make_screen(gpu: &mut Gpu) -> bool {
 /// Call only from an interrupt handler for a vector this device's line is
 /// routed to.
 pub unsafe fn acknowledge() {
-    let Some(isr) = GPU.lock().as_ref().and_then(|gpu| gpu.isr) else {
-        return;
-    };
-    // SAFETY: the window belongs to this device and was mapped at bring-up;
-    // reading this register is how the protocol says to acknowledge.
-    unsafe {
-        core::ptr::read_volatile(isr as *const u8);
+    let display = GPU.lock().as_ref().and_then(|gpu| gpu.isr);
+    let render = RENDER.lock().as_ref().and_then(|gpu| gpu.isr);
+    for isr in [display, render].into_iter().flatten() {
+        // SAFETY: the window belongs to this device and was mapped at bring-up;
+        // reading this register is how the protocol says to acknowledge.
+        unsafe {
+            core::ptr::read_volatile(isr as *const u8);
+        }
     }
 }
 
@@ -833,6 +897,23 @@ unsafe fn expect_ok(gpu: &mut Gpu, request: &[u8], what: &str) -> bool {
 /// The queue must be live, the device must have been told `DRIVER_OK`, and the
 /// caller must hold the gate so that nothing else is using the scratch page.
 unsafe fn ask(gpu: &mut Gpu, request: &[u8], reply: &mut [u8]) -> Option<u32> {
+    // SAFETY: upheld by the caller.
+    unsafe { ask_with(gpu, request, None, reply) }
+}
+
+/// [`ask`], with a second buffer the device reads after the request: a 3D
+/// command stream, which is too long for the scratch page.
+///
+/// # Safety
+///
+/// As [`ask`], and `extra`, if given, must be physical memory this driver owns
+/// and has filled, at least as long as it says.
+unsafe fn ask_with(
+    gpu: &mut Gpu,
+    request: &[u8],
+    extra: Option<(u64, u32)>,
+    reply: &mut [u8],
+) -> Option<u32> {
     /// Where in the scratch page the answer goes. The command is at the start,
     /// and nothing this driver sends is anywhere near this long.
     const ANSWER_AT: u64 = 2048;
@@ -848,7 +929,8 @@ unsafe fn ask(gpu: &mut Gpu, request: &[u8], reply: &mut [u8]) -> Option<u32> {
         core::ptr::write_bytes((gpu.scratch + ANSWER_AT) as *mut u8, 0, reply.len());
 
         // Two descriptors: what to do, and where to put the answer. Chained,
-        // because the device reads the first and writes the second.
+        // because the device reads the first and writes the second. Three
+        // when there is a command stream, which goes between them.
         let descriptors = gpu.queue as *mut Descriptor;
         descriptors.write_volatile(Descriptor {
             address: gpu.scratch_physical,
@@ -856,12 +938,24 @@ unsafe fn ask(gpu: &mut Gpu, request: &[u8], reply: &mut [u8]) -> Option<u32> {
             flags: descriptor::NEXT,
             next: 1,
         });
-        descriptors.add(1).write_volatile(Descriptor {
-            address: gpu.scratch_physical + ANSWER_AT,
-            length: reply.len() as u32,
-            flags: descriptor::WRITE,
-            next: 0,
-        });
+        let mut last = 1u16;
+        if let Some((address, length)) = extra {
+            descriptors.add(1).write_volatile(Descriptor {
+                address,
+                length,
+                flags: descriptor::NEXT,
+                next: 2,
+            });
+            last = 2;
+        }
+        descriptors
+            .add(usize::from(last))
+            .write_volatile(Descriptor {
+                address: gpu.scratch_physical + ANSWER_AT,
+                length: reply.len() as u32,
+                flags: descriptor::WRITE,
+                next: 0,
+            });
 
         // The available ring: flags, index, then the ring itself.
         let available = gpu.available as *mut u16;
@@ -973,4 +1067,635 @@ fn order_for(bytes: usize) -> usize {
     // `ceil(log2(pages))`, which for a power of two is its trailing zeros and
     // for anything else is one more than the highest bit set.
     usize::BITS as usize - (pages - 1).leading_zeros() as usize
+}
+
+/// A virgl device used only to render: no scanout. Either a second GPU beside
+/// the display, or the only one, when the host cannot show its scanout.
+///
+/// Measured on QEMU 11.0.50 for Windows with egl-headless (virglrenderer on
+/// ANGLE over Direct3D 11): a virgl device refuses RESOURCE_CREATE_2D
+/// resources as scanouts (ERR_INVALID_RESOURCE_ID, the firmware's included);
+/// one bound as a scanout is accepted but refuses uploads from guest memory
+/// (GL_INVALID_OPERATION); and a texture scanout is visible to neither
+/// QEMU's screendump nor its VNC server. The windowed OpenGL displays crash
+/// in the host's driver before the kernel starts. So the display stays on a
+/// plain device, and this one renders.
+static RENDER: IrqSpinLock<Option<Gpu>> = IrqSpinLock::new(None);
+
+/// What the 3D self-test found, for the monitor and for programs to ask.
+static VIRGL_RESULT: IrqSpinLock<Option<alloc::string::String>> = IrqSpinLock::new(None);
+
+/// What the 3D self-test found: the host renderer's name if it drew and read
+/// back correctly, or `None` if there is no 3D or it failed.
+#[must_use]
+pub fn renderer() -> Option<alloc::string::String> {
+    VIRGL_RESULT.lock().clone()
+}
+
+/// The virgl command stream: Gallium state, objects and draws, as the host's
+/// virglrenderer decodes them. Numbers from `virgl_protocol.h`.
+mod virgl {
+    pub const CREATE_OBJECT: u32 = 1;
+    pub const BIND_OBJECT: u32 = 2;
+    pub const SET_VIEWPORT_STATE: u32 = 4;
+    pub const SET_FRAMEBUFFER_STATE: u32 = 5;
+    pub const SET_VERTEX_BUFFERS: u32 = 6;
+    pub const CLEAR: u32 = 7;
+    pub const DRAW_VBO: u32 = 8;
+    pub const RESOURCE_INLINE_WRITE: u32 = 9;
+    pub const RESOURCE_COPY_REGION: u32 = 17;
+    pub const BIND_SHADER: u32 = 31;
+
+    pub const OBJECT_BLEND: u32 = 1;
+    pub const OBJECT_RASTERIZER: u32 = 2;
+    pub const OBJECT_DSA: u32 = 3;
+    pub const OBJECT_SHADER: u32 = 4;
+    pub const OBJECT_VERTEX_ELEMENTS: u32 = 5;
+    pub const OBJECT_SURFACE: u32 = 8;
+
+    /// `pipe_format`, which virgl shares.
+    pub const FORMAT_B8G8R8X8_UNORM: u32 = 2;
+    pub const FORMAT_R32G32B32A32_FLOAT: u32 = 31;
+    pub const FORMAT_R8_UNORM: u32 = 64;
+
+    pub const TARGET_BUFFER: u32 = 0;
+    pub const TARGET_TEXTURE_2D: u32 = 2;
+
+    pub const BIND_RENDER_TARGET: u32 = 1 << 1;
+    pub const BIND_VERTEX_BUFFER: u32 = 1 << 4;
+
+    pub const SHADER_VERTEX: u32 = 0;
+    pub const SHADER_FRAGMENT: u32 = 1;
+
+    pub const PRIM_TRIANGLES: u32 = 4;
+    pub const CLEAR_COLOR0: u32 = 1 << 2;
+
+    /// A command's first word: what, on what kind of object, and how many
+    /// words follow.
+    pub const fn header(command: u32, object: u32, length: u32) -> u32 {
+        command | (object << 8) | (length << 16)
+    }
+}
+
+/// The capability set kinds.
+const CAPSET_VIRGL: u32 = 1;
+const CAPSET_VIRGL2: u32 = 2;
+
+/// The 3D context this driver makes, and its resources. The screen is 1.
+const CONTEXT: u32 = 1;
+const TARGET: u32 = 2;
+const VERTICES: u32 = 3;
+/// The render target is small: the point is to prove the path, not to fill
+/// the screen with it.
+const SIDE: u32 = 64;
+
+/// IEEE 754 single-precision constants, as their bits. The kernel is built
+/// without floating point, so none is computed here.
+mod float {
+    pub const ZERO: u32 = 0;
+    pub const ONE: u32 = 0x3f80_0000;
+    pub const HALF: u32 = 0x3f00_0000;
+    pub const THIRTY_TWO: u32 = 0x4200_0000;
+    pub const POINT_EIGHT: u32 = 0x3f4c_cccd;
+    pub const MINUS_POINT_EIGHT: u32 = 0xbf4c_cccd;
+    pub const POINT_ONE: u32 = 0x3dcc_cccd;
+    pub const POINT_TWO: u32 = 0x3e4c_cccd;
+    pub const POINT_SIX: u32 = 0x3f19_999a;
+    /// 1.0 as a double, high word; the low word is zero.
+    pub const ONE_DOUBLE_HIGH: u32 = 0x3ff0_0000;
+}
+
+/// A control header naming a 3D context.
+fn header_in(kind: u32, context: u32) -> alloc::vec::Vec<u8> {
+    let mut out = header(kind);
+    out[16..20].copy_from_slice(&context.to_le_bytes());
+    out
+}
+
+/// Append little-endian words.
+fn words(out: &mut alloc::vec::Vec<u8>, values: &[u32]) {
+    for value in values {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// A TGSI shader as text, padded to whole words, with its length in bytes
+/// (counting the terminating nul, which the host requires).
+fn shader_words(text: &str) -> (alloc::vec::Vec<u32>, u32) {
+    let mut bytes = alloc::vec::Vec::from(text.as_bytes());
+    bytes.push(0);
+    let length = bytes.len() as u32;
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+    let packed = bytes
+        .chunks(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    (packed, length)
+}
+
+/// The command stream: clear a 64-pixel square to a known blue, then draw a
+/// triangle with a red, a green and a blue corner through a vertex and a
+/// fragment shader. What comes back is checked against arithmetic, so a host
+/// that ignored the draw, or a guest that sent rubbish, cannot pass.
+fn triangle_commands() -> alloc::vec::Vec<u32> {
+    use virgl::*;
+    const VERTEX_SHADER: &str = "VERT\n\
+        DCL IN[0]\n\
+        DCL IN[1]\n\
+        DCL OUT[0], POSITION\n\
+        DCL OUT[1], COLOR\n\
+        \x20 0: MOV OUT[0], IN[0]\n\
+        \x20 1: MOV OUT[1], IN[1]\n\
+        \x20 2: END\n";
+    const FRAGMENT_SHADER: &str = "FRAG\n\
+        PROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\n\
+        DCL IN[0], COLOR, COLOR\n\
+        DCL OUT[0], COLOR\n\
+        \x20 0: MOV OUT[0], IN[0]\n\
+        \x20 1: END\n";
+    const SURFACE: u32 = 1;
+    const BLEND: u32 = 2;
+    const RASTERIZER: u32 = 3;
+    const DEPTH: u32 = 4;
+    const VS: u32 = 5;
+    const FS: u32 = 6;
+    const ELEMENTS: u32 = 7;
+
+    let mut out = alloc::vec::Vec::new();
+    // The target, as a surface, and the only colour buffer.
+    out.extend_from_slice(&[
+        header(CREATE_OBJECT, OBJECT_SURFACE, 5),
+        SURFACE,
+        TARGET,
+        FORMAT_B8G8R8X8_UNORM,
+        0,
+        0,
+    ]);
+    out.extend_from_slice(&[header(SET_FRAMEBUFFER_STATE, 0, 3), 1, 0, SURFACE]);
+    // A viewport covering it: scale and translate by half the side.
+    out.extend_from_slice(&[
+        header(SET_VIEWPORT_STATE, 0, 7),
+        0,
+        float::THIRTY_TWO,
+        float::THIRTY_TWO,
+        float::HALF,
+        float::THIRTY_TWO,
+        float::THIRTY_TWO,
+        float::HALF,
+    ]);
+    // Clear to (0.1, 0.2, 0.6).
+    out.extend_from_slice(&[
+        header(CLEAR, 0, 8),
+        CLEAR_COLOR0,
+        float::POINT_ONE,
+        float::POINT_TWO,
+        float::POINT_SIX,
+        float::ONE,
+        0,
+        float::ONE_DOUBLE_HIGH,
+        0,
+    ]);
+    // Blending off, every channel written.
+    out.extend_from_slice(&[header(CREATE_OBJECT, OBJECT_BLEND, 11), BLEND, 0, 0]);
+    out.extend_from_slice(&[0xf << 27; 8]);
+    out.extend_from_slice(&[header(BIND_OBJECT, OBJECT_BLEND, 1), BLEND]);
+    // Filled, no culling, depth clipping on, pixel centres at half.
+    out.extend_from_slice(&[
+        header(CREATE_OBJECT, OBJECT_RASTERIZER, 9),
+        RASTERIZER,
+        (1 << 1) | (1 << 29),
+        float::ONE,
+        0,
+        0,
+        float::ONE,
+        0,
+        0,
+        0,
+    ]);
+    out.extend_from_slice(&[header(BIND_OBJECT, OBJECT_RASTERIZER, 1), RASTERIZER]);
+    // No depth or stencil test.
+    out.extend_from_slice(&[header(CREATE_OBJECT, OBJECT_DSA, 5), DEPTH, 0, 0, 0, 0]);
+    out.extend_from_slice(&[header(BIND_OBJECT, OBJECT_DSA, 1), DEPTH]);
+    // The two shaders.
+    for (handle, kind, text) in [
+        (VS, SHADER_VERTEX, VERTEX_SHADER),
+        (FS, SHADER_FRAGMENT, FRAGMENT_SHADER),
+    ] {
+        let (packed, length) = shader_words(text);
+        out.extend_from_slice(&[
+            header(CREATE_OBJECT, OBJECT_SHADER, 5 + packed.len() as u32),
+            handle,
+            kind,
+            length,
+            300,
+            0,
+        ]);
+        out.extend_from_slice(&packed);
+        out.extend_from_slice(&[header(BIND_SHADER, 0, 2), handle, kind]);
+    }
+    // Two attributes per vertex, position then colour, each four floats.
+    out.extend_from_slice(&[
+        header(CREATE_OBJECT, OBJECT_VERTEX_ELEMENTS, 9),
+        ELEMENTS,
+        0,
+        0,
+        0,
+        FORMAT_R32G32B32A32_FLOAT,
+        16,
+        0,
+        0,
+        FORMAT_R32G32B32A32_FLOAT,
+    ]);
+    out.extend_from_slice(&[header(BIND_OBJECT, OBJECT_VERTEX_ELEMENTS, 1), ELEMENTS]);
+    // The vertices, written straight into the buffer.
+    let vertices: [u32; 24] = [
+        float::MINUS_POINT_EIGHT,
+        float::MINUS_POINT_EIGHT,
+        float::ZERO,
+        float::ONE,
+        float::ONE,
+        float::ZERO,
+        float::ZERO,
+        float::ONE,
+        float::POINT_EIGHT,
+        float::MINUS_POINT_EIGHT,
+        float::ZERO,
+        float::ONE,
+        float::ZERO,
+        float::ONE,
+        float::ZERO,
+        float::ONE,
+        float::ZERO,
+        float::POINT_EIGHT,
+        float::ZERO,
+        float::ONE,
+        float::ZERO,
+        float::ZERO,
+        float::ONE,
+        float::ONE,
+    ];
+    out.extend_from_slice(&[
+        header(RESOURCE_INLINE_WRITE, 0, 11 + vertices.len() as u32),
+        VERTICES,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        (vertices.len() * 4) as u32,
+        1,
+        1,
+    ]);
+    out.extend_from_slice(&vertices);
+    out.extend_from_slice(&[header(SET_VERTEX_BUFFERS, 0, 3), 32, 0, VERTICES]);
+    out.extend_from_slice(&[
+        header(DRAW_VBO, 0, 12),
+        0,
+        3,
+        PRIM_TRIANGLES,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        0,
+    ]);
+    out
+}
+
+/// Prove the 3D path: render a shaded triangle on the host's GPU through
+/// virgl, read the pixels back, and check them against arithmetic.
+///
+/// The centre of the triangle is a quarter red, a quarter green and half blue
+/// -- what interpolating three corner colours gives at that point -- and a
+/// corner of the square is the colour it was cleared to. Both have to be right.
+/// A device without the 3D feature says so and changes nothing.
+///
+/// Returns whether the triangle came back right.
+pub fn virgl_self_test() -> bool {
+    // The render device if there is one, else the display if it has 3D.
+    let render = RENDER.lock().is_some();
+    let chosen = if render { *RENDER.lock() } else { *GPU.lock() };
+    let Some(mut gpu) = chosen else {
+        kprintln!("[gpu ] 3D: unavailable: there is no virtio GPU");
+        return false;
+    };
+    if !gpu.virgl {
+        kprintln!(
+            "[gpu ] 3D: unavailable: not offered by this device (QEMU needs virtio-gpu-gl-pci and an OpenGL display)"
+        );
+        return false;
+    }
+    if BUSY.swap(true, Ordering::Acquire) {
+        return false;
+    }
+    // SAFETY: the queue is live, the gate is held, and every command is built
+    // below with the lengths the specification gives.
+    let outcome = unsafe { draw_and_check(&mut gpu) };
+    let home = if render { &RENDER } else { &GPU };
+    if let Some(held) = home.lock().as_mut() {
+        held.seen = gpu.seen;
+    }
+    BUSY.store(false, Ordering::Release);
+    match outcome {
+        Ok(renderer) => {
+            *VIRGL_RESULT.lock() = Some(renderer);
+            true
+        }
+        Err(why) => {
+            kprintln!("[gpu ] 3D: unavailable: {why}");
+            false
+        }
+    }
+}
+
+/// The body of [`virgl_self_test`].
+///
+/// # Safety
+///
+/// The queue must be live and the caller must hold the gate.
+unsafe fn draw_and_check(gpu: &mut Gpu) -> Result<alloc::string::String, &'static str> {
+    // Which capability sets there are; the newest virgl one is asked for.
+    let mut chosen = None;
+    for index in 0..2u32 {
+        let mut request = header(command::GET_CAPSET_INFO);
+        words(&mut request, &[index, 0]);
+        let mut reply = [0u8; 40];
+        // SAFETY: upheld by the caller.
+        if unsafe { ask(gpu, &request, &mut reply) } != Some(answer::OK_CAPSET_INFO) {
+            break;
+        }
+        let word = |at: usize| {
+            u32::from_le_bytes([reply[at], reply[at + 1], reply[at + 2], reply[at + 3]])
+        };
+        let (id, version, size) = (word(24), word(28), word(32));
+        if (id == CAPSET_VIRGL || id == CAPSET_VIRGL2)
+            && chosen.is_none_or(|(best, _, _)| id > best)
+        {
+            chosen = Some((id, version, size));
+        }
+    }
+    let Some((capset, version, size)) = chosen else {
+        return Err("the device offers no virgl capability set");
+    };
+
+    // The capability set carries the host renderer's name. Read for that and
+    // for nothing else; it is too long for the scratch page beyond 2 KiB.
+    let mut renderer = alloc::string::String::from("unnamed renderer");
+    if size as usize + HEADER <= 2048 {
+        let mut request = header(command::GET_CAPSET);
+        words(&mut request, &[capset, version]);
+        let mut reply = alloc::vec![0u8; size as usize + HEADER];
+        // SAFETY: upheld by the caller.
+        if unsafe { ask(gpu, &request, &mut reply) } == Some(answer::OK_CAPSET) {
+            if let Some(name) = longest_text(&reply[HEADER..]) {
+                renderer = name;
+            }
+        }
+    }
+    kprintln!("[gpu ] 3D: virgl capability set {capset} v{version}, {size} bytes; host renderer \"{renderer}\"");
+
+    // SAFETY: upheld by the caller.
+    if !unsafe { create_context(gpu, CONTEXT, b"nexus-kernel") } {
+        return Err("the host would not create a 3D context");
+    }
+
+    // The render target, with memory behind it to read the pixels back into.
+    let bytes = (SIDE * SIDE * 4) as usize;
+    let order = order_for(bytes);
+    let Some(target_physical) = memory::allocate_block(order) else {
+        return Err("no memory for the render target");
+    };
+    let target_virtual = layout::phys_to_virt(target_physical);
+    // SAFETY: the block was just allocated to this driver.
+    unsafe { core::ptr::write_bytes(target_virtual as *mut u8, 0, 4096 << order) };
+
+    for (resource, target, format, bind, width) in [
+        (
+            TARGET,
+            virgl::TARGET_TEXTURE_2D,
+            virgl::FORMAT_B8G8R8X8_UNORM,
+            virgl::BIND_RENDER_TARGET,
+            SIDE,
+        ),
+        (
+            VERTICES,
+            virgl::TARGET_BUFFER,
+            virgl::FORMAT_R8_UNORM,
+            virgl::BIND_VERTEX_BUFFER,
+            96,
+        ),
+    ] {
+        let height = if target == virgl::TARGET_BUFFER {
+            1
+        } else {
+            SIDE
+        };
+        let mut create = header(command::RESOURCE_CREATE_3D);
+        // id, target, format, bind, width, height, depth, array size, last
+        // level, samples, flags, padding.
+        words(
+            &mut create,
+            &[
+                resource, target, format, bind, width, height, 1, 1, 0, 0, 0, 0,
+            ],
+        );
+        // SAFETY: upheld by the caller.
+        if !unsafe { expect_ok(gpu, &create, "creating a 3D resource") } {
+            return Err("the host would not create a 3D resource");
+        }
+        let mut attach = header_in(command::CTX_ATTACH_RESOURCE, CONTEXT);
+        words(&mut attach, &[resource, 0]);
+        // SAFETY: upheld by the caller.
+        if !unsafe { expect_ok(gpu, &attach, "attaching a resource to the 3D context") } {
+            return Err("the host would not attach a resource to the context");
+        }
+    }
+    let mut backing = header(command::RESOURCE_ATTACH_BACKING);
+    words(&mut backing, &[TARGET, 1]);
+    backing.extend_from_slice(&target_physical.to_le_bytes());
+    words(&mut backing, &[bytes as u32, 0]);
+    // SAFETY: upheld by the caller.
+    if !unsafe { expect_ok(gpu, &backing, "attaching memory to the render target") } {
+        return Err("the host would not take memory for the render target");
+    }
+
+    // The command stream, in memory of its own: it is longer than the
+    // scratch page leaves room for.
+    let stream = triangle_commands();
+    let stream_bytes = stream.len() * 4;
+    let stream_order = order_for(stream_bytes);
+    let Some(stream_physical) = memory::allocate_block(stream_order) else {
+        return Err("no memory for the command stream");
+    };
+    let stream_virtual = layout::phys_to_virt(stream_physical);
+    // SAFETY: the block was just allocated, and is at least `stream_bytes`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            stream.as_ptr().cast::<u8>(),
+            stream_virtual as *mut u8,
+            stream_bytes,
+        );
+    }
+    let mut submit = header_in(command::SUBMIT_3D, CONTEXT);
+    words(&mut submit, &[stream_bytes as u32, 0]);
+    let mut reply = [0u8; 64];
+    // SAFETY: upheld by the caller; the stream memory is this driver's.
+    let submitted = unsafe {
+        ask_with(
+            gpu,
+            &submit,
+            Some((stream_physical, stream_bytes as u32)),
+            &mut reply,
+        )
+    };
+    // SAFETY: the device has answered, so it has finished reading the stream,
+    // and nothing else holds this block.
+    unsafe { memory::free_block(stream_physical, stream_order) };
+    if submitted != Some(answer::OK_NODATA) {
+        return Err("the host refused the command stream");
+    }
+
+    // And back: the rendered square into guest memory.
+    let mut read = header_in(command::TRANSFER_FROM_HOST_3D, CONTEXT);
+    words(&mut read, &[0, 0, 0, SIDE, SIDE, 1]);
+    read.extend_from_slice(&0u64.to_le_bytes());
+    words(&mut read, &[TARGET, 0, 0, 0]);
+    // SAFETY: upheld by the caller.
+    if !unsafe { expect_ok(gpu, &read, "reading the render target back") } {
+        return Err("the host would not read the render target back");
+    }
+
+    let pixel = |x: u32, y: u32| -> (u32, u32, u32) {
+        // SAFETY: inside the block allocated above, which is SIDE * SIDE * 4.
+        let value = unsafe {
+            ((target_virtual as *const u32).add((y * SIDE + x) as usize)).read_volatile()
+        };
+        ((value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff)
+    };
+    let near = |got: u32, want: u32, slack: u32| got.abs_diff(want) <= slack;
+    let centre = pixel(SIDE / 2, SIDE / 2);
+    let corner = pixel(1, 1);
+    let drawn = near(centre.0, 64, 14) && near(centre.1, 64, 14) && near(centre.2, 128, 14);
+    let cleared = near(corner.0, 26, 3) && near(corner.1, 51, 3) && near(corner.2, 153, 3);
+    kprintln!(
+        "[gpu ] 3D: read back centre #{:02x}{:02x}{:02x} (want ~#404080), corner #{:02x}{:02x}{:02x} (want #1a3399)",
+        centre.0,
+        centre.1,
+        centre.2,
+        corner.0,
+        corner.1,
+        corner.2
+    );
+    if !(drawn && cleared) {
+        return Err("the triangle did not come back as drawn");
+    }
+    kprintln!("[gpu ] 3D: the host GPU drew a shaded triangle through virgl and it read back correctly ({renderer})");
+
+    // When this device is also the display: whether what the CPU drew
+    // reached its scanout resource on the host. The GPU copies a square of
+    // the screen into the render target, which is read back like the
+    // triangle. A render-only device has no screen, so nothing to check.
+    if gpu.width > 0 && gpu.frame != 0 {
+        let (x, y) = (gpu.width / 2, gpu.height / 6);
+        // SAFETY: inside the framebuffer.
+        let drawn = unsafe {
+            ((gpu.frame as *const u32).add((y * gpu.width + x) as usize)).read_volatile()
+        } & 0x00ff_ffff;
+        let mut attach = header_in(command::CTX_ATTACH_RESOURCE, CONTEXT);
+        words(&mut attach, &[SCREEN, 0]);
+        let mut submit = header_in(command::SUBMIT_3D, CONTEXT);
+        let copy = copy_region(TARGET, SCREEN, 0, 0, x, y, SIDE, SIDE);
+        words(&mut submit, &[(copy.len() * 4) as u32, 0]);
+        words(&mut submit, &copy);
+        // SAFETY: upheld by the caller.
+        let copied = unsafe {
+            expect_ok(gpu, &attach, "attaching the screen to the test context")
+                && expect_ok(gpu, &submit, "copying the screen into the render target")
+                && expect_ok(gpu, &read, "reading the copy back")
+        };
+        let shown = pixel(0, 0);
+        let shown = (shown.0 << 16) | (shown.1 << 8) | shown.2;
+        if copied && shown == drawn {
+            kprintln!(
+                "[gpu ] 3D: the scanout holds what the CPU drew: #{shown:06x} at ({x},{y}), copied on the GPU"
+            );
+        } else {
+            kprintln!(
+                "[gpu ] 3D: the scanout does NOT hold what was drawn: #{shown:06x} at ({x},{y}), drawn #{drawn:06x}"
+            );
+        }
+    }
+    Ok(renderer)
+}
+
+/// Make a 3D context, named for whoever reads the host's log.
+///
+/// # Safety
+///
+/// As [`ask`].
+unsafe fn create_context(gpu: &mut Gpu, id: u32, name: &[u8]) -> bool {
+    let mut create = header_in(command::CTX_CREATE, id);
+    words(&mut create, &[name.len() as u32, 0]);
+    let mut debug_name = [0u8; 64];
+    debug_name[..name.len()].copy_from_slice(name);
+    create.extend_from_slice(&debug_name);
+    // SAFETY: upheld by the caller.
+    unsafe { expect_ok(gpu, &create, "creating a 3D context") }
+}
+
+/// `RESOURCE_COPY_REGION`: a rectangle from one texture to another, on the
+/// host's GPU.
+#[allow(clippy::too_many_arguments)]
+fn copy_region(
+    destination: u32,
+    source: u32,
+    to_x: u32,
+    to_y: u32,
+    from_x: u32,
+    from_y: u32,
+    width: u32,
+    height: u32,
+) -> [u32; 14] {
+    [
+        virgl::header(virgl::RESOURCE_COPY_REGION, 0, 13),
+        destination,
+        0,
+        to_x,
+        to_y,
+        0,
+        source,
+        0,
+        from_x,
+        from_y,
+        0,
+        width,
+        height,
+        1,
+    ]
+}
+
+/// The longest run of printable text in a capability set: the renderer's name,
+/// which virgl puts there as a nul-terminated string.
+fn longest_text(bytes: &[u8]) -> Option<alloc::string::String> {
+    let mut best: &[u8] = &[];
+    for run in bytes.split(|byte| !(0x20..0x7f).contains(byte)) {
+        if run.len() > best.len() {
+            best = run;
+        }
+    }
+    // The field is 64 bytes, so a long name arrives cut short, sometimes
+    // mid-word; trailing spaces are all that is tidied.
+    (best.len() >= 6).then(|| {
+        alloc::string::String::from_utf8_lossy(best)
+            .trim_end()
+            .into()
+    })
 }

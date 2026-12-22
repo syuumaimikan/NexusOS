@@ -185,6 +185,8 @@ struct Pane {
     bluetooth: String,
     /// The display adapter the kernel found, or empty.
     graphics: String,
+    /// The host renderer the GPU's 3D path drew on at boot, or empty.
+    gpu3d: String,
     /// The accent, from the look.
     accent: Colour,
     /// Which control the keyboard is on.
@@ -207,6 +209,7 @@ impl Pane {
             brightness: 100,
             bluetooth: String::new(),
             graphics: String::new(),
+            gpu3d: String::new(),
             accent: Colour(nexus_look::Look::default().accent.packed()),
             at: 0,
             width: 380,
@@ -235,6 +238,10 @@ impl Pane {
         if let Some(report) = read_text(directory, HARDWARE_NAME) {
             self.bluetooth = device_name(report_value(&report, "bluetooth"));
             self.graphics = device_label(report_value(&report, "graphics"));
+            self.gpu3d = report_value(&report, "gpu3d")
+                .and_then(|value| value.strip_prefix("virgl|"))
+                .map(renderer_name)
+                .unwrap_or_default();
         }
     }
 
@@ -567,10 +574,22 @@ impl App for Pane {
             canvas.text(
                 PAD,
                 place.footer + TITLE + nexus_ui::LINE_HEIGHT + 4,
-                &line,
+                &fit(&line, self.width.saturating_sub(PAD * 2)),
                 ink.quiet,
             );
         }
+        // Whether the GPU's 3D path worked at boot, and on which host renderer.
+        let three_d = if self.gpu3d.is_empty() {
+            String::from(nexus_i18n::text("control.gpu3d.none"))
+        } else {
+            nexus_i18n::format("control.gpu3d", &[("renderer", &self.gpu3d)])
+        };
+        canvas.text(
+            PAD,
+            place.footer + TITLE + (nexus_ui::LINE_HEIGHT + 4) * 2,
+            &fit(&three_d, self.width.saturating_sub(PAD * 2)),
+            ink.quiet,
+        );
     }
 
     fn key(&mut self, key: Key) -> bool {
@@ -826,6 +845,22 @@ fn draw_glyph(canvas: &mut Canvas, glyph: Glyph, x: u32, y: u32, colour: Colour)
 }
 
 /// The value of one `name=value` line in the hardware report.
+/// The host GPU's name out of a renderer string. ANGLE's reads
+/// `ANGLE (vendor, device (id) backend)`; the device is the part a person
+/// recognises. Anything else is shown as it came.
+fn renderer_name(renderer: &str) -> String {
+    let Some(inner) = renderer.strip_prefix("ANGLE (") else {
+        return renderer.into();
+    };
+    let device = inner.split(", ").nth(1).unwrap_or(inner);
+    let device = device.split(" (0x").next().unwrap_or(device).trim();
+    if device.is_empty() {
+        renderer.into()
+    } else {
+        device.into()
+    }
+}
+
 fn report_value<'a>(report: &'a str, name: &str) -> Option<&'a str> {
     report.lines().find_map(|line| {
         let (key, value) = line.split_once('=')?;

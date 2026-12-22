@@ -261,6 +261,11 @@ fn kernel_main(boot_info: &BootInfo) -> ! {
             "[gpu ] no virtio GPU on this machine; the firmware's framebuffer is what there is"
         );
     }
+    // And the 3D path, when the host offers one -- on the display's device or
+    // on a second one that only renders: a triangle rendered on the host's
+    // GPU through virgl and read back. Says plainly when there is none, which
+    // is the ordinary virtio-gpu-pci case.
+    drivers::virtio_gpu::virgl_self_test();
 
     // The sound card, on the same terms. A machine with none keeps the speaker,
     // which is one bit and says so; a machine with one gets sixteen-bit stereo
@@ -441,12 +446,26 @@ fn publish_hardware_inventory(devices: &[drivers::pci::Device]) {
         })
         .unwrap_or_else(|| String::from("none"));
 
-    let report = alloc::format!("wifi={wifi}\nbluetooth={bluetooth}\ngraphics={graphics}\n");
+    // Whether the GPU's 3D path rendered and read back at boot, and on what:
+    // `virgl|<host renderer>`, or `none`.
+    let gpu3d = drivers::virtio_gpu::renderer()
+        .map_or_else(|| String::from("none"), |name| alloc::format!("virgl|{name}"));
+    let report = alloc::format!(
+        "wifi={wifi}\nbluetooth={bluetooth}\ngraphics={graphics}\ngpu3d={gpu3d}\n"
+    );
     match fs::store::replace("system", "hardware.txt", report.as_bytes()) {
         Ok(()) => {
             kprintln!("[hw  ] Wi-Fi: {wifi}");
             kprintln!("[hw  ] Bluetooth: {bluetooth}");
-            kprintln!("[hw  ] Graphics: {graphics}; acceleration unavailable");
+            // Acceleration means what was measured at boot: the host's GPU
+            // rendering through virgl and reading back correctly. That is
+            // QEMU's paravirtual 3D, not a native driver for a physical card.
+            match drivers::virtio_gpu::renderer() {
+                Some(name) => kprintln!(
+                    "[hw  ] Graphics: {graphics}; 3D through virgl on the host's {name} (paravirtual, not a native driver)"
+                ),
+                None => kprintln!("[hw  ] Graphics: {graphics}; acceleration unavailable"),
+            }
         }
         Err(error) => kprintln!("[hw  ] could not save the device inventory: {error}"),
     }

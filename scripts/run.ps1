@@ -25,6 +25,12 @@
 .PARAMETER Gdb
     Start with a GDB stub on :1234 and wait for a debugger to attach.
 
+.PARAMETER Gpu3D
+    Add a second GPU, virtio-gpu-gl-pci, that renders 3D on the host's GPU
+    through virgl (paravirtual; not a native driver for the host's card). The
+    desktop is then served over VNC at 127.0.0.1:5905 instead of a QEMU
+    window; see docs/gpu.md for why.
+
 .PARAMETER Until
     Stop as soon as this text appears in the serial log, instead of running for
     the whole timeout. -Timeout then means how long to wait for it.
@@ -65,7 +71,9 @@ param(
     [switch]$FullScreen,
     [switch]$NoScale,
     [switch]$Release,
-    [switch]$Gdb
+    [switch]$Gdb,
+    # Give the guest the GPU's 3D path (virgl through the host's OpenGL).
+    [switch]$Gpu3D
 )
 
 $ErrorActionPreference = 'Stop'
@@ -229,11 +237,19 @@ try {
     Write-Host "==> Guest HTTP service: http://127.0.0.1:$HostHttpPort" -ForegroundColor DarkGray
     $QemuArgs = Get-NexusQemuArgs -BuildDir $BuildDir -EspDir $EspDir `
     -FirmwareCode $FirmwareCodeLocal -FirmwareVars $FirmwareVars -SerialLog $SerialLog `
-    -Memory $Memory -MonitorPort $MonitorPort -HostHttpPort $HostHttpPort -Resolution $Resolution
+    -Memory $Memory -MonitorPort $MonitorPort -HostHttpPort $HostHttpPort -Resolution $Resolution -Gpu3D:$Gpu3D
 $QemuArgs += @('-d', 'guest_errors')
 
 if ($Headless) {
-    $QemuArgs += @('-display', 'none')
+    $QemuArgs += @('-display', $(if ($Gpu3D) { 'egl-headless' } else { 'none' }))
+} elseif ($Gpu3D) {
+    # virgl needs a display with an OpenGL context. The windowed ones (gtk or
+    # sdl with gl=on) crash QEMU 11.0.50 for Windows inside the host's OpenGL
+    # driver as the firmware resets the GPU on its way out of boot services,
+    # before the kernel runs. egl-headless renders through ANGLE instead and
+    # works, so the window is a VNC view of it.
+    $QemuArgs += @('-display', 'egl-headless', '-vnc', '127.0.0.1:5')
+    Write-Host '==> 3D GPU: no QEMU window; view the desktop with a VNC viewer at 127.0.0.1:5905' -ForegroundColor Cyan
 } elseif ($FullScreen) {
     $QemuArgs += @('-display', 'gtk,full-screen=on,zoom-to-fit=on')
 } elseif ($NoScale) {

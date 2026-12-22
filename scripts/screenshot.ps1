@@ -19,7 +19,9 @@
 [CmdletBinding()]
 param(
     [int]$Delay = 12,
-    [string]$Output
+    [string]$Output,
+    # Boot with the GPU's 3D path (virtio-gpu-gl-pci with egl-headless).
+    [switch]$Gpu3D
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,7 +65,7 @@ $MonitorPort = Get-Random -Minimum 24000 -Maximum 24999
 
 $QemuArgs = Get-NexusQemuArgs -BuildDir $BuildDir -EspDir $EspDir `
     -FirmwareCode $FirmwareCodeLocal -FirmwareVars $FirmwareVars -SerialLog $SerialLog `
-    -MonitorPort $MonitorPort -Headless
+    -MonitorPort $MonitorPort -Headless -Gpu3D:$Gpu3D
 
 Write-Host "==> Booting NexusOS (monitor on port $MonitorPort)" -ForegroundColor Cyan
 $process = Start-Process -FilePath $QemuExe.Source -ArgumentList $QemuArgs -PassThru -NoNewWindow

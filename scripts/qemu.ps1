@@ -260,7 +260,11 @@ function Get-NexusQemuArgs {
         [switch]$Headless,
         [switch]$StopOnFault,
         [switch]$BootFromImage,
-        [switch]$EspReadOnly
+        [switch]$EspReadOnly,
+        # The GPU with its 3D path: virtio-gpu-gl-pci, whose virgl renderer
+        # runs the guest's Gallium commands as OpenGL on the host's GPU. Needs
+        # a display with an OpenGL context, so headless runs use egl-headless.
+        [switch]$Gpu3D
     )
 
     foreach ($path in @($BuildDir, $EspDir, $FirmwareCode, $FirmwareVars, $SerialLog)) {
@@ -375,6 +379,13 @@ function Get-NexusQemuArgs {
         '-vga', 'none',
         '-device', "virtio-gpu-pci,id=nexusgpu,xres=$xres,yres=$yres,max_hostmem=268435456,edid=on"
     )
+    # With -Gpu3D, a second GPU beside it that only renders: virgl on the
+    # host's GPU through OpenGL. Not the display, because on QEMU 11 for
+    # Windows a virgl scanout cannot be shown -- see `RENDER` in
+    # kernel/nexus-kernel/src/drivers/virtio_gpu.rs.
+    if ($Gpu3D) {
+        $arguments += @('-device', 'virtio-gpu-gl-pci,id=nexus3d')
+    }
 
     # A sound card, and nothing to play it through.
     #
@@ -431,7 +442,7 @@ function Get-NexusQemuArgs {
         $arguments += @('-monitor', "tcp:127.0.0.1:$MonitorPort,server,nowait")
     }
     if ($Headless) {
-        $arguments += @('-display', 'none')
+        $arguments += @('-display', $(if ($Gpu3D) { 'egl-headless' } else { 'none' }))
     }
     if ($StopOnFault) {
         $arguments += @('-no-shutdown')

@@ -422,3 +422,5 @@ lock.enter = Enter password
 lock.wrong = Wrong password, try again
 lock.nopassword = No password set; press Enter
 lock.welcome = Press Enter to continue
+control.gpu3d = 3D: {renderer} via virgl
+control.gpu3d.none = 3D: not available on this display device

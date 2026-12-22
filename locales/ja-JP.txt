@@ -422,3 +422,5 @@ lock.enter = パスワードを入力
 lock.wrong = パスワードが違います
 lock.nopassword = パスワード未設定: Enter で解除
 lock.welcome = Enter で続行
+control.gpu3d = 3D: {renderer} (virgl経由)
+control.gpu3d.none = 3D: この表示デバイスでは利用不可

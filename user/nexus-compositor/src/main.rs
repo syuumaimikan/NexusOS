@@ -4493,7 +4493,7 @@ fn open_window(
             // Under the right-hand end of the top bar, where a person looks
             // for it, and a fixed size: it is a panel, not a document.
             let wide = 380u32.min(screen.width.saturating_sub(GAP * 2));
-            let tall = 432u32.min(screen.usable_height().saturating_sub(GAP * 2));
+            let tall = 452u32.min(screen.usable_height().saturating_sub(GAP * 2));
             start_program(
                 CONTROL,
                 Placement {

@@ -294,9 +294,70 @@ ok   top (11,20,40) and bottom (2,5,12) differ
 Fifteen checks. And the desktop above it still works: the launcher starts
 programs by name, and kanji conversion passes its eight.
 
+## 3D on the host's GPU, through virgl
+
+`.\scripts\run.ps1 -Gpu3D` (also `screenshot.ps1 -Gpu3D` and
+`test-gpu.ps1 -Gpu3D`) adds a second GPU, `virtio-gpu-gl-pci`, whose virgl
+renderer turns Gallium command streams into OpenGL calls on the host. The
+kernel negotiates `VIRTIO_GPU_F_VIRGL` when a device offers it, reads the
+capability set (which names the host renderer), creates a 3D context, makes a
+64-pixel render target and a vertex buffer, and submits one command stream:
+a surface, a framebuffer, a viewport, a clear, blend/rasterizer/depth state,
+a TGSI vertex shader and fragment shader, vertex elements, the vertices
+written inline, and a draw. It then reads the target back and checks it
+against arithmetic -- the centre of a red/green/blue triangle is a quarter red,
+a quarter green and half blue, and a corner is the clear colour:
+
+```
+[gpu ] 3D render device at 00:04.0: virgl, no scanout
+[gpu ] 3D: virgl capability set 2 v2, 1408 bytes; host renderer "ANGLE (NVIDIA, NVIDIA GeForce RTX 5060 (0x00002D05) Direct3D11"
+[gpu ] 3D: read back centre #3c4182 (want ~#404080), corner #193399 (want #1a3399)
+[gpu ] 3D: the host GPU drew a shaded triangle through virgl and it read back correctly (...)
+[hw  ] Graphics: display adapter|1af4:1050; 3D through virgl on the host's ANGLE (...) (paravirtual, not a native driver)
+```
+
+The result is written to `system/hardware.txt` as `gpu3d=virgl|<renderer>`
+and the Control Center shows it. On the development machine the renderer is
+ANGLE over Direct3D 11 on the GeForce RTX 5060: the RTX 5060 does the work,
+through QEMU and the host's driver. **This is paravirtual 3D, not a native
+NexusOS driver for the RTX 5060** -- see `rtx-5060.md` for that, which remains
+unfinished. Nothing above the kernel submits 3D work yet; the desktop is still
+composed by the CPU.
+
+### Why the 3D device is a second GPU
+
+Measured on QEMU 11.0.50 for Windows:
+
+- The windowed OpenGL displays (`gtk,gl=on`, `sdl,gl=on`, `gl=core`,
+  `gtk,gl=es`) crash QEMU with an access violation in the host's OpenGL
+  driver (`nvoglv64.dll`) as the firmware resets the GPU on its way out of boot
+  services -- before the kernel runs. `sdl,gl=es` cannot make a context
+  ("virgl could not be initialized: 22"). Only `egl-headless` works.
+- Under `egl-headless` a virgl device refuses `RESOURCE_CREATE_2D` resources as
+  scanouts (`ERR_INVALID_RESOURCE_ID`, the firmware's own attempts included); a
+  texture bound as a scanout is accepted but refuses uploads from guest memory
+  (the host logs `GL_INVALID_OPERATION`), and a GPU copy into it arrives with
+  red and blue swapped; and a texture scanout is visible to neither
+  `screendump` ("no surface") nor the VNC server.
+
+So the display stays on the plain `virtio-gpu-pci`, which works everywhere,
+and the virgl device only renders -- the same split as a display and a render
+node. `run.ps1 -Gpu3D` has no QEMU window; it serves the desktop over VNC at
+`127.0.0.1:5905`. A single virgl device is still driven: if its scanout works
+(as it should on a Linux host) it is the display and renders too, and if not it
+is kept as a render device.
+
+### How it is checked
+
+`test-gpu.ps1 -Gpu3D` boots that machine, requires the capability set, the
+renderer, the triangle and the render device in the log, and takes the
+picture over VNC -- the path a person uses -- with the same colour checks as the
+2D test (23 checks). Without `-Gpu3D` it requires
+`3D: unavailable: not offered by this device` instead (19 checks).
+
 ## What is not here
 
-No GPU-accelerated 3D. Native programs can now use the CPU triangle renderer in
+Native programs can use the CPU triangle renderer in
 `user/nexus-ui/src/raster3d.rs`: integer perspective projection, flat-shaded
 triangles, inverse-depth testing, screen clipping and top-left coverage. The
 client window displays a rotating cube through the existing shared surface and
