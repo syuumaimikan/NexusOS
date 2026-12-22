@@ -110,10 +110,10 @@ try {
         # there -- which is the only way to be sure of a position on a machine
         # whose every packet is a delta and some of which may be coalesced.
         #
-        # The geometry it aims at is the compositor's: the whole display, two
-        # tiles side by side with a four-pixel gap, a fourteen-pixel title bar
-        # along the top of each, and a twenty-four-pixel strip along the bottom
-        # that belongs to the desktop.
+        # The geometry it aims at is the compositor's, and it is read out of the
+        # machine rather than written down here: windows are tiled, so where
+        # they are depends on the layout, and coordinates copied from an older
+        # one press the middle of a window while believing they hold its corner.
 
         # Park at the top left, then into the body of the first tile.
         Write-Host '==> Moving the pointer and clicking' -ForegroundColor Cyan
@@ -129,6 +129,38 @@ try {
             param([int]$Dx, [int]$Dy)
             Move-Pointer -Dx $Dx -Dy $Dy -Steps 40 -Pause 25
         }
+        # To a position on the screen, by way of the top left corner. Steps of
+        # forty and then the remainder, because one large delta is one the guest
+        # can miss under load.
+        function Move-PointerTo {
+            param([int]$X, [int]$Y)
+            Reset-Pointer -Dx -60 -Dy -60
+            $across = [int][math]::Floor($X / 40)
+            $down = [int][math]::Floor($Y / 40)
+            if ($across -gt 0) { Move-Pointer -Dx 40 -Dy 0 -Steps $across }
+            if ($X % 40) { Move-Pointer -Dx ($X % 40) -Dy 0 -Steps 1 }
+            if ($down -gt 0) { Move-Pointer -Dx 0 -Dy 40 -Steps $down }
+            if ($Y % 40) { Move-Pointer -Dx 0 -Dy ($Y % 40) -Steps 1 }
+            Start-Sleep -Milliseconds 400
+        }
+        # Where a client's window is, from the last time the compositor said.
+        function Get-WindowPlace {
+            param([int]$Client)
+            for ($waited = 0; $waited -lt 60; $waited++) {
+                $said = [regex]::Matches(
+                    ((Get-Content $SerialLog -Raw -Encoding UTF8) -replace "`0", ''),
+                    "resized frame presented for client ${Client}: (\d+)x(\d+) at (\d+),(\d+)")
+                if ($said.Count -gt 0) {
+                    $last = $said[$said.Count - 1].Groups
+                    return [pscustomobject]@{
+                        Width = [int]$last[1].Value; Height = [int]$last[2].Value
+                        X = [int]$last[3].Value; Y = [int]$last[4].Value
+                    }
+                }
+                Start-Sleep -Milliseconds 500
+            }
+            throw "the compositor never said where client $Client's window is"
+        }
 
         Reset-Pointer -Dx -60 -Dy -60
         Move-Pointer -Dx 60 -Dy 0 -Steps 5     # x about 300
@@ -139,16 +171,11 @@ try {
         Start-Sleep -Milliseconds 200
 
         # Resize it first, while its corner is where the layout put it.
-        # Tile 0 is placed at (160, 138) with size 700x600, so its corner grip
-        # (the last 12 pixels) is around (854, 732). Driving from top-left lands
-        # there reliably without needing absolute cursor positioning.
+        # The grip is its last twenty pixels each way; eight in is inside it.
         Write-Host '==> Resizing a window by its corner' -ForegroundColor Cyan
-        Reset-Pointer -Dx -60 -Dy -60
-        Move-Pointer -Dx 50 -Dy 0 -Steps 17    # x=850
-        Move-Pointer -Dx 4 -Dy 0 -Steps 1      # x=854
-        Move-Pointer -Dx 0 -Dy 50 -Steps 14    # y=700
-        Move-Pointer -Dx 0 -Dy 32 -Steps 1     # y=732
-        Start-Sleep -Milliseconds 150
+        $first = Get-WindowPlace -Client 0
+        Write-Host "    the first window is $($first.Width)x$($first.Height) at $($first.X),$($first.Y)" -ForegroundColor DarkGray
+        Move-PointerTo -X ($first.X + $first.Width - 8) -Y ($first.Y + $first.Height - 8)
         $writer.WriteLine('mouse_button 1')
         Start-Sleep -Milliseconds 200
         Move-Pointer -Dx -20 -Dy -16 -Steps 20
@@ -156,12 +183,10 @@ try {
         Start-Sleep -Milliseconds 400
 
         # And carry a window. The title bar is the only part that can be taken
-        # hold of; for Tile 0 (resized to 300 wide) it is at x=160..460, y=138..166.
-        # Moving to (300, 150) puts the pointer squarely in the bar.
+        # hold of: the top thirty-two pixels, and its left end, because the
+        # buttons are at the right. A resize leaves the top left where it was.
         Write-Host '==> Carrying a window by its title bar' -ForegroundColor Cyan
-        Reset-Pointer -Dx -60 -Dy -60
-        Move-Pointer -Dx 50 -Dy 0 -Steps 6     # x=300
-        Move-Pointer -Dx 0 -Dy 50 -Steps 3     # y=150
+        Move-PointerTo -X ($first.X + 100) -Y ($first.Y + 16)
         $writer.WriteLine('mouse_button 1')
         Start-Sleep -Milliseconds 200
         # Down and to the right until both the window and the pointer run into
@@ -171,14 +196,12 @@ try {
         $writer.WriteLine('mouse_button 0')
         Start-Sleep -Milliseconds 300
 
-        # And put a window away. The second tile was never moved, so its title
-        # bar is at (510..1210, 208..236). Point (860, 220) is in the middle.
+        # And put a window away. The second window was never moved, and the
+        # first was carried to the bottom, clear of the second's title bar.
         Write-Host '==> Minimising a window and restoring it' -ForegroundColor Cyan
-        Reset-Pointer -Dx -60 -Dy -60
-        Move-Pointer -Dx 50 -Dy 0 -Steps 17    # x=850
-        Move-Pointer -Dx 10 -Dy 0 -Steps 1     # x=860
-        Move-Pointer -Dx 0 -Dy 50 -Steps 4     # y=200
-        Move-Pointer -Dx 0 -Dy 20 -Steps 1     # y=220
+        $second = Get-WindowPlace -Client 1
+        Write-Host "    the second window is $($second.Width)x$($second.Height) at $($second.X),$($second.Y)" -ForegroundColor DarkGray
+        Move-PointerTo -X ($second.X + 100) -Y ($second.Y + 16)
         # The right button, which is the one that puts a window away.
         $writer.WriteLine('mouse_button 2')
         Start-Sleep -Milliseconds 250

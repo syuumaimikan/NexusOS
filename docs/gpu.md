@@ -407,8 +407,8 @@ frame has the cube in the middle and the background in the corners:
 [gpu ] destroyed 3D context 2 and the 3 resource(s) in it
 ```
 
-Drawing and reading back a 792x453 frame takes about a millisecond. The 10
-to 14 frames a second are the compositor's: it repaints the window, with its
+Drawing and reading back a 792x453 frame takes about a millisecond. The 6 to
+14 frames a second, varying by run, are the compositor's: it repaints the window, with its
 blur, on the processor, and acknowledges each frame only after that. On a
 machine without the 3D device the same program says why and draws its cube
 with the processor (`raster3d`), so it is never an empty window.

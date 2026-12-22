@@ -3231,10 +3231,15 @@ fn serve(
         for (index, tile) in tiles.iter_mut().enumerate() {
             if let Some(tile) = tile.as_mut() {
                 if tile.resize_ready && !asleep && !tile.minimised {
+                    // Where as well as how large: windows place themselves,
+                    // so this is how a test driving the pointer from outside
+                    // finds a title bar or a corner.
                     nexus_user::log(&alloc::format!(
-                        "compositor: resized frame presented for client {index}: {}x{}",
+                        "compositor: resized frame presented for client {index}: {}x{} at {},{}",
                         tile.width,
-                        tile.height
+                        tile.height,
+                        tile.x,
+                        tile.y
                     ))
                     .ok();
                     tile.resize_ready = false;
