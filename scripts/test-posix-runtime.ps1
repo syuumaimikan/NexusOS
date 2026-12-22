@@ -35,7 +35,7 @@ Push-Location $Repo
 try {
     $KernelFeatures = @()
     if ($DeepFilesystemChecks) { $KernelFeatures = @('--features', 'deep-selftest') }
-    & cargo kernel --offline @KernelFeatures
+    & cargo kernel --release --offline @KernelFeatures
     if ($LASTEXITCODE) { throw 'kernel build failed' }
     $ProbeFeatures = @()
     $FeatureNames = @()
@@ -44,10 +44,10 @@ try {
     if ($WithGlibc32) { $FeatureNames += 'runtime-glibc32-probe' }
     if ($WithVulkan) { $FeatureNames += 'runtime-vulkan-probe' }
     if ($FeatureNames.Count) { $ProbeFeatures = @('--features', ($FeatureNames -join ',')) }
-    & cargo build --offline -p nexus-init --bin nexus-runtime-probe --target targets/x86_64-nexus-user.json '-Zbuild-std=core,compiler_builtins,alloc' '-Zbuild-std-features=compiler-builtins-mem' @ProbeFeatures
+    & cargo build --release --offline -p nexus-init --bin nexus-runtime-probe --target targets/x86_64-nexus-user.json '-Zbuild-std=core,compiler_builtins,alloc' '-Zbuild-std-features=compiler-builtins-mem' @ProbeFeatures
     if ($LASTEXITCODE) { throw 'probe build failed' }
-    Publish-Program -Elf (Join-Path $Repo 'target/x86_64-nexus-user/debug/nexus-runtime-probe') -ProgramDir $Programs -Name 'init.elf' | Out-Null
-    Publish-Esp -BootEfi (Join-Path $Repo 'build/esp/EFI/BOOT/BOOTX64.EFI') -KernelElf (Join-Path $Repo 'target/x86_64-nexus/debug/nexus-kernel') -EspDir $Esp | Out-Null
+    Publish-Program -Elf (Join-Path $Repo 'target/x86_64-nexus-user/release/nexus-runtime-probe') -ProgramDir $Programs -Name 'init.elf' | Out-Null
+    Publish-Esp -BootEfi (Join-Path $Repo 'build/esp/EFI/BOOT/BOOTX64.EFI') -KernelElf (Join-Path $Repo 'target/x86_64-nexus/release/nexus-kernel') -EspDir $Esp | Out-Null
     # This focused runtime test requires only a small FAT partition and store.
     $RuntimeFatMiB = 40
     $RuntimeDiskMiB = 256

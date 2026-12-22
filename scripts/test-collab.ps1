@@ -31,12 +31,12 @@ Push-Location $RepoRoot
 try {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    & cargo build -p nexus-collab 2>&1 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+    & cargo build --release -p nexus-collab 2>&1 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
     $ErrorActionPreference = $previous
     if ($LASTEXITCODE -ne 0) { throw "nexus-collab did not build (exit $LASTEXITCODE)" }
 } finally { Pop-Location }
 
-$Exe = Join-Path $RepoRoot 'target\debug\nexus-collab.exe'
+$Exe = Join-Path $RepoRoot 'target\release\nexus-collab.exe'
 if (-not (Test-Path $Exe)) { throw "no binary at $Exe" }
 
 # A directory of its own, so that a test can never damage the real one.

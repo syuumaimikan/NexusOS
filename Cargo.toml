@@ -98,10 +98,13 @@ opt-level = 1
 debug = true
 overflow-checks = true
 
+# What the scripts build. No debug information: it made this as large as the
+# dev profile, and what is staged is stripped anyway. `overflow-checks` stays on,
+# so arithmetic that goes wrong still stops rather than wrapping.
 [profile.release]
 panic = "abort"
 opt-level = 2
-debug = true
+debug = false
 lto = false
 codegen-units = 1
 overflow-checks = true

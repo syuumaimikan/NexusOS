@@ -24,12 +24,12 @@ Publish-NvidiaBootstrap -ProgramDir $Programs
 if ($WithGspFirmware) { Publish-NvidiaGsp -ProgramDir $Programs }
 Push-Location $Repo
 try {
-    & cargo test --offline -p nexus-nvidia
+    & cargo test --release --offline -p nexus-nvidia
     if ($LASTEXITCODE -ne 0) { throw 'NVIDIA host parser tests failed' }
     $Features = if ($WithGspFirmware) { 'nvidia-gsp-test' } else { 'nvidia-bootstrap-test' }
-    & cargo kernel --offline --features $Features
+    & cargo kernel --release --offline --features $Features
     if ($LASTEXITCODE -ne 0) { throw 'Native bootstrap test kernel failed' }
-    Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/debug/nexus-kernel') -EspDir (Join-Path $Run 'esp') | Out-Null
+    Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/release/nexus-kernel') -EspDir (Join-Path $Run 'esp') | Out-Null
 } finally { Pop-Location }
 $Disk = Join-Path $Run 'nexus-disk.img'
 $TestSize = if ($WithGspFirmware) { 384 } else { 256 }
@@ -103,9 +103,9 @@ try {
     # this owned run. No persistent disk or firmware file is replaced.
     Push-Location $Repo
     try {
-        & cargo kernel --offline
+        & cargo kernel --release --offline
         if ($LASTEXITCODE -ne 0) { throw 'Normal kernel restoration failed' }
-        Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/debug/nexus-kernel') -EspDir (Join-Path $Repo 'build/esp') | Out-Null
+        Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/release/nexus-kernel') -EspDir (Join-Path $Repo 'build/esp') | Out-Null
     } finally { Pop-Location }
     Invoke-NexusCleanup
 }

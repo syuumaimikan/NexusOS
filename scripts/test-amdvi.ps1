@@ -24,9 +24,9 @@ $Serial=Join-Path $Run 'amdvi-serial.log'
 $Guest=$null
 Push-Location $Repo
 try {
-    & cargo kernel --offline --features amdvi-dma-test
+    & cargo kernel --release --offline --features amdvi-dma-test
     if ($LASTEXITCODE -ne 0) {throw 'AMD-Vi test kernel build failed'}
-    Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/debug/nexus-kernel') -EspDir (Join-Path $Run 'esp') | Out-Null
+    Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/release/nexus-kernel') -EspDir (Join-Path $Run 'esp') | Out-Null
     $Arguments=Get-NexusQemuArgs -BuildDir (Join-Path $Repo 'build') -EspDir (Join-Path $Run 'esp') -FirmwareCode $Code -FirmwareVars $Vars -SerialLog $Serial -HostHttpPort 0 -Headless
     $Arguments=@($Arguments | ForEach-Object {
         if ($_ -like 'if=none,id=nexusdisk,*') {$_+',snapshot=on'} else {$_}
@@ -51,8 +51,8 @@ try {
         $Guest.Dispose()
     }
     try {
-        & cargo kernel --offline
+        & cargo kernel --release --offline
         if ($LASTEXITCODE -ne 0) {throw 'Default kernel restoration failed'}
-        Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/debug/nexus-kernel') -EspDir (Join-Path $Repo 'build/esp') | Out-Null
+        Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/release/nexus-kernel') -EspDir (Join-Path $Repo 'build/esp') | Out-Null
     } finally {Pop-Location; Invoke-NexusCleanup}
 }

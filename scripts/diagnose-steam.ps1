@@ -61,12 +61,12 @@ foreach ($Entry in $Entries) {
 [IO.File]::WriteAllText($Manifest, $Text, [Text.UTF8Encoding]::new($false))
 Push-Location $Repo
 try {
-    & cargo kernel --offline
+    & cargo kernel --release --offline
     if ($LASTEXITCODE) { throw 'kernel build failed' }
-    & cargo build --offline -p nexus-init --bin nexus-steam-diagnostic --target targets/x86_64-nexus-user.json '-Zbuild-std=core,compiler_builtins,alloc' '-Zbuild-std-features=compiler-builtins-mem'
+    & cargo build --release --offline -p nexus-init --bin nexus-steam-diagnostic --target targets/x86_64-nexus-user.json '-Zbuild-std=core,compiler_builtins,alloc' '-Zbuild-std-features=compiler-builtins-mem'
     if ($LASTEXITCODE) { throw 'Steam diagnostic init build failed' }
-    Publish-Program -Elf (Join-Path $Repo 'target/x86_64-nexus-user/debug/nexus-steam-diagnostic') -ProgramDir $Programs -Name 'init.elf' | Out-Null
-    Publish-Esp -BootEfi (Join-Path $Repo 'build/esp/EFI/BOOT/BOOTX64.EFI') -KernelElf (Join-Path $Repo 'target/x86_64-nexus/debug/nexus-kernel') -EspDir $Esp | Out-Null
+    Publish-Program -Elf (Join-Path $Repo 'target/x86_64-nexus-user/release/nexus-steam-diagnostic') -ProgramDir $Programs -Name 'init.elf' | Out-Null
+    Publish-Esp -BootEfi (Join-Path $Repo 'build/esp/EFI/BOOT/BOOTX64.EFI') -KernelElf (Join-Path $Repo 'target/x86_64-nexus/release/nexus-kernel') -EspDir $Esp | Out-Null
     & (Join-Path $PSScriptRoot 'make-disk.ps1') -Output (Join-Path $Run 'nexus-disk.img') -ProgramDir $Programs -SizeMiB 1024 -FatMiB 256
 } finally { Pop-Location }
 # The i386 GNU runtime plus Steam diagnostic payload exceeds 96 MiB. Give this

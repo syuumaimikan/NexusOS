@@ -27,9 +27,9 @@ $Image = Join-Path $Repo 'build/rtx-5060-diagnostic.img'
 Push-Location $Repo
 try {
     $Features = if ($WithGspFirmware) { 'nvidia-gsp-test' } else { 'nvidia-bootstrap-test' }
-    & cargo kernel --offline --features $Features
+    & cargo kernel --release --offline --features $Features
     if ($LASTEXITCODE -ne 0) { throw 'RTX diagnostic kernel build failed' }
-    Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/debug/nexus-kernel') -EspDir $Esp | Out-Null
+    Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/release/nexus-kernel') -EspDir $Esp | Out-Null
     $Size = if ($WithGspFirmware) { 256 } else { 128 }
     $Fat = if ($WithGspFirmware) { 128 } else { 40 }
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'make-disk.ps1') `
@@ -40,9 +40,9 @@ try {
     Write-Host "Created diagnostic UEFI image: $Image"
 } finally {
     try {
-        & cargo kernel --offline
+        & cargo kernel --release --offline
         if ($LASTEXITCODE -ne 0) { throw 'Normal kernel restoration failed' }
-        Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/debug/nexus-kernel') -EspDir (Join-Path $Repo 'build/esp') | Out-Null
+        Publish-EspKernel -KernelElf (Join-Path $Repo 'target/x86_64-nexus/release/nexus-kernel') -EspDir (Join-Path $Repo 'build/esp') | Out-Null
     } finally {
         Pop-Location
         Invoke-NexusCleanup

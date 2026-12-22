@@ -11,7 +11,12 @@
         nexus/kernel.elf       the kernel image the bootloader looks for
 
 .PARAMETER Release
-    Build with optimisations (cargo --release).
+    Build with optimisations (cargo --release). This is the default; the switch
+    is still taken so that commands written before it was go on working.
+
+.PARAMETER DebugBuild
+    Build with cargo's dev profile instead: debug information and debug
+    assertions, slower, and several gigabytes larger.
 
 .PARAMETER Clean
     Remove staged build outputs and Cargo artifacts before building. Preserve
@@ -46,6 +51,7 @@
 [CmdletBinding()]
 param(
     [switch]$Release,
+    [switch]$DebugBuild,
     [switch]$Clean,
     [switch]$WithPosixRuntime,
     [switch]$WithWaylandRuntime,
@@ -94,12 +100,13 @@ if ($Clean) {
     try { cargo clean } finally { Pop-Location }
 }
 
-if ($Release) {
-    $Profile = 'release'
-    $ProfileArgs = @('--release')
-} else {
+if ($Release -and $DebugBuild) { throw '-Release and -DebugBuild ask for different things' }
+if ($DebugBuild) {
     $Profile = 'debug'
     $ProfileArgs = @()
+} else {
+    $Profile = 'release'
+    $ProfileArgs = @('--release')
 }
 
 Push-Location $RepoRoot
@@ -348,11 +355,11 @@ $archiveSize = [math]::Round((Get-Item $StagedArchive).Length / 1KB, 1)
 Write-Host '==> Emitting a Linux executable' -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
-    & cargo build --offline -q -p nexus-linux-example
+    & cargo build --release --offline -q -p nexus-linux-example
     if ($LASTEXITCODE -ne 0) { throw 'could not build nexus-linux-example' }
 } finally { Pop-Location }
 
-$LinuxExe = Join-Path $RepoRoot 'target\debug\nexus-linux-example.exe'
+$LinuxExe = Join-Path $RepoRoot 'target\release\nexus-linux-example.exe'
 $LinuxProgram = Join-Path $ProgramDir 'hello.lx'
 & $LinuxExe $LinuxProgram 'a program built for Linux, running on NexusOS'
 if ($LASTEXITCODE -ne 0) { throw 'could not emit the Linux program' }
@@ -541,11 +548,11 @@ if ($WithPosixRuntime -or $WithWaylandRuntime -or $WithMesaRuntime -or $WithGlib
 Write-Host '==> Packing a package' -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
-    & cargo build --offline -q -p nexus-pack
+    & cargo build --release --offline -q -p nexus-pack
     if ($LASTEXITCODE -ne 0) { throw 'could not build nexus-pack' }
 } finally { Pop-Location }
 
-$PackExe = Join-Path $RepoRoot 'target\debug\nexus-pack.exe'
+$PackExe = Join-Path $RepoRoot 'target\release\nexus-pack.exe'
 $PackageDir = Join-Path $BuildDir 'package'
 New-Item -ItemType Directory -Force -Path $PackageDir | Out-Null
 
@@ -620,11 +627,11 @@ $debSize = (Get-Item $DemoDeb).Length
 Write-Host '==> Building the root certificate store' -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
-    & cargo build --offline -q -p nexus-roots
+    & cargo build --release --offline -q -p nexus-roots
     if ($LASTEXITCODE -ne 0) { throw 'could not build nexus-roots' }
 } finally { Pop-Location }
 
-$RootsExe = Join-Path $RepoRoot 'target\debug\nexus-roots.exe'
+$RootsExe = Join-Path $RepoRoot 'target\release\nexus-roots.exe'
 $RootsPem = Join-Path $RepoRoot 'roots\mozilla-ca-bundle.pem'
 $RootsOut = Join-Path $ProgramDir 'roots.nxr'
 & $RootsExe $RootsPem --out $RootsOut

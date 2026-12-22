@@ -177,12 +177,12 @@ Invoke-Step 'clippy' {
         # error in test code failed nothing here until a stray `--all-targets`
         # run turned two of them up, and test code is code -- this suite's own
         # reliability rests on it.
-        $arguments = @('+nightly', 'clippy')
+        $arguments = @('+nightly', 'clippy', '--release')
         foreach ($crate in $HostLibraries) { $arguments += @('-p', $crate) }
         $arguments += @('--lib', '--tests', '--', '-D', 'warnings')
         Invoke-Native 'cargo' $arguments 'clippy (libraries)'
 
-        $arguments = @('+nightly', 'clippy')
+        $arguments = @('+nightly', 'clippy', '--release')
         foreach ($crate in $HostTools) { $arguments += @('-p', $crate) }
         $arguments += @('--', '-D', 'warnings')
         Invoke-Native 'cargo' $arguments 'clippy (tools)'
@@ -190,14 +190,14 @@ Invoke-Step 'clippy' {
         # The bootloader is a UEFI binary. It was on the library list with
         # `--lib`, which matched its small library and quietly checked none of
         # `main.rs` -- five findings, in the file that runs first.
-        Invoke-Native 'cargo' @('+nightly', 'clippy', '-p', $Bootloader, '--',
+        Invoke-Native 'cargo' @('+nightly', 'clippy', '--release', '-p', $Bootloader, '--',
             '-D', 'warnings') 'clippy (boot)'
 
         # The programs built for Linux, which need Linux's target and `core`
         # rebuilt for it. Linted here rather than with the host tools because a
         # `#![no_std]` crate for another target cannot be checked in the same
         # invocation as one for this machine.
-        $arguments = @('+nightly', 'clippy')
+        $arguments = @('+nightly', 'clippy', '--release')
         foreach ($crate in $GuestPrograms) { $arguments += @('-p', $crate) }
         $arguments += @('--target', 'x86_64-unknown-linux-gnu',
             '-Zbuild-std=core,compiler_builtins,alloc',
@@ -205,7 +205,7 @@ Invoke-Step 'clippy' {
             '--', '-D', 'warnings')
         Invoke-Native 'cargo' $arguments 'clippy (linux guests)'
 
-        Invoke-Native 'cargo' @('+nightly', 'clippy', '-p', $Guest32Programs,
+        Invoke-Native 'cargo' @('+nightly', 'clippy', '--release', '-p', $Guest32Programs,
             '--target', 'i686-unknown-linux-gnu',
             '-Zbuild-std=core,compiler_builtins',
             '-Zbuild-std-features=compiler-builtins-mem',
@@ -213,7 +213,7 @@ Invoke-Step 'clippy' {
 
         # The kernel, which needs its own target and core rebuilt for it, and so
         # was left out until it had accumulated a dozen findings nobody had seen.
-        Invoke-Native 'cargo' @('+nightly', 'clippy', '-p', $Kernel,
+        Invoke-Native 'cargo' @('+nightly', 'clippy', '--release', '-p', $Kernel,
             '--target', 'targets/x86_64-nexus.json',
             '-Zbuild-std=core,compiler_builtins,alloc',
             '-Zbuild-std-features=compiler-builtins-mem',
@@ -224,7 +224,7 @@ Invoke-Step 'clippy' {
         # one finding when it was first checked together, which is the good news
         # -- but linting by hand is a habit, and a habit is one bad afternoon
         # from lapsing.
-        $arguments = @('+nightly', 'clippy')
+        $arguments = @('+nightly', 'clippy', '--release')
         foreach ($crate in $Programs) { $arguments += @('-p', $crate) }
         $arguments += @('--target', 'targets/x86_64-nexus-user.json',
             '-Zbuild-std=core,compiler_builtins,alloc',
@@ -246,7 +246,10 @@ Invoke-Step 'host unit tests' {
         # nexus-ui is a program rather than a library, but its tests run on the
         # host and it is the drawing code every window goes through, so it runs
         # here too.
-        $arguments = @('+nightly', 'test')
+        # Optimised like everything else, but with debug assertions left in: a
+        # test that no longer noticed a broken assumption would be a worse test.
+        $arguments = @('+nightly', 'test', '--release',
+            '--config', 'profile.release.debug-assertions=true')
         foreach ($crate in $HostLibraries) { $arguments += @('-p', $crate) }
         $arguments += @('-p', $Bootloader, '-p', 'nexus-ui', '--lib')
         Invoke-Native 'cargo' $arguments 'unit tests'

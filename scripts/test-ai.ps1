@@ -25,14 +25,14 @@ function Invoke-Cargo {
 }
 Push-Location $RepoRoot
 try {
-    Invoke-Cargo @('test', '--offline', '-p', 'nexus-ai-core')
-    Invoke-Cargo @('bootloader', '--offline')
-    Invoke-Cargo @('kernel', '--offline')
-    Invoke-Cargo @('user', '--offline')
-    Invoke-Cargo @('build', '--offline', '-p', 'nexus-ai', '--target', 'targets/x86_64-nexus-user.json',
+    Invoke-Cargo @('test', '--release', '--offline', '-p', 'nexus-ai-core')
+    Invoke-Cargo @('bootloader', '--release', '--offline')
+    Invoke-Cargo @('kernel', '--release', '--offline')
+    Invoke-Cargo @('user', '--release', '--offline')
+    Invoke-Cargo @('build', '--release', '--offline', '-p', 'nexus-ai', '--target', 'targets/x86_64-nexus-user.json',
         '-Zbuild-std=core,compiler_builtins,alloc', '-Zbuild-std-features=compiler-builtins-mem')
-    Publish-Esp -BootEfi (Join-Path $RepoRoot 'target/x86_64-unknown-uefi/debug/nexus-boot.efi') `
-        -KernelElf (Join-Path $RepoRoot 'target/x86_64-nexus/debug/nexus-kernel') -EspDir $Esp | Out-Null
+    Publish-Esp -BootEfi (Join-Path $RepoRoot 'target/x86_64-unknown-uefi/release/nexus-boot.efi') `
+        -KernelElf (Join-Path $RepoRoot 'target/x86_64-nexus/release/nexus-kernel') -EspDir $Esp | Out-Null
     $Names = @{
         'nexus-ai-probe'='init.elf'; 'nexus-ai'='ai.elf'; 'nexus-compositor'='comp.elf';
         'nexus-shell'='shell.elf'; 'nexus-setup'='setup.elf'; 'nexus-wall'='wall.elf';
@@ -42,7 +42,7 @@ try {
         'nexus-install'='inst.elf'
     }
     foreach ($name in $Names.Keys) {
-        Publish-Program -Elf (Join-Path $RepoRoot "target/x86_64-nexus-user/debug/$name") `
+        Publish-Program -Elf (Join-Path $RepoRoot "target/x86_64-nexus-user/release/$name") `
             -ProgramDir $Programs -Name $Names[$name] | Out-Null
     }
     & powershell -NoProfile -File (Join-Path $PSScriptRoot 'make-disk.ps1') `

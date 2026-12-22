@@ -26,16 +26,16 @@ New-Item -ItemType Directory -Force $Programs | Out-Null
 Copy-Item (Join-Path $Repo 'build/programs/*') $Programs -Recurse
 Push-Location $Repo
 try {
-    & cargo kernel --offline
+    & cargo kernel --release --offline
     if ($LASTEXITCODE) { throw 'kernel build failed' }
-    & cargo build --offline -p nexus-client --target targets/x86_64-nexus-user.json '-Zbuild-std=core,compiler_builtins,alloc' '-Zbuild-std-features=compiler-builtins-mem'
+    & cargo build --release --offline -p nexus-client --target targets/x86_64-nexus-user.json '-Zbuild-std=core,compiler_builtins,alloc' '-Zbuild-std-features=compiler-builtins-mem'
     if ($LASTEXITCODE) { throw 'client build failed' }
-    & cargo build --offline -p nexus-linux-example
+    & cargo build --release --offline -p nexus-linux-example
     if ($LASTEXITCODE) { throw 'Linux fixture build failed' }
-    & (Join-Path $Repo 'target/debug/nexus-linux-example.exe') (Join-Path $Programs 'files.lx') 'a linux program wrote a file and read it back' files
+    & (Join-Path $Repo 'target/release/nexus-linux-example.exe') (Join-Path $Programs 'files.lx') 'a linux program wrote a file and read it back' files
     if ($LASTEXITCODE) { throw 'Linux fixture generation failed' }
-    Publish-Program -Elf (Join-Path $Repo 'target/x86_64-nexus-user/debug/nexus-client') -ProgramDir $Programs -Name 'client.elf' | Out-Null
-    Publish-Esp -BootEfi (Join-Path $Repo 'build/esp/EFI/BOOT/BOOTX64.EFI') -KernelElf (Join-Path $Repo 'target/x86_64-nexus/debug/nexus-kernel') -EspDir $Esp | Out-Null
+    Publish-Program -Elf (Join-Path $Repo 'target/x86_64-nexus-user/release/nexus-client') -ProgramDir $Programs -Name 'client.elf' | Out-Null
+    Publish-Esp -BootEfi (Join-Path $Repo 'build/esp/EFI/BOOT/BOOTX64.EFI') -KernelElf (Join-Path $Repo 'target/x86_64-nexus/release/nexus-kernel') -EspDir $Esp | Out-Null
     & (Join-Path $PSScriptRoot 'make-disk.ps1') -Output (Join-Path $Run 'nexus-disk.img') -ProgramDir $Programs -SizeMiB (Get-NexusDiskSizes).SizeMiB -FatMiB (Get-NexusDiskSizes).FatMiB
 } finally { Pop-Location }
 $Qemu = (Get-Command qemu-system-x86_64).Source

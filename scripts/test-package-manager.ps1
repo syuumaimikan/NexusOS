@@ -26,10 +26,10 @@ foreach ($Name in @('nexus-usb.img', 'nexus-usb-fs.img')) {
 }
 Push-Location $Repo
 try {
-    & cargo build --offline -p nexus-pack
+    & cargo build --release --offline -p nexus-pack
     if ($LASTEXITCODE -ne 0) { throw 'packer build failed' }
 } finally { Pop-Location }
-$Pack = Join-Path $Repo 'target/debug/nexus-pack.exe'
+$Pack = Join-Path $Repo 'target/release/nexus-pack.exe'
 $Key = Join-Path $Repo 'keys/development.key'
 $Utf8 = New-Object System.Text.UTF8Encoding $false
 function Write-Fixture([string]$Name, [string]$Text) {

@@ -6,7 +6,7 @@ function Publish-NvidiaBootstrap {
     if ($LASTEXITCODE -ne 0) { throw 'Pinned NVIDIA bootstrap extraction failed' }
     Push-Location $RtxRepo
     try {
-        & cargo run --offline -p nexus-nvidia --example inspect -- (Join-Path $RtxRepo 'build/nvidia/bundle')
+        & cargo run --release --offline -p nexus-nvidia --example inspect -- (Join-Path $RtxRepo 'build/nvidia/bundle')
         if ($LASTEXITCODE -ne 0) { throw 'NVIDIA bootstrap format/release verification failed' }
     } finally { Pop-Location }
     $Destination = Join-Path $ProgramDir 'NVFW'
@@ -23,7 +23,7 @@ function Publish-NvidiaGsp {
     if ($LASTEXITCODE -ne 0) { throw 'Pinned NVIDIA GSP package extraction failed (Python 3.14 required)' }
     Push-Location $GspRepo
     try {
-        & cargo run --offline -p nexus-nvidia --example inspect_gsp -- (Join-Path $GspRepo 'build/nvidia/gsp-bundle')
+        & cargo run --release --offline -p nexus-nvidia --example inspect_gsp -- (Join-Path $GspRepo 'build/nvidia/gsp-bundle')
         if ($LASTEXITCODE -ne 0) { throw 'NVIDIA GSP container/release verification failed' }
     } finally { Pop-Location }
     $Destination = Join-Path $ProgramDir 'NVFW'
