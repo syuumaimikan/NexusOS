@@ -145,3 +145,62 @@ fn perspective_puts_near_and_far_at_the_ends_of_clip_space() {
     assert!((near[2] / near[3] + 1.0).abs() < 1e-5);
     assert!((far[2] / far[3] - 1.0).abs() < 1e-5);
 }
+
+#[test]
+fn textures_have_the_layouts_the_host_reads() {
+    let mut commands = Commands::new();
+    commands.create_sampler_view(7, 40, format::B8G8R8A8_UNORM);
+    let words = commands.words();
+    assert_eq!(
+        words[0],
+        header(command::CREATE_OBJECT, object::SAMPLER_VIEW, 6)
+    );
+    assert_eq!(&words[1..3], &[7, 40]);
+    assert_eq!(words[3] & 0x00ff_ffff, format::B8G8R8A8_UNORM);
+    assert_eq!(words[3] >> 24, 2, "a 2D texture");
+    // Three bits a channel: x, y, z, w.
+    assert_eq!(
+        [0, 3, 6, 9].map(|shift| (words[6] >> shift) & 7),
+        [0, 1, 2, 3]
+    );
+
+    let mut commands = Commands::new();
+    commands.create_nearest_sampler(8);
+    assert_eq!(
+        commands.words()[0],
+        header(command::CREATE_OBJECT, object::SAMPLER_STATE, 9)
+    );
+    // Nearest both ways, which is zero in both filter fields.
+    assert_eq!((commands.words()[2] >> 9) & 3, 0);
+    assert_eq!((commands.words()[2] >> 13) & 3, 0);
+
+    let mut commands = Commands::new();
+    commands.set_sampler_views(stage::FRAGMENT, &[7, 9]);
+    commands.bind_samplers(stage::FRAGMENT, &[8, 8]);
+    assert_eq!(
+        commands.words(),
+        &[
+            header(command::SET_SAMPLER_VIEWS, 0, 4),
+            stage::FRAGMENT,
+            0,
+            7,
+            9,
+            header(command::BIND_SAMPLER_STATES, 0, 4),
+            stage::FRAGMENT,
+            0,
+            8,
+            8,
+        ]
+    );
+}
+
+#[test]
+fn a_premultiplied_blend_keeps_what_the_alpha_leaves() {
+    let mut commands = Commands::new();
+    commands.create_premultiplied_blend(3);
+    let target = commands.words()[4];
+    assert_eq!(target & 1, 1, "blending is on");
+    assert_eq!((target >> 4) & 0x1f, 1, "source as it is");
+    assert_eq!((target >> 9) & 0x1f, 0x13, "destination by one minus alpha");
+    assert_eq!(target >> 27, 0xf, "every channel written");
+}

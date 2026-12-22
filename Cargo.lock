@@ -134,6 +134,7 @@ dependencies = [
  "nexus-time",
  "nexus-ui",
  "nexus-user",
+ "nexus-virgl",
 ]
 
 [[package]]

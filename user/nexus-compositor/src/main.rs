@@ -108,6 +108,7 @@
 #![no_main]
 
 extern crate alloc;
+mod gpu;
 mod wm;
 
 /// Where this program's allocations come from.
@@ -302,6 +303,60 @@ impl Feel {
         self.frames = 0;
         self.total_ms = 0;
         self.worst_ms = 0;
+    }
+}
+
+/// How long painting takes, said now and then.
+///
+/// Repaints only, not pointer moves, which `Feel` covers. The first report
+/// comes early and later ones further apart, so a session that runs all day
+/// does not fill the log with them.
+struct Meter {
+    repaints: u32,
+    total_ms: u64,
+    worst_ms: u64,
+    pixels: u64,
+    report_at: u32,
+    by: &'static str,
+}
+
+impl Meter {
+    const fn new() -> Self {
+        Self {
+            by: "CPU",
+            repaints: 0,
+            total_ms: 0,
+            worst_ms: 0,
+            pixels: 0,
+            report_at: 60,
+        }
+    }
+
+    fn note(&mut self, took: u64, pixels: u64, by: &'static str) {
+        // One painter's figures are not mixed with the other's.
+        if self.by != by {
+            *self = Self { by, ..Self::new() };
+        }
+        self.repaints += 1;
+        self.total_ms += took;
+        self.worst_ms = self.worst_ms.max(took);
+        self.pixels += pixels;
+        if self.repaints < self.report_at {
+            return;
+        }
+        let count = u64::from(self.repaints);
+        nexus_user::log(&alloc::format!(
+            "compositor: {count} repaints by the {by}, {} ms average, {} ms worst, {} pixels average",
+            self.total_ms / count,
+            self.worst_ms,
+            self.pixels / count
+        ))
+        .ok();
+        *self = Self {
+            report_at: (self.report_at * 2).min(2_000),
+            by,
+            ..Self::new()
+        };
     }
 }
 
@@ -826,6 +881,9 @@ const MIN_SIZE: u32 = 48;
 /// the kernel draws -- which is the coupling this whole arrangement removes.
 const BACKGROUND: u32 = 0x0009_1428;
 const BLUR_RADIUS: u32 = 8;
+/// The most pixels blurred at once, which is what the copy and the scratch
+/// buffer it takes may be. A larger pane is clear glass, whoever paints it.
+const BLUR_LIMIT: u32 = 1024 * 1024;
 
 fn glass_window(tile: &Tile) -> bool {
     matches!(tile.title, "Command bar" | "Appearance" | "Control Center")
@@ -842,14 +900,14 @@ impl Backdrop {
         let width = (area.right - area.left) as usize;
         let height = (area.bottom - area.top) as usize;
         let count = width.checked_mul(height)?;
-        if count == 0 || count > 1024 * 1024 {
+        if count == 0 || count > BLUR_LIMIT as usize {
             return None;
         }
         let mut pixels = alloc::vec::Vec::new();
         pixels.try_reserve_exact(count).ok()?;
         for y in area.top..area.bottom {
             for x in area.left..area.right {
-                let at = FRAMEBUFFER_AT + (y as usize * screen.stride as usize + x as usize) * 4;
+                let at = screen.at + (y as usize * screen.stride as usize + x as usize) * 4;
                 pixels.push(unsafe { core::ptr::read_volatile(at as *const u32) });
             }
         }
@@ -1111,6 +1169,9 @@ mod clip {
 
 /// What the kernel says about the display.
 struct Screen {
+    /// Where its pixels are mapped. The framebuffer, except when a title bar is
+    /// being painted for the GPU to use as a texture.
+    at: usize,
     x: u32,
     y: u32,
     width: u32,
@@ -1137,6 +1198,7 @@ impl Screen {
 }
 
 /// One client, and everything this program knows about it.
+#[derive(Clone)]
 struct Tile {
     /// The channel it talks on, and the process, so its ending can be heard.
     channel: Handle,
@@ -1167,9 +1229,35 @@ struct Tile {
     restored: Option<(u32, u32, u32, u32)>,
     title: &'static str,
     workspace: u8,
+    /// What the client has changed since the GPU was last given this surface,
+    /// in the surface's own coordinates. Set aside rather than sent at once,
+    /// because a hidden window's changes are not worth sending until it shows.
+    stale: core::cell::Cell<Region>,
+    /// Asked to close, and not gone yet.
+    leaving: core::cell::Cell<bool>,
 }
 
 impl Tile {
+    /// Note what a `damaged` message says changed.
+    fn note_damage(&self, message: &[u8]) {
+        let whole = Region::of(0, 0, self.width, self.height);
+        let part = damaged_region(self, message);
+        let part = if message.len() < wire::DAMAGED.len() + 16 {
+            whole
+        } else if part.is_empty() {
+            return;
+        } else {
+            // From the screen's coordinates to the surface's.
+            Region {
+                left: part.left - self.x,
+                top: part.top - self.y,
+                right: part.right - self.x,
+                bottom: part.bottom - self.y,
+            }
+        };
+        self.stale.set(self.stale.get().union(part));
+    }
+
     /// Whether a point is inside this window.
     fn contains(&self, x: u32, y: u32) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
@@ -1606,8 +1694,7 @@ fn draw_lock_scene(
         BACKGROUND,
     );
     let (width, height) = (screen.width, screen.height);
-    let base =
-        FRAMEBUFFER_AT + ((screen.y as usize * screen.stride as usize) + screen.x as usize) * 4;
+    let base = screen.at + ((screen.y as usize * screen.stride as usize) + screen.x as usize) * 4;
     // SAFETY: the framebuffer is mapped writable, and this rectangle is the
     // one the kernel handed over, at the stride it said.
     let mut canvas = unsafe { nexus_ui::Canvas::strided(base, width, height, screen.stride) };
@@ -1945,13 +2032,29 @@ fn dismiss_control(tiles: &[Option<Tile>; CLIENTS]) -> bool {
     let Some(control) = tiles
         .iter()
         .flatten()
-        .find(|tile| tile.live && tile.title == "Control Center")
+        // One already on its way out does not count: asking again before it has
+        // gone means open it, not close it twice.
+        .find(|tile| tile.live && !tile.leaving.get() && tile.title == "Control Center")
     else {
         return false;
     };
+    control.leaving.set(true);
     nexus_user::send(control.channel, b"dismiss", &[]).ok();
     nexus_user::log("compositor: closed the Control Center").ok();
     true
+}
+
+/// What brightness and Night Shift do to red, green and blue, in 256ths.
+fn grading() -> (u32, u32, u32) {
+    let brightness = BRIGHTNESS
+        .load(core::sync::atomic::Ordering::Relaxed)
+        .clamp(30, 100);
+    let scale = brightness * 256 / 100;
+    if NIGHT_SHIFT.load(core::sync::atomic::Ordering::Relaxed) {
+        (scale, scale * 222 / 256, scale * 170 / 256)
+    } else {
+        (scale, scale, scale)
+    }
 }
 
 /// Apply brightness and Night Shift to a finished part of the frame.
@@ -1961,23 +2064,14 @@ fn dismiss_control(tiles: &[Option<Tile>; CLIENTS]) -> bool {
 /// Shift keeps red and takes some green and more blue, which is what makes a
 /// screen look warm.
 fn grade(screen: &Screen, area: Region) {
-    let brightness = BRIGHTNESS
-        .load(core::sync::atomic::Ordering::Relaxed)
-        .clamp(30, 100);
-    let night = NIGHT_SHIFT.load(core::sync::atomic::Ordering::Relaxed);
-    if brightness == 100 && !night {
+    let (red, green, blue) = grading();
+    if (red, green, blue) == (256, 256, 256) {
         return;
     }
-    let scale = brightness * 256 / 100;
-    let (red, green, blue) = if night {
-        (scale, scale * 222 / 256, scale * 170 / 256)
-    } else {
-        (scale, scale, scale)
-    };
     let right = area.right.min(screen.screen_width);
     let bottom = area.bottom.min(screen.screen_height);
     for row in area.top..bottom {
-        let line = FRAMEBUFFER_AT + row as usize * screen.stride as usize * 4;
+        let line = screen.at + row as usize * screen.stride as usize * 4;
         for column in area.left..right {
             let at = (line + column as usize * 4) as *mut u32;
             // SAFETY: inside the framebuffer, which is mapped writable; the
@@ -2098,6 +2192,7 @@ fn take_the_display() -> Option<Screen> {
     }
 
     let screen = Screen {
+        at: FRAMEBUFFER_AT,
         x: read_u32(&buffer, 0),
         y: read_u32(&buffer, 4),
         width: read_u32(&buffer, 8),
@@ -2512,6 +2607,8 @@ fn start_program(
             _ => "Nexus",
         },
         workspace: wm::current_workspace(),
+        stale: core::cell::Cell::new(Region::nothing()),
+        leaving: core::cell::Cell::new(false),
     })
 }
 
@@ -2630,9 +2727,12 @@ fn serve(
     let mut pending = Region::nothing();
     let mut batched = 0u32;
     let mut feel = Feel::new();
+    let mut meter = Meter::new();
+    let mut painter = gpu::Painter::open(screen);
 
     announce(shell, tiles, focus, &mut reported);
     repaint(
+        &mut painter,
         screen,
         tiles,
         shell,
@@ -2764,6 +2864,10 @@ fn serve(
                         if !dismiss_control(tiles) {
                             wanted = Some(Launched::Window(What::Control));
                         }
+                    }
+                    Some(Typed::CheckPainting) => {
+                        painter.ask_for_check();
+                        pending = pending.union(everything(screen));
                     }
                     Some(Typed::Wm(action)) => {
                         wm::apply(action, screen, tiles, &mut focus, &mut order);
@@ -2906,6 +3010,7 @@ fn serve(
                             // moving wallpaper costing a full-screen composite
                             // every frame and costing its own area.
                             drawn = damaged_region(tile, &message[..received.bytes]);
+                            tile.note_damage(&message[..received.bytes]);
                             tile.acknowledge = true;
                         }
                         painted += 1;
@@ -2970,6 +3075,7 @@ fn serve(
                             tile.frames += 1;
                             composited += 1;
                             tile.acknowledge = true;
+                            tile.note_damage(wire::DAMAGED);
                             pending = pending.union(region_of(tile));
                         }
                     }
@@ -2997,6 +3103,7 @@ fn serve(
                         // time, and one that redraws a caret used to cost it
                         // the whole window.
                         let drawn = damaged_region(tile, &message[..received.bytes]);
+                        tile.note_damage(&message[..received.bytes]);
                         pending = pending.union(drawn);
                     }
                     Err(_error) => {
@@ -3234,7 +3341,9 @@ fn serve(
         } else if !asleep && !pending.is_empty() {
             batched += 1;
             let started = nexus_user::uptime();
+            let before = DAMAGED.load(core::sync::atomic::Ordering::Relaxed);
             repaint(
+                &mut painter,
                 screen,
                 tiles,
                 shell,
@@ -3246,8 +3355,17 @@ fn serve(
                 pending,
             );
             pending = Region::nothing();
+            let took = nexus_user::uptime().saturating_sub(started);
+            // A frame painted twice and compared says nothing about how long
+            // painting takes.
+            if !painter.just_checked() {
+                meter.note(
+                    took,
+                    DAMAGED.load(core::sync::atomic::Ordering::Relaxed) - before,
+                    painter.name(),
+                );
+            }
             if pointer_batch {
-                let took = nexus_user::uptime().saturating_sub(started);
                 feel.frames += 1;
                 feel.total_ms += took;
                 feel.worst_ms = feel.worst_ms.max(took);
@@ -3477,6 +3595,9 @@ enum Typed {
     Settings,
     /// Super+C: the Control Center, opened or closed.
     Control,
+    /// Super+Shift+G: paint the screen on the GPU and on the processor, and
+    /// say in the log whether they agree.
+    CheckPainting,
     /// Nothing a client has to see: a language change, a focus move, a key for
     /// a window that has gone.
     Nothing,
@@ -3779,6 +3900,7 @@ fn read_shell(
     if message == b"damaged" {
         desktop.frames += 1;
         desktop.acknowledge = true;
+        desktop.note_damage(message);
         return Some(Asked::Drew);
     }
 
@@ -4750,6 +4872,7 @@ fn read_key(
             0x73 => return Some(Typed::Window(What::Steam)),
             0x78 => return Some(Typed::Window(What::TaskMgr)),
             0x6b => return Some(Typed::Window(What::Calc)),
+            0x67 if chord & 0x10000 != 0 => return Some(Typed::CheckPainting),
             0x71 if chord & 0x10000 != 0 => {
                 if let Some(tile) = tiles
                     .get(*focus)
@@ -5417,6 +5540,7 @@ fn say_goodnight(screen: &Screen) {
 
 #[allow(clippy::too_many_arguments)]
 fn repaint(
+    painter: &mut gpu::Painter,
     screen: &Screen,
     tiles: &[Option<Tile>; CLIENTS],
     shell: &Option<Tile>,
@@ -5447,6 +5571,20 @@ fn repaint(
     // wherever the damage does not reach.
     let uncovered = restore_cursor(screen, cursor);
     let mut damage = damage.union(Region::of(cursor.x, cursor.y, CURSOR as u32, CURSOR as u32));
+    let scene = gpu::Scene {
+        screen,
+        tiles,
+        shell,
+        wallpaper,
+        order,
+        focus,
+        dock: !wm::is_dock_autohide_enabled() || cursor.y >= screen.taskbar_y(),
+    };
+    // A frame the GPU is checked on is the whole screen, from both painters.
+    let checking = painter.due(&scene);
+    if checking {
+        damage = everything(screen);
+    }
     // The desktop owns one surface, projected to two places. Its former top
     // strip is now the screen's top bar, so its damage must follow it too.
     if shell.is_some()
@@ -5512,12 +5650,60 @@ fn repaint(
         flush(screen, uncovered);
         return;
     }
-    clip::set(damage);
     REPAINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     DAMAGED.fetch_add(
         u64::from(damage.area()),
         core::sync::atomic::Ordering::Relaxed,
     );
+
+    if checking {
+        painter.check(&scene);
+    } else if !painter.paint(&scene, damage) {
+        paint_by_hand(&scene, damage);
+    }
+
+    if pointing {
+        draw_cursor(screen, cursor);
+    }
+
+    // And say that it is drawn.
+    //
+    // On a machine whose framebuffer came from the firmware this costs a system
+    // call that returns immediately, because those pixels are already the
+    // screen. On a machine whose display is a device the kernel drives, this is
+    // what makes the screen match what was just composited -- and it sends the
+    // damage rectangle, not the screen, which is the whole reason the damage
+    // was computed.
+    //
+    // Unconditional on purpose. A compositor that asked first whether it was on
+    // a GPU would be a compositor that has to know, and the branch would be
+    // wrong on whichever machine nobody tested.
+    flush(screen, damage);
+    // Where the pointer was, if the damage did not cover it: it has moved,
+    // and what it left behind has to reach the screen too.
+    if damage.union(uncovered) != damage {
+        flush(screen, uncovered);
+    }
+}
+
+/// Paint the damaged part of the scene on the processor, everything but the
+/// pointer.
+///
+/// `gpu.rs` paints the same scene with shaders. The two have to agree, and are
+/// compared when a GPU is first used, so a change to what a window looks like
+/// is a change to both.
+fn paint_by_hand(scene: &gpu::Scene, damage: Region) {
+    let &gpu::Scene {
+        screen,
+        tiles,
+        shell,
+        wallpaper,
+        order,
+        focus,
+        dock,
+    } = scene;
+    let cur_ws = wm::current_workspace();
+    clip::set(damage);
 
     // The background. A colour underneath in case the wallpaper has not drawn
     // yet, and then the wallpaper over it -- which is one program's surface
@@ -5564,8 +5750,7 @@ fn repaint(
                 TOP_BAR,
                 screen.y + TOP_BAR_AT,
             );
-            let show_dock = !wm::is_dock_autohide_enabled() || cursor.y >= screen.taskbar_y();
-            if show_dock {
+            if dock {
                 composite_slice(
                     screen,
                     shell,
@@ -5594,29 +5779,6 @@ fn repaint(
     // pointer. Everything inside `damage` was drawn afresh above, so each
     // pixel is graded exactly once.
     grade(screen, damage);
-
-    if pointing {
-        draw_cursor(screen, cursor);
-    }
-
-    // And say that it is drawn.
-    //
-    // On a machine whose framebuffer came from the firmware this costs a system
-    // call that returns immediately, because those pixels are already the
-    // screen. On a machine whose display is a device the kernel drives, this is
-    // what makes the screen match what was just composited -- and it sends the
-    // damage rectangle, not the screen, which is the whole reason the damage
-    // was computed.
-    //
-    // Unconditional on purpose. A compositor that asked first whether it was on
-    // a GPU would be a compositor that has to know, and the branch would be
-    // wrong on whichever machine nobody tested.
-    flush(screen, damage);
-    // Where the pointer was, if the damage did not cover it: it has moved,
-    // and what it left behind has to reach the screen too.
-    if damage.union(uncovered) != damage {
-        flush(screen, uncovered);
-    }
 }
 
 /// Tell the display that a rectangle of the framebuffer has changed.
@@ -5677,8 +5839,7 @@ fn fill(screen: &Screen, x: u32, y: u32, width: u32, height: u32, colour: u32) {
     }
 
     for row in y0..y1 {
-        let destination =
-            FRAMEBUFFER_AT + ((row as usize * screen.stride as usize) + x0 as usize) * 4;
+        let destination = screen.at + ((row as usize * screen.stride as usize) + x0 as usize) * 4;
         for column in 0..(x1 - x0) as usize {
             // SAFETY: the framebuffer is mapped writable, and the rectangle was
             // checked against the screen when the display was taken.
@@ -5697,7 +5858,7 @@ fn fill(screen: &Screen, x: u32, y: u32, width: u32, height: u32, colour: u32) {
 /// is also what there is to take hold of -- a window with no bar is a window
 /// that cannot be picked up without picking up whatever is inside it.
 fn title_bar(screen: &Screen, tile: &Tile, focused: bool) {
-    let colour = if focused { 0x00edf0f7 } else { 0x00dbe1ec };
+    let colour = title_colour(focused);
     let (left, top, right, bottom) = clip::current();
     for y in top.saturating_sub(tile.y).min(TITLE.min(tile.height))
         ..bottom.saturating_sub(tile.y).min(TITLE.min(tile.height))
@@ -5709,10 +5870,36 @@ fn title_bar(screen: &Screen, tile: &Tile, focused: bool) {
             paint_pixel(screen, tile.x + x, tile.y + y, colour, coverage);
         }
     }
+    title_contents(screen, tile.x, tile.y, tile.width, tile.title, focused);
+}
+
+/// What a title bar is painted in.
+fn title_colour(focused: bool) -> u32 {
+    if focused {
+        0x00ed_f0f7
+    } else {
+        0x00db_e1ec
+    }
+}
+
+/// The title and the window controls, over a title bar that is already there.
+///
+/// Apart from the bar because the GPU rounds the bar's corners itself and
+/// wants only what is written on it.
+fn title_contents(
+    screen: &Screen,
+    bar_x: u32,
+    bar_y: u32,
+    bar_width: u32,
+    title: &str,
+    focused: bool,
+) {
+    let colour = title_colour(focused);
+    let (left, top, right, bottom) = clip::current();
     // Render the title to a packed canvas, left-aligned with clean spacing
-    let width = nexus_ui::measure(tile.title);
-    let title_x = tile.x + 16;
-    if title_x + width + 88 <= tile.x + tile.width {
+    let width = nexus_ui::measure(title);
+    let title_x = bar_x + 16;
+    if title_x + width + 88 <= bar_x + bar_width {
         let mut pixels = alloc::vec![colour; width as usize * 16];
         let mut canvas =
             unsafe { nexus_ui::Canvas::packed(pixels.as_mut_ptr() as usize, width, 16) };
@@ -5720,7 +5907,7 @@ fn title_bar(screen: &Screen, tile: &Tile, focused: bool) {
         canvas.text(
             0,
             0,
-            tile.title,
+            title,
             if focused {
                 nexus_ui::Colour(0x001e293b)
             } else {
@@ -5732,7 +5919,7 @@ fn title_bar(screen: &Screen, tile: &Tile, focused: bool) {
                 fill(
                     screen,
                     title_x + x,
-                    tile.y + 8 + y,
+                    bar_y + 8 + y,
                     1,
                     1,
                     pixels[(y * width + x) as usize],
@@ -5742,12 +5929,12 @@ fn title_bar(screen: &Screen, tile: &Tile, focused: bool) {
     }
 
     // Window controls (Standard Windows-style controls on the right: Minimize, Maximize, Close)
-    if tile.width >= 120 {
+    if bar_width >= 120 {
         let btn_col = if focused { 0x00475569 } else { 0x0094a3b8 };
-        let cy = tile.y + 16;
+        let cy = bar_y + 16;
 
         // Minimize: horizontal line (-)
-        let min_x = tile.x + tile.width - 70;
+        let min_x = bar_x + bar_width - 70;
         for dx in 0..10u32 {
             let px = min_x.saturating_sub(5) + dx;
             if px >= left && px < right && cy >= top && cy < bottom {
@@ -5757,7 +5944,7 @@ fn title_bar(screen: &Screen, tile: &Tile, focused: bool) {
         }
 
         // Maximize: square outline (□)
-        let max_x = tile.x + tile.width - 45;
+        let max_x = bar_x + bar_width - 45;
         for step in 0..10u32 {
             let px = max_x.saturating_sub(5) + step;
             let py0 = cy.saturating_sub(5);
@@ -5784,7 +5971,7 @@ fn title_bar(screen: &Screen, tile: &Tile, focused: bool) {
         }
 
         // Close: diagonal cross (✕)
-        let cls_x = tile.x + tile.width - 18;
+        let cls_x = bar_x + bar_width - 18;
         let cls_col = if focused { 0x00e11d48 } else { 0x0094a3b8 };
         for d in 0..10u32 {
             let dx = d as i32 - 5;
@@ -5880,7 +6067,7 @@ fn paint_pixel(screen: &Screen, x: u32, y: u32, colour: u32, coverage: u8) {
     {
         return;
     }
-    let at = FRAMEBUFFER_AT + (y as usize * screen.stride as usize + x as usize) * 4;
+    let at = screen.at + (y as usize * screen.stride as usize + x as usize) * 4;
     let under = unsafe { core::ptr::read_volatile(at as *const u32) };
     fill(
         screen,
@@ -5925,7 +6112,7 @@ fn shadow(screen: &Screen, tile: &Tile) {
             if distance == 0 || distance >= 12 {
                 continue;
             }
-            let at = FRAMEBUFFER_AT + (y as usize * screen.stride as usize + x as usize) * 4;
+            let at = screen.at + (y as usize * screen.stride as usize + x as usize) * 4;
             unsafe {
                 let under = core::ptr::read_volatile(at as *const u32);
                 core::ptr::write_volatile(
@@ -6005,8 +6192,7 @@ fn composite_slice(
             + (((row - destination_y + source_y) as usize * tile.width as usize)
                 + (x0 - tile.x) as usize)
                 * 4;
-        let destination =
-            FRAMEBUFFER_AT + ((row as usize * screen.stride as usize) + x0 as usize) * 4;
+        let destination = screen.at + ((row as usize * screen.stride as usize) + x0 as usize) * 4;
 
         let local_y = row - destination_y + source_y;
         // Decorations own this band; blend their edge only once.
@@ -6107,9 +6293,9 @@ fn draw_cursor(screen: &Screen, cursor: &mut Pointer) {
             // inside the rectangle this program owns, which the cursor is
             // clamped to.
             unsafe {
-                let under = core::ptr::read_volatile((FRAMEBUFFER_AT + offset) as *const u32);
+                let under = core::ptr::read_volatile((screen.at + offset) as *const u32);
                 cursor.beneath[row * CURSOR + column] = under;
-                core::ptr::write_volatile((FRAMEBUFFER_AT + offset) as *mut u32, colour);
+                core::ptr::write_volatile((screen.at + offset) as *mut u32, colour);
             }
         }
     }
@@ -6135,7 +6321,7 @@ fn restore_cursor(screen: &Screen, cursor: &mut Pointer) -> Region {
             // owns.
             unsafe {
                 core::ptr::write_volatile(
-                    (FRAMEBUFFER_AT + offset) as *mut u32,
+                    (screen.at + offset) as *mut u32,
                     cursor.beneath[row * CURSOR + column],
                 );
             }

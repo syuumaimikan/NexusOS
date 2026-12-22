@@ -321,8 +321,8 @@ and the Control Center shows it. On the development machine the renderer is
 ANGLE over Direct3D 11 on the GeForce RTX 5060: the RTX 5060 does the work,
 through QEMU and the host's driver. **This is paravirtual 3D, not a native
 NexusOS driver for the RTX 5060** -- see `rtx-5060.md` for that, which remains
-unfinished. Programs can draw with it (below); the desktop itself is still
-composed by the CPU.
+unfinished. Programs can draw with it, and the desktop is composed with it
+(both below).
 
 ### Why the 3D device is a second GPU
 
@@ -407,11 +407,11 @@ frame has the cube in the middle and the background in the corners:
 [gpu ] destroyed 3D context 2 and the 3 resource(s) in it
 ```
 
-Drawing and reading back a 792x453 frame takes about a millisecond. The 6 to
-14 frames a second, varying by run, are the compositor's: it repaints the window, with its
-blur, on the processor, and acknowledges each frame only after that. On a
-machine without the 3D device the same program says why and draws its cube
-with the processor (`raster3d`), so it is never an empty window.
+Drawing and reading back a 792x453 frame takes about a millisecond. The frame
+rate is the compositor's, which acknowledges a frame only after repainting:
+3 to 14 a second while the processor composed the desktop, 33 once the GPU did.
+On a machine without the 3D device the same program says why and draws its
+cube with the processor (`raster3d`), so it is never an empty window.
 
 Two things it took to get there, both now in the code:
 
@@ -429,10 +429,66 @@ command bar, requires every line above, saves three frames a second apart,
 closes the window and requires the context to be destroyed.
 `test-gpu3d.ps1 -NoGpu` boots without the device and requires the fallback.
 
-Still missing for programs: sampling textures and fences are untested; there
-is no DRM-style interface, so Linux programs (Mesa) cannot use it; and each
-frame still ends with a readback into memory the compositor reads, rather than
-the compositor itself drawing with the GPU.
+Still missing for programs: fences; a DRM-style interface, without which Linux
+programs (Mesa) cannot use it; and sharing a texture with the compositor, so a
+frame is read back into the window's memory and sent to the GPU again.
+
+### The desktop is composed with it
+
+Measured before anything was changed, the compositor took 148 to 238 ms to
+repaint, 585 at worst, and 99% of that was the processor writing pixels: the
+background 45%, windows and shadows 33%, the glass bars 15%. (QEMU here emulates
+the processor, so each of those pixels is expensive.) Telling the display took
+one.
+
+`user/nexus-compositor/src/gpu.rs` paints the same scene with shaders. A
+client's surface is memory the compositor already holds, so it backs a texture
+directly, and only the rectangle the client said it changed is sent. The
+wallpaper, each window with its shadow, rounded edge, title bar and grip, the
+17-sample blur behind glass, brightness and Night Shift are then drawn into one
+texture, and only the damaged rectangle is brought back -- into the framebuffer,
+which backs the last render target. The pointer is still drawn by the
+processor, over the finished frame. A title bar's text is too, into a small
+texture, when the title, width or focus changes.
+
+| Repaint | Average | Worst | Pixels in an average repaint |
+|---|---|---|---|
+| CPU | 148-238 ms | 585 ms | 1.1-1.6 million |
+| GPU | 2-4 ms | 14 ms | 0.6-1.9 million |
+
+Both are what the compositor logs about itself (`compositor: 120 repaints by
+the GPU, 4 ms average, 14 ms worst, ...`), at 1920x1080 on the development
+machine: ANGLE over Direct3D 11 on its RTX 5060.
+
+**It is checked before it is used.** The first complete desktop is painted by
+the processor and again by the GPU, into memory of its own, and compared pixel
+by pixel; so is the first glass window, and so is the screen whenever somebody
+presses Super+Shift+G. Clients go on drawing meanwhile, so both painters are
+given one frozen copy of every surface. A pixel counts as different when a
+channel is off by more than 3 of 255, and more than 50 in a million is a
+different picture:
+
+```
+[user] compositor: a GPU to paint with, once it is checked: ANGLE (NVIDIA, NVIDIA GeForce RTX 5060 (0x00002D05) Direct3D11
+[user] compositor: the GPU painted the desktop as the CPU did: 2073600 pixels compared, 0 differ by more than 3, largest difference 2
+[user] compositor: the GPU painted a glass window as the CPU did: 2073600 pixels compared, 0 differ by more than 3, largest difference 3
+```
+
+A GPU that paints something else, or a host that refuses a request, is given
+up for the rest of the session: its context is destroyed and the processor
+carries on (`compositor: the GPU does not paint any more (...)`). With no 3D
+device nothing changes from before (`compositor: no 3D device; the CPU paints
+the desktop`). Setup, sign-in and the lock screen are always the processor's.
+
+A change to how a window looks is therefore a change in two places,
+`paint_by_hand` and the shaders, and the check is what notices when only one of
+them was made.
+
+`scripts/test-desktop.ps1 -Gpu3D` runs the whole desktop test this way and
+asks for the comparison in fifteen states -- glass, glass too large to blur,
+each layout, a window moved and resized over another, another desk, a window put away and brought back,
+Night Shift, brightness, after unlocking -- and requires every one to agree.
+Without `-Gpu3D` it requires the processor to be painting.
 
 ## What is not here
 

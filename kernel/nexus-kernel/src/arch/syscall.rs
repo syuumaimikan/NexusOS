@@ -1827,7 +1827,7 @@ fn caller_gpu3d(
 
 /// [`Call::Gpu3dOpen`]: a context of the caller's own on the host's GPU.
 ///
-/// The handle carries read and write and not transfer: a context is one
+/// The handle carries read, write and close and not transfer: a context is one
 /// program's state on the host, and handing it to another would be two
 /// programs drawing into each other's resources.
 fn gpu3d_open(pointer: u64, capacity: u64) -> u64 {
@@ -1854,7 +1854,7 @@ fn gpu3d_open(pointer: u64, capacity: u64) -> u64 {
     }
     let handle = process.handles.insert(
         crate::ipc::Object::Gpu3d(context),
-        crate::ipc::Rights::READ | crate::ipc::Rights::WRITE,
+        crate::ipc::Rights::READ | crate::ipc::Rights::WRITE | crate::ipc::Rights::CLOSE,
     );
     kprintln!(
         "[gpu ] process {} \"{}\" opened a 3D context",

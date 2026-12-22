@@ -908,11 +908,11 @@ impl HandleTable {
     /// The last handle to an endpoint going away is what tells the other end
     /// the channel is closed, so this is not merely bookkeeping.
     pub fn close(&self, id: u32) -> Result<(), HandleError> {
-        self.entries
-            .lock()
-            .remove(&id)
-            .map(|_| ())
-            .ok_or(HandleError::NotFound)
+        // Taken out under the lock and dropped outside it, for the reason
+        // `close_all` gives. A 3D context is the other case: dropping the last
+        // handle to one talks to the GPU.
+        let taken = self.entries.lock().remove(&id);
+        taken.map(drop).ok_or(HandleError::NotFound)
     }
 
     /// Close every handle, and say how many there were.

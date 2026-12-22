@@ -14,6 +14,7 @@ test = false
 [dependencies]
 nexus-user = { path = "../nexus-user" }
 nexus-ui = { path = "../nexus-ui" }
+nexus-virgl = { path = "../../shared/nexus-virgl" }
 nexus-config = { path = "../../shared/nexus-config" }
 nexus-look = { path = "../../shared/nexus-look" }
 nexus-crypto = { path = "../../shared/nexus-crypto" }

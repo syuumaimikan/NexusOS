@@ -64,6 +64,11 @@ overwritten in memory after each attempt. An account set up without a password
 unlocks on Enter, and says so. The boot greeting uses the same design but still
 continues on its own after a moment, so a restart is not protected by the lock.
 
+On a machine with a 3D device (`run.ps1 -Gpu3D`) the desktop is painted by the
+host's GPU, after its picture has been compared with the processor's; see "The
+desktop is composed with it" in [the GPU driver](gpu.md). Everywhere else, and
+whenever the two disagree, the processor paints it as described here.
+
 Backdrop blur is a bounded **CPU** box blur, not RTX acceleration. A pane copies
 the lower scene before blending; damage expands to its whole sampling region
 and halo so repeated redraws never sample the previous blurred pane. Overlapping
@@ -85,7 +90,8 @@ Build with `scripts/build.ps1`, configure the disk if needed, and boot with
 `scripts/run.ps1`. `scripts/test-desktop.ps1` drives the real default boot through
 QEMU's monitor, checks shortcut/application/window-switch markers and saves PNG
 frames and serial evidence under `build/desktop-check-*`. It does not change user
-settings. Host blur/alpha tests run with `cargo test -p nexus-ui -p nexus-look`.
+settings. `scripts/test-desktop.ps1 -Gpu3D` does the same on a GPU-painted
+desktop and compares the two painters throughout. Host blur/alpha tests run with `cargo test -p nexus-ui -p nexus-look`.
 The wider window-control and Wayland checks are in
 `scripts/test-posix-runtime.ps1 -WithWayland -WithUIControls -SkipRuntimeBuild`.
 These captures wait for the actual pointer position while startup frames or a
@@ -93,5 +99,6 @@ resize are still rendering. Pointer movement damages its previous and current
 positions even when the applications are idle; decoration drawing respects the
 clipped damage and skips flat window interiors.
 
-Steam sign-in and physical RTX 5060 acceleration remain incomplete; desktop
-appearance and CPU effects do not establish either capability.
+Steam sign-in and a native driver for the physical RTX 5060 remain incomplete;
+desktop appearance, CPU effects and painting through the host's GPU do not
+establish either capability.
