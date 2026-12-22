@@ -140,9 +140,7 @@ try {
         try { $Writer.WriteLine('quit') } catch { }
     }
     if ($Connection) { $Connection.Close() }
-    if (-not $Runner.WaitForExit(30000)) {
-        try { $Runner.Kill() } catch { }
-    }
+    Stop-NexusRunner $Runner -Wait 30000
 }
 
 $Log = if (Test-Path -LiteralPath $Serial) { (Get-Content -LiteralPath $Serial -Raw) -replace "`0", '' } else { '' }

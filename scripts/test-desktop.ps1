@@ -253,8 +253,6 @@ try {
         $Writer.Dispose()
     }
     if ($null -ne $Connection) { $Connection.Dispose() }
-    if (-not $Runner.HasExited) {
-        if (-not $Runner.WaitForExit(15000)) { $Runner.Kill(); $Runner.WaitForExit(5000) | Out-Null }
-    }
+    Stop-NexusRunner $Runner
     if (Test-Path -LiteralPath $Serial) { Copy-Item -LiteralPath $Serial -Destination (Join-Path $Evidence 'serial.log') }
 }

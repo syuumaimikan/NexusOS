@@ -18,7 +18,9 @@
     Guest RAM. Default 1G.
 
 .PARAMETER Release
-    Require release outputs staged by build.ps1 -Release.
+    Refuse to run anything but release outputs. build.ps1 stages release unless
+    it was given -DebugBuild.
+
 .PARAMETER BuildDirectory
     Build directory containing the ESP and disk image. Defaults to build.
 
@@ -142,7 +144,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $EspDir 'nexus/kernel.elf'))) { thro
 if ($Release) {
     $metadata = Join-Path $BuildDir 'build.json'
     if (-not (Test-Path -LiteralPath $metadata) -or (Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json).Profile -ne 'release') {
-        throw 'Release outputs are not staged. Run scripts/build.ps1 -Release first.'
+        throw 'Release outputs are not staged. Run scripts/build.ps1 first.'
     }
 }
 

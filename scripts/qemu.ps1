@@ -33,6 +33,25 @@ function Start-NexusQemu {
     return $process
 }
 
+# Stop a `run.ps1` that was started as a process of its own, and its machine.
+#
+# Killing only the script leaves its QEMU running: it holds the disk, and the
+# handles it inherited keep whatever is reading this script's output waiting for
+# an end that never comes. One did, for an hour and a half.
+function Stop-NexusRunner {
+    param([Parameter(Mandatory = $true)]$Runner, [int]$Wait = 15000)
+    if ($Runner.WaitForExit($Wait)) { return }
+    # By parent, so that nobody else's machine is touched. The parent is still
+    # alive here, so its number cannot have been given to another process.
+    $machines = @(Get-CimInstance Win32_Process -Filter (
+            "ParentProcessId = $($Runner.Id) AND Name = 'qemu-system-x86_64.exe'"))
+    try { $Runner.Kill() } catch { }
+    foreach ($machine in $machines) {
+        Stop-Process -Id $machine.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    $Runner.WaitForExit(5000) | Out-Null
+}
+
 # The disk NexusOS drives, made by make-disk.ps1. Data only: it carries a GPT
 # and a FAT32 filesystem, and deliberately nothing to boot from.
 function Get-NexusDiskImage {

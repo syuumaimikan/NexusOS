@@ -118,7 +118,8 @@ and concurrent launch refusal.
 Headless runs with `-Until` fail if their marker is missing, QEMU fails, or the
 guest halts. Diagnostics are in the selected build directory's `serial.log`
 and `qemu-error.log`. `-HostHttpPort 0` selects an available forwarding port.
-`-Release` requires outputs staged by `build.ps1 -Release`.
+`build.ps1` builds release; `-DebugBuild` builds the dev profile, which needs
+several times the disk space. `run.ps1 -Release` refuses a debug build.
 
 The optional [Linux/Wayland/Mesa/Vulkan runtimes](docs/posix-runtime.md) and
 [RTX 5060 work](docs/rtx-5060.md) have separate build and verification commands.
@@ -127,9 +128,9 @@ verified development changes are committed and pushed automatically; unrelated
 local edits are preserved (see [repository instructions](AGENTS.md)).
 
 ```powershell
-# Release binaries and an interactive boot
-.\scripts\build.ps1 -Release
-.\scripts\run.ps1 -Release
+# Clean build and an interactive boot
+.\scripts\build.ps1 -Clean
+.\scripts\run.ps1
 
 # Headless run and display capture
 .\scripts\run.ps1 -Headless -Timeout 60

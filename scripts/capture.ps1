@@ -38,7 +38,16 @@ function Wait-ForStableFile {
             $stable++
             # Two consecutive equal readings, half a second apart. One is not
             # enough: the writer can be paused between blocks.
-            if ($stable -ge 2) { return $true }
+            if ($stable -ge 2) {
+                # And the writer has let go of it. All the bytes can be there
+                # while QEMU still holds the file, and reading it then fails.
+                # Sharing only reads is what makes this say so.
+                try {
+                    [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                        [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read).Dispose()
+                    return $true
+                } catch [System.IO.IOException] { }
+            }
         } else {
             $stable = 0
         }
