@@ -1588,7 +1588,13 @@ enum Note {
 /// anti-aliased shapes and text as every window. `wallpaper` is the desktop's
 /// picture when there is one; at boot there is not yet, and a soft gradient in
 /// the default colours stands in for it.
-fn draw_lock_scene(screen: &Screen, wallpaper: Option<&Tile>, user: &str, typed: usize, note: Note) {
+fn draw_lock_scene(
+    screen: &Screen,
+    wallpaper: Option<&Tile>,
+    user: &str,
+    typed: usize,
+    note: Note,
+) {
     use nexus_ui::{Colour, Rect};
     clip::set(everything(screen));
     fill(
@@ -1600,7 +1606,8 @@ fn draw_lock_scene(screen: &Screen, wallpaper: Option<&Tile>, user: &str, typed:
         BACKGROUND,
     );
     let (width, height) = (screen.width, screen.height);
-    let base = FRAMEBUFFER_AT + ((screen.y as usize * screen.stride as usize) + screen.x as usize) * 4;
+    let base =
+        FRAMEBUFFER_AT + ((screen.y as usize * screen.stride as usize) + screen.x as usize) * 4;
     // SAFETY: the framebuffer is mapped writable, and this rectangle is the
     // one the kernel handed over, at the stride it said.
     let mut canvas = unsafe { nexus_ui::Canvas::strided(base, width, height, screen.stride) };
@@ -1642,7 +1649,13 @@ fn draw_lock_scene(screen: &Screen, wallpaper: Option<&Tile>, user: &str, typed:
         let scale = if height >= 900 { 7 } else { 5 };
         let clock_width = nexus_ui::measure_scaled(&clock, scale);
         let clock_y = height * 18 / 100;
-        canvas.text_scaled(width.saturating_sub(clock_width) / 2, clock_y, &clock, white, scale);
+        canvas.text_scaled(
+            width.saturating_sub(clock_width) / 2,
+            clock_y,
+            &clock,
+            white,
+            scale,
+        );
         let date_width = nexus_ui::measure_scaled(&date, 2);
         canvas.text_scaled(
             width.saturating_sub(date_width) / 2,
@@ -1659,7 +1672,8 @@ fn draw_lock_scene(screen: &Screen, wallpaper: Option<&Tile>, user: &str, typed:
     let avatar_y = (height * 56 / 100) as i32;
     canvas.fill_circle_aa(centre_x, avatar_y, 38, Colour(0x60ff_ffff));
     canvas.fill_circle_aa(centre_x, avatar_y, 35, accent);
-    let initial: alloc::string::String = user.chars().take(1).flat_map(char::to_uppercase).collect();
+    let initial: alloc::string::String =
+        user.chars().take(1).flat_map(char::to_uppercase).collect();
     let initial_width = nexus_ui::measure_scaled(&initial, 3);
     canvas.text_scaled(
         (centre_x as u32).saturating_sub(initial_width / 2),
@@ -1673,7 +1687,12 @@ fn draw_lock_scene(screen: &Screen, wallpaper: Option<&Tile>, user: &str, typed:
     canvas.text(width.saturating_sub(name_width) / 2, name_y, user, white);
 
     // The field: a glass pill with a dot for each character typed.
-    let pill = Rect::new(width.saturating_sub(300) / 2, name_y + 30, 300.min(width), 44);
+    let pill = Rect::new(
+        width.saturating_sub(300) / 2,
+        name_y + 30,
+        300.min(width),
+        44,
+    );
     canvas.fill_rounded(pill, 22, Colour(0x80ff_ffff));
     canvas.fill_rounded(pill.inset(1), 21, Colour(0x5a14_1a34));
     if typed > 0 {
@@ -1718,16 +1737,33 @@ fn draw_lock_scene(screen: &Screen, wallpaper: Option<&Tile>, user: &str, typed:
 /// machine's timezone and language. Empty when there is no clock.
 fn local_clock_and_date() -> (alloc::string::String, alloc::string::String) {
     const WEEKDAYS: [&str; 7] = [
-        "shell.wd.0", "shell.wd.1", "shell.wd.2", "shell.wd.3", "shell.wd.4", "shell.wd.5",
+        "shell.wd.0",
+        "shell.wd.1",
+        "shell.wd.2",
+        "shell.wd.3",
+        "shell.wd.4",
+        "shell.wd.5",
         "shell.wd.6",
     ];
     const MONTHS: [&str; 12] = [
-        "shell.mon.1", "shell.mon.2", "shell.mon.3", "shell.mon.4", "shell.mon.5",
-        "shell.mon.6", "shell.mon.7", "shell.mon.8", "shell.mon.9", "shell.mon.10",
-        "shell.mon.11", "shell.mon.12",
+        "shell.mon.1",
+        "shell.mon.2",
+        "shell.mon.3",
+        "shell.mon.4",
+        "shell.mon.5",
+        "shell.mon.6",
+        "shell.mon.7",
+        "shell.mon.8",
+        "shell.mon.9",
+        "shell.mon.10",
+        "shell.mon.11",
+        "shell.mon.12",
     ];
     let settings = read_settings();
-    if let Some(language) = settings.as_ref().and_then(|s| s.get(nexus_config::key::LANGUAGE)) {
+    if let Some(language) = settings
+        .as_ref()
+        .and_then(|s| s.get(nexus_config::key::LANGUAGE))
+    {
         nexus_i18n::set_locale(language);
     }
     let zone = settings
@@ -1750,7 +1786,10 @@ fn local_clock_and_date() -> (alloc::string::String, alloc::string::String) {
             ("day", &local.day),
         ],
     );
-    (alloc::format!("{:02}:{:02}", local.hour, local.minute), date)
+    (
+        alloc::format!("{:02}:{:02}", local.hour, local.minute),
+        date,
+    )
 }
 
 /// The settings file, parsed, if it reads.
@@ -1803,7 +1842,9 @@ fn check_password(typed: &str) -> Password {
     // hour; the wizard writes 4,096.
     let rounds = settings
         .get_number(nexus_config::key::USER_ROUNDS)
-        .map_or(password::ITERATIONS, |rounds| rounds.clamp(1, 1 << 20) as u32);
+        .map_or(password::ITERATIONS, |rounds| {
+            rounds.clamp(1, 1 << 20) as u32
+        });
     if password::matches(typed.as_bytes(), &salt, rounds, &stored) {
         Password::Matches
     } else {
@@ -5409,9 +5450,19 @@ fn repaint(
     // The desktop owns one surface, projected to two places. Its former top
     // strip is now the screen's top bar, so its damage must follow it too.
     if shell.is_some()
-        && damage.intersects(Region::of(screen.x, screen.taskbar_y(), screen.width, TOP_BAR))
+        && damage.intersects(Region::of(
+            screen.x,
+            screen.taskbar_y(),
+            screen.width,
+            TOP_BAR,
+        ))
     {
-        damage = damage.union(Region::of(screen.x, screen.y + TOP_BAR_AT, screen.width, TOP_BAR));
+        damage = damage.union(Region::of(
+            screen.x,
+            screen.y + TOP_BAR_AT,
+            screen.width,
+            TOP_BAR,
+        ));
     }
     // Refresh the entire lower scene and sampling halo of every affected
     // glass pane before capturing it. Iterate to a fixed point when panes
@@ -5504,7 +5555,15 @@ fn repaint(
     // deciding what a dock looks like.
     match shell {
         Some(shell) => {
-            composite_slice(screen, shell, false, true, 0, TOP_BAR, screen.y + TOP_BAR_AT);
+            composite_slice(
+                screen,
+                shell,
+                false,
+                true,
+                0,
+                TOP_BAR,
+                screen.y + TOP_BAR_AT,
+            );
             let show_dock = !wm::is_dock_autohide_enabled() || cursor.y >= screen.taskbar_y();
             if show_dock {
                 composite_slice(

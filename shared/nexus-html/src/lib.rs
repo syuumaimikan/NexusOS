@@ -98,10 +98,7 @@ pub enum Block {
         bg_color: Option<u32>,
     },
     /// An input field.
-    Input {
-        placeholder: String,
-        value: String,
-    },
+    Input { placeholder: String, value: String },
 }
 
 impl Block {
@@ -836,10 +833,10 @@ fn apply(builder: &mut Builder, tag: &Tag) {
                     bg_color: Some(0x2563eb),
                 });
             } else {
-                builder.document.blocks.push(Block::Input {
-                    placeholder,
-                    value,
-                });
+                builder
+                    .document
+                    .blocks
+                    .push(Block::Input { placeholder, value });
             }
         }
         "a" => {
@@ -1005,7 +1002,10 @@ pub fn execute_simple_js(document: &mut Document, script: &str) {
                 document.script_output.push(alloc::format!("Alert: {msg}"));
             }
         } else if let Some(inner) = line.strip_prefix("document.title =") {
-            let val = inner.trim().trim_end_matches(';').trim_matches(|c| c == '"' || c == '\'');
+            let val = inner
+                .trim()
+                .trim_end_matches(';')
+                .trim_matches(|c| c == '"' || c == '\'');
             document.title = Some(val.to_string());
         } else if let Some(inner) = line.strip_prefix("document.write(") {
             if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
@@ -1295,8 +1295,13 @@ mod tests {
         let doc = parse(html);
         assert_eq!(doc.title.as_deref(), Some("Interactive Page"));
         assert_eq!(doc.script_output, vec!["JS: Welcome to Nexus Browser"]);
-        assert!(doc.blocks.iter().any(|b| matches!(b, Block::Button { text, .. } if text == "Click Here")));
-        assert!(doc.blocks.iter().any(|b| matches!(b, Block::Input { placeholder, .. } if placeholder == "Type here...")));
+        assert!(doc
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Button { text, .. } if text == "Click Here")));
+        assert!(doc.blocks.iter().any(
+            |b| matches!(b, Block::Input { placeholder, .. } if placeholder == "Type here...")
+        ));
     }
 
     #[test]

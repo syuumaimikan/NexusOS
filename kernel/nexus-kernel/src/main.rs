@@ -448,11 +448,12 @@ fn publish_hardware_inventory(devices: &[drivers::pci::Device]) {
 
     // Whether the GPU's 3D path rendered and read back at boot, and on what:
     // `virgl|<host renderer>`, or `none`.
-    let gpu3d = drivers::virtio_gpu::renderer()
-        .map_or_else(|| String::from("none"), |name| alloc::format!("virgl|{name}"));
-    let report = alloc::format!(
-        "wifi={wifi}\nbluetooth={bluetooth}\ngraphics={graphics}\ngpu3d={gpu3d}\n"
+    let gpu3d = drivers::virtio_gpu::renderer().map_or_else(
+        || String::from("none"),
+        |name| alloc::format!("virgl|{name}"),
     );
+    let report =
+        alloc::format!("wifi={wifi}\nbluetooth={bluetooth}\ngraphics={graphics}\ngpu3d={gpu3d}\n");
     match fs::store::replace("system", "hardware.txt", report.as_bytes()) {
         Ok(()) => {
             kprintln!("[hw  ] Wi-Fi: {wifi}");

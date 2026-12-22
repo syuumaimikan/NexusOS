@@ -49,7 +49,7 @@ extern crate alloc;
 use alloc::string::{String, ToString as _};
 use core::panic::PanicInfo;
 
-use nexus_config::{Settings, key};
+use nexus_config::{key, Settings};
 use nexus_look::Look;
 use nexus_time::Zone;
 use nexus_ui::{Canvas, Colour, Rect};

@@ -16,7 +16,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use super::{CLIENTS, MIN_SIZE, Screen, Tile, clamp, glass_window, raise, resize};
+use super::{clamp, glass_window, raise, resize, Screen, Tile, CLIENTS, MIN_SIZE};
 
 /// Pixels above the work area kept for the floating top bar.
 pub const TOP_RESERVED: u32 = 40;

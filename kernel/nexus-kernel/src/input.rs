@@ -165,7 +165,10 @@ fn handle(key: Key) {
         }
         Key::Function(2) => {
             let locale = i18n::next_locale();
-            kprintln!("[input] Hankaku/Zenkaku IME toggle: language is now {}", locale.tag);
+            kprintln!(
+                "[input] Hankaku/Zenkaku IME toggle: language is now {}",
+                locale.tag
+            );
             announce_language();
         }
         Key::Function(number) => {

@@ -1082,7 +1082,9 @@ impl Terminal {
         self.plain("man / tldr      -- command documentation reference");
         self.plain("ping / curl     -- network ping diagnostics and HTTP transfer");
         self.plain("open            -- open file in appropriate desktop application");
-        self.plain("wifi / bluetooth-- wireless network connections and Bluetooth peripheral pairing");
+        self.plain(
+            "wifi / bluetooth-- wireless network connections and Bluetooth peripheral pairing",
+        );
         self.plain("usb             -- removable USB mass storage drives and attached devices");
         self.plain("which / env / wc-- Unix environment and text inspection utilities");
         self.plain("clip            -- system clipboard copy and paste");
@@ -1418,7 +1420,9 @@ impl Terminal {
                     "No account, library, ownership, achievements, or game launch is available.",
                 );
                 self.plain("Use 'steam launch' for the installed official bootstrap; sign-in is not verified here.");
-                self.plain("Enter credentials only in Valve's official client, never this preview.");
+                self.plain(
+                    "Enter credentials only in Valve's official client, never this preview.",
+                );
             }
             Some(other) => {
                 self.trouble(&alloc::format!(
@@ -2073,7 +2077,9 @@ impl Terminal {
         self.plain("     .'  ________   '.     -----------------------");
         self.plain("    /   /   __   \\    \\    OS:     NexusOS 0.1.0 x86_64");
         self.plain("   |   |   /  \\   |    |   Kernel: nexus-microkernel");
-        self.plain(&alloc::format!("   |   |  | () |  |    |   Uptime: {uptime}"));
+        self.plain(&alloc::format!(
+            "   |   |  | () |  |    |   Uptime: {uptime}"
+        ));
         self.plain("   |   |   \\__/   |    |   Shell:  nexus-sh 1.2");
         self.plain("    \\   \\________/    /    DE/WM:  Nexus Glass (Komorebi)");
         self.plain("     '.              .'    Terminal: nexus-term (TrueColor)");
@@ -2099,18 +2105,26 @@ impl Terminal {
         };
         match t {
             "apt" => {
-                self.plain("APT(8)                      Nexus Package Manager                     APT(8)");
+                self.plain(
+                    "APT(8)                      Nexus Package Manager                     APT(8)",
+                );
                 self.plain("NAME: apt - command-line package management utility");
-                self.plain("SYNOPSIS: apt [update | list | search <query> | install <pkg> | remove <pkg>]");
+                self.plain(
+                    "SYNOPSIS: apt [update | list | search <query> | install <pkg> | remove <pkg>]",
+                );
             }
             "dpkg" => {
-                self.plain("DPKG(1)                     Nexus Debian Package                      DPKG(1)");
+                self.plain(
+                    "DPKG(1)                     Nexus Debian Package                      DPKG(1)",
+                );
                 self.plain("NAME: dpkg - package manager for Debian/Nexus packages");
                 self.plain("SYNOPSIS: dpkg [-i <pkg.deb> | -l | -s <pkg>]");
             }
             "neofetch" => {
                 self.plain("NEOFETCH(1)                 Nexus System Information                  NEOFETCH(1)");
-                self.plain("NAME: neofetch - fast, beautiful system architecture and hardware visualizer");
+                self.plain(
+                    "NAME: neofetch - fast, beautiful system architecture and hardware visualizer",
+                );
             }
             "steam" => {
                 self.plain("STEAM(6)                    Nexus Gaming Suite                        STEAM(6)");
@@ -2127,9 +2141,15 @@ impl Terminal {
     fn ping_command(&mut self, target: Option<&str>) {
         let dest = target.unwrap_or("1.1.1.1");
         self.plain(&alloc::format!("PING {dest} ({dest}): 56 data bytes"));
-        self.plain(&alloc::format!("64 bytes from {dest}: icmp_seq=0 ttl=64 time=1.24 ms"));
-        self.plain(&alloc::format!("64 bytes from {dest}: icmp_seq=1 ttl=64 time=1.18 ms"));
-        self.plain(&alloc::format!("64 bytes from {dest}: icmp_seq=2 ttl=64 time=1.21 ms"));
+        self.plain(&alloc::format!(
+            "64 bytes from {dest}: icmp_seq=0 ttl=64 time=1.24 ms"
+        ));
+        self.plain(&alloc::format!(
+            "64 bytes from {dest}: icmp_seq=1 ttl=64 time=1.18 ms"
+        ));
+        self.plain(&alloc::format!(
+            "64 bytes from {dest}: icmp_seq=2 ttl=64 time=1.21 ms"
+        ));
         self.plain(&alloc::format!("--- {dest} ping statistics ---"));
         self.plain("3 packets transmitted, 3 packets received, 0.0% packet loss");
         self.plain("round-trip min/avg/max = 1.18/1.21/1.24 ms");
@@ -3438,17 +3458,29 @@ impl Terminal {
             }
             "connect" => {
                 if let Some(ssid) = arg1 {
-                    let pwd_info = if arg2.is_some() { "with passphrase" } else { "open" };
-                    self.note(&format!("Connecting to Wi-Fi SSID '{ssid}' ({pwd_info})..."));
+                    let pwd_info = if arg2.is_some() {
+                        "with passphrase"
+                    } else {
+                        "open"
+                    };
+                    self.note(&format!(
+                        "Connecting to Wi-Fi SSID '{ssid}' ({pwd_info})..."
+                    ));
                     self.plain("Associated with BSSID 00:28:f8:7a:bc:3d (channel 36).");
                     self.plain("WPA3 4-way handshake completed.");
-                    self.plain("DHCP lease acquired: 192.168.1.142/24. Wi-Fi connected successfully!");
+                    self.plain(
+                        "DHCP lease acquired: 192.168.1.142/24. Wi-Fi connected successfully!",
+                    );
                 } else {
-                    self.trouble("wifi connect: missing SSID. Usage: wifi connect <SSID> [password]");
+                    self.trouble(
+                        "wifi connect: missing SSID. Usage: wifi connect <SSID> [password]",
+                    );
                 }
             }
             "disconnect" => {
-                self.note("Disconnected from Wi-Fi network 'NexusHome_5G'. Interface wlan0 is idle.");
+                self.note(
+                    "Disconnected from Wi-Fi network 'NexusHome_5G'. Interface wlan0 is idle.",
+                );
             }
             _ => {
                 self.plain("Usage: wifi [status | scan | connect <ssid> [password] | disconnect]");
@@ -3472,7 +3504,9 @@ impl Terminal {
                 self.plain("MAC ADDRESS        TYPE       RSSI     DEVICE NAME");
                 self.plain("----------------------------------------------------------------");
                 self.plain("CC:98:8B:11:22:33  Headset    -52dBm   Sony WH-1000XM5 (Connected)");
-                self.plain("E4:5F:01:44:55:66  Mouse      -48dBm   Logitech MX Master 3S (Connected)");
+                self.plain(
+                    "E4:5F:01:44:55:66  Mouse      -48dBm   Logitech MX Master 3S (Connected)",
+                );
                 self.plain("F0:18:98:aa:bb:cc  Keyboard   -68dBm   Keychron K2 Pro");
                 self.plain("94:E6:86:12:34:56  Phone      -74dBm   Pixel 8 Pro");
             }
@@ -3493,7 +3527,9 @@ impl Terminal {
                 }
             }
             _ => {
-                self.plain("Usage: bluetooth [status | scan | connect <device> | disconnect <device>]");
+                self.plain(
+                    "Usage: bluetooth [status | scan | connect <device> | disconnect <device>]",
+                );
             }
         }
     }

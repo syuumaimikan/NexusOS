@@ -1425,7 +1425,10 @@ impl Browser {
                 canvas.text(x + 4, y, &line.text, colour);
                 if line.underline {
                     let w = nexus_ui::measure(&line.text);
-                    canvas.fill(Rect::new(x + 4, y + nexus_ui::LINE_HEIGHT - 2, w, 1), colour);
+                    canvas.fill(
+                        Rect::new(x + 4, y + nexus_ui::LINE_HEIGHT - 2, w, 1),
+                        colour,
+                    );
                 }
                 y += nexus_ui::LINE_HEIGHT;
             }
@@ -1507,7 +1510,9 @@ impl Browser {
                     ..
                 } => {
                     let btn_col = color.map(Colour).unwrap_or(Colour::rgb(0xff, 0xff, 0xff));
-                    let bg = bg_color.map(Colour).unwrap_or(Colour::rgb(0x25, 0x63, 0xeb));
+                    let bg = bg_color
+                        .map(Colour)
+                        .unwrap_or(Colour::rgb(0x25, 0x63, 0xeb));
                     lines.push(Line {
                         text: format!(" [ {text} ] "),
                         x: 8,
@@ -1615,9 +1620,7 @@ impl Browser {
                     let mut bg = None;
                     let mut ul = false;
                     if let Some(span) = spans.iter().find(|s| {
-                        s.style.color.is_some()
-                            || s.style.bg_color.is_some()
-                            || s.style.underline
+                        s.style.color.is_some() || s.style.bg_color.is_some() || s.style.underline
                     }) {
                         if let Some(c) = span.style.color {
                             col = Colour(c);
