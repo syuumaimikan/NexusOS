@@ -28,9 +28,36 @@ what it has got through, so a machine that is slow because its disk is slow show
 a bar that pauses in the same place every time, which is a thing somebody
 debugging can use.
 
+## The stages under it
+
+A row of seven named stages runs under the bar, on a thin line:
+
+    Firmware — Kernel — Self-test — Clock — Input — Services — Desktop
+
+The firmware's stage is done before the kernel draws anything. Each of the
+others is one of the six steps above, so the row and the bar always agree. A
+finished stage is an accent-coloured dot, the stage under way is white with a
+ring, and the stages still to come are dim. The line between the dots is lit as
+far as the last finished stage.
+
+The names are locale strings (`boot.stage.*`), so a Japanese build shows
+ファームウェア, カーネル, 自己診断 and so on. When the widest name will not fit
+in its slot at the normal size, as with the Japanese names on a 1920-pixel
+screen, every label drops to the small size together instead of overlapping.
+
+Each step redraws the whole row over its own rows, using the logo's own
+gradient, so a stage that was under way does not keep its ring once it is done.
+The serial log records each step as it passes:
+
+    [disp] boot timeline: boot.stage.selftest done (2 of 6)
+
 ## How long it is up
 
-Exactly as long as bring-up takes. It is painted the moment the framebuffer is
-adopted and replaced by the diagnostics panel when the display thread makes its
-first pass. There is no timer holding it and no minimum duration: a machine that
-starts quickly shows it briefly, which is the honest thing for it to do.
+As long as bring-up takes. It is painted the moment the framebuffer is adopted.
+The display thread then waits for the last step before it replaces the logo with
+the diagnostics panel, so the timeline is on screen for the whole boot and not
+just its first part. If bring-up never reaches its last step, the panel takes
+over after thirty seconds anyway, so a machine stuck in its boot still ends up
+showing its diagnostics. Once the compositor takes the screen, the kernel draws
+nothing more. There is no minimum duration: a machine that starts quickly shows
+it briefly.

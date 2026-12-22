@@ -205,7 +205,7 @@ fn paint_logo() {
     with(|fb| {
         let width = fb.width();
         let height = fb.height();
-        fb.vertical_gradient(BACKGROUND_TOP, Color(0x0002_0610));
+        fb.vertical_gradient(BACKGROUND_TOP, LOGO_BOTTOM);
 
         let centre_x = width / 2;
         let centre_y = height * 2 / 5;
@@ -273,16 +273,165 @@ fn paint_logo() {
 
         // A line under it all, which is the only part that will move: the
         // machine is starting and something on screen should say so.
-        let bar_width = radius * 3;
-        let bar_y = version_y + Framebuffer::line_height(2) + radius / 2;
+        let place = BootGeometry::of(width, height);
+        debug_assert_eq!(
+            place.bar_y,
+            version_y + Framebuffer::line_height(2) + radius / 2
+        );
         fb.fill_rect(
-            centre_x.saturating_sub(bar_width / 2),
-            bar_y,
-            bar_width,
+            place.centre_x.saturating_sub(place.bar_width / 2),
+            place.bar_y,
+            place.bar_width,
             2,
             PANEL,
         );
+        // And the stages under it, of which the firmware's is already done.
+        draw_timeline(fb, &place, 0);
     });
+    LOGO_SHOWING.store(true, core::sync::atomic::Ordering::Release);
+}
+
+/// Where the boot screen's moving parts are, worked out from the surface size
+/// the same way every time, so that the progress pass draws over exactly what
+/// the first pass drew.
+struct BootGeometry {
+    centre_x: u32,
+    bar_y: u32,
+    bar_width: u32,
+    /// The row of stage nodes, and the width of the row.
+    nodes_y: u32,
+    span: u32,
+    /// The labels' scale: 2 where they fit, 1 on a narrow screen.
+    label_scale: u32,
+}
+
+impl BootGeometry {
+    fn of(width: u32, height: u32) -> Self {
+        let centre_x = width / 2;
+        let centre_y = height * 2 / 5;
+        let radius = (width.min(height) / 6).max(40);
+        let scale = (width / 240).clamp(3, 10);
+        let name_y = centre_y + radius + radius / 3;
+        let version_y = name_y + Framebuffer::line_height(scale) + 10;
+        let bar_width = radius * 3;
+        let bar_y = version_y + Framebuffer::line_height(2) + radius / 2;
+        let span = (width * 3 / 5).min(1120).max(bar_width);
+        let slot = span / BOOT_STAGES.len() as u32;
+        let widest = BOOT_STAGES
+            .iter()
+            .map(|key| Framebuffer::text_width(i18n::text(key), 2))
+            .max()
+            .unwrap_or(0);
+        Self {
+            centre_x,
+            bar_y,
+            bar_width,
+            nodes_y: bar_y + radius / 4 + 12,
+            span,
+            label_scale: if widest + 8 <= slot { 2 } else { 1 },
+        }
+    }
+}
+
+/// The stages of bring-up the timeline names, in order, as locale keys. The
+/// firmware's is done before the kernel draws anything; each of the others is
+/// one step of [`progress`], counted by `main` as it passes them.
+/// The colour the boot screen's gradient ends at, darker than the panel's.
+const LOGO_BOTTOM: Color = Color(0x0002_0610);
+
+/// Whether the logo, and so the timeline, is what is on screen. The status
+/// panel replaces it, and the timeline is not drawn over the panel.
+static LOGO_SHOWING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether bring-up has passed its last step. The panel waits for it, so the
+/// timeline is on screen for the whole of the boot rather than its first
+/// third.
+static BOOT_FINISHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+const BOOT_STAGES: [&str; 7] = [
+    "boot.stage.firmware",
+    "boot.stage.kernel",
+    "boot.stage.selftest",
+    "boot.stage.clock",
+    "boot.stage.input",
+    "boot.stage.services",
+    "boot.stage.desktop",
+];
+
+/// The row of stages under the bar: a node per stage on a thin line, done ones
+/// in the accent colour, the one under way in white with a ring, the rest
+/// dim; a name under each. Redrawn whole, over its own rows, each time.
+fn draw_timeline(fb: &mut Framebuffer, place: &BootGeometry, done: usize) {
+    let count = BOOT_STAGES.len() as u32;
+    let slot = place.span / count;
+    let left = place.centre_x.saturating_sub(place.span / 2);
+    let label_y = place.nodes_y + 14;
+    // Cleared to the height of the larger labels whichever are drawn, so a
+    // language change between two steps leaves nothing of the last ones.
+    let bottom = label_y + Framebuffer::line_height(2) + 4;
+    // Its own rows repainted with the logo's gradient, not through
+    // `clear_rows`: that one leaves alone the rectangle a process may own,
+    // which is the whole screen, and the stage that was under way a moment
+    // ago would keep its ring.
+    fb.vertical_gradient_region(
+        place.nodes_y.saturating_sub(10),
+        bottom,
+        Gradient {
+            top: BACKGROUND_TOP,
+            bottom: LOGO_BOTTOM,
+            surface_height: fb.height(),
+        },
+    );
+
+    let node_x = |index: u32| left + slot * index + slot / 2;
+    // The line through them: lit as far as the last stage done.
+    let first = node_x(0);
+    let last = node_x(count - 1);
+    fb.fill_rect(first, place.nodes_y, last - first, 2, PANEL);
+    let lit = node_x((done as u32).min(count - 1));
+    fb.fill_rect(first, place.nodes_y, lit - first, 2, ACCENT);
+
+    for (index, key) in BOOT_STAGES.iter().enumerate() {
+        let x = node_x(index as u32);
+        let (fill, ring, ink) = if index <= done {
+            (ACCENT, None, TEXT)
+        } else if index == done + 1 {
+            (TEXT, Some(ACCENT), TEXT)
+        } else {
+            (PANEL, None, MUTED)
+        };
+        if let Some(ring) = ring {
+            disc(fb, x, place.nodes_y + 1, 8, ring);
+        }
+        disc(fb, x, place.nodes_y + 1, 5, fill);
+        let label = i18n::text(key);
+        let width = Framebuffer::text_width(label, place.label_scale);
+        fb.draw_text(
+            x.saturating_sub(width / 2),
+            label_y,
+            label,
+            ink,
+            place.label_scale,
+        );
+    }
+}
+
+/// A filled disc, from rows of a rectangle, there being no circle routine.
+fn disc(fb: &mut Framebuffer, x: u32, y: u32, radius: u32, colour: Color) {
+    let r = radius as i32;
+    for dy in -r..=r {
+        // The half-width of this row: the largest dx with dx^2 + dy^2 <= r^2.
+        let mut half = 0;
+        while (half + 1) * (half + 1) + dy * dy <= r * r {
+            half += 1;
+        }
+        let row = y as i32 + dy;
+        if row < 0 {
+            continue;
+        }
+        let from = (x as i32 - half).max(0) as u32;
+        fb.fill_rect(from, row as u32, (half * 2 + 1) as u32, 1, colour);
+    }
 }
 
 /// Move the line under the logo along.
@@ -292,30 +441,29 @@ fn paint_logo() {
 /// through, so a machine that is slow because its disk is slow shows a bar that
 /// is slow in the same place every time.
 pub fn progress(done: u32, total: u32) {
-    if !is_ours() {
+    if done >= total {
+        BOOT_FINISHED.store(true, core::sync::atomic::Ordering::Release);
+    }
+    if !is_ours() || !LOGO_SHOWING.load(core::sync::atomic::Ordering::Acquire) {
         return;
     }
     with(|fb| {
-        let width = fb.width();
-        let height = fb.height();
-        let centre_x = width / 2;
-        let centre_y = height * 2 / 5;
-        let radius = (width.min(height) / 6).max(40);
-        let scale = (width / 240).clamp(3, 10);
-        let name_y = centre_y + radius + radius / 3;
-        let version_y = name_y + Framebuffer::line_height(scale) + 10;
-        let bar_width = radius * 3;
-        let bar_y = version_y + Framebuffer::line_height(2) + radius / 2;
-
-        let filled = bar_width * done.min(total) / total.max(1);
+        let place = BootGeometry::of(fb.width(), fb.height());
+        let filled = place.bar_width * done.min(total) / total.max(1);
         fb.fill_rect(
-            centre_x.saturating_sub(bar_width / 2),
-            bar_y,
+            place.centre_x.saturating_sub(place.bar_width / 2),
+            place.bar_y,
             filled,
             2,
             ACCENT,
         );
+        // The stage after the firmware's is the first step, so step `done`
+        // has finished stage `done`.
+        draw_timeline(fb, &place, done.min(total) as usize);
     });
+    if let Some(key) = BOOT_STAGES.get(done as usize) {
+        kprintln!("[disp] boot timeline: {key} done ({done} of {total})");
+    }
 }
 
 /// Whether a display is available.
@@ -402,6 +550,7 @@ fn paint_chrome() {
     let tagline = i18n::text("os.tagline");
     let status = i18n::text("bar.status");
 
+    LOGO_SHOWING.store(false, core::sync::atomic::Ordering::Release);
     with(|fb| {
         let width = fb.width();
         let height = fb.height();
@@ -709,6 +858,15 @@ pub fn refresh_status() {
 /// Two updates a second: fast enough that the screen is visibly alive, slow
 /// enough to cost nothing measurable.
 fn display_thread(_argument: usize) {
+    // The logo and its timeline stay until bring-up is through, or for half
+    // a minute if it never gets there -- a machine stuck in its boot should
+    // still end up showing the panel.
+    for _ in 0..60 {
+        if BOOT_FINISHED.load(core::sync::atomic::Ordering::Acquire) || !is_ours() {
+            break;
+        }
+        sched::sleep_ms(500);
+    }
     loop {
         // The screen may have been handed to a process. Nothing after this
         // point may touch the framebuffer, and the thread stops rather than
