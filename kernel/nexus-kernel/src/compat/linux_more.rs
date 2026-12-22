@@ -789,7 +789,7 @@ fn readlinkat(directory: u64, path: u64, buffer: u64, size: u64) -> u64 {
         Ok(resolved) => resolved,
         Err(error) => return error,
     };
-    if super::linux_random::known(&resolved.path) {
+    if super::linux_random::known(&resolved.path) || super::linux_devices::known(&resolved.path) {
         return error::EINVAL;
     }
     let target = match super::linux_proc::link(&resolved.path) {
@@ -860,6 +860,10 @@ fn fcntl(descriptor: u64, command: u64, argument: u64) -> u64 {
     let Some(process) = whose() else {
         return error::EINVAL;
     };
+    let device = match linux_files::describe(descriptor) {
+        Ok(linux_files::Descriptor::Other(crate::ipc::Object::Device(open))) => Some(open),
+        _ => None,
+    };
 
     match command {
         F_DUPFD | F_DUPFD_CLOEXEC => {
@@ -896,6 +900,9 @@ fn fcntl(descriptor: u64, command: u64, argument: u64) -> u64 {
             0
         }
         F_GETFL => {
+            if let Some(device) = device {
+                return O_RDWR | if device.nonblocking() { O_NONBLOCK } else { 0 };
+            }
             if let Some(random) = random {
                 return if random
                     .nonblocking
@@ -932,6 +939,10 @@ fn fcntl(descriptor: u64, command: u64, argument: u64) -> u64 {
         }
         F_SETFL => {
             let on = argument & O_NONBLOCK != 0;
+            if let Some(device) = device {
+                device.set_nonblocking(on);
+                return 0;
+            }
             if let Some(random) = random {
                 random
                     .nonblocking
@@ -980,6 +991,16 @@ pub fn ioctl(descriptor: u64, request: u64, argument: u64) -> u64 {
         return super::linux_display::ioctl(descriptor, request, argument);
     }
 
+    if request != FIONBIO {
+        if let Ok(linux_files::Descriptor::Other(crate::ipc::Object::Device(open))) =
+            linux_files::describe(descriptor)
+        {
+            return match open.ioctl(&process, request, argument) {
+                Ok(answer) | Err(answer) => answer,
+            };
+        }
+    }
+
     match request {
         FIONBIO => {
             let Some((at, _)) = user_range_for(&process, argument, 4, 4, false) else {
@@ -1004,6 +1025,9 @@ pub fn ioctl(descriptor: u64, request: u64, argument: u64) -> u64 {
                     random
                         .nonblocking
                         .store(on, core::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(linux_files::Descriptor::Other(crate::ipc::Object::Device(open))) => {
+                    open.set_nonblocking(on);
                 }
                 Ok(_) => {}
                 Err(_) => return error::EBADF,

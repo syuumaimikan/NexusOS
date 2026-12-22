@@ -176,6 +176,10 @@ pub(super) fn ready_now(descriptor: u64) -> i16 {
                 event::ERR
             }
         }
+        Ok(Descriptor::Other(crate::ipc::Object::Device(open))) => {
+            let (readable, writable) = open.ready();
+            (if readable { event::IN } else { 0 }) | (if writable { event::OUT } else { 0 })
+        }
         Ok(Descriptor::Other(crate::ipc::Object::Counter(counter))) => {
             let (readable, writable) = counter.readiness();
             (if readable { event::IN } else { 0 }) | (if writable { event::OUT } else { 0 })
@@ -292,6 +296,7 @@ fn watchable(descriptor: u64) -> Option<Watched> {
         Ok(Descriptor::Other(crate::ipc::Object::Counter(counter))) => {
             Some(Watched::Counter(counter))
         }
+        Ok(Descriptor::Other(crate::ipc::Object::Device(open))) => Some(Watched::Device(open)),
         Ok(Descriptor::Other(crate::ipc::Object::Channel(endpoint))) => {
             Some(Watched::Channel(endpoint))
         }

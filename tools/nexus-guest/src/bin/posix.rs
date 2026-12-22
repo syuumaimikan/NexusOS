@@ -26,12 +26,18 @@
 //! | 117 | `epoll_wait` did not report the descriptor that is ready |
 //! | 118 | `epoll_wait` reported the wrong descriptor |
 //! | 119 | reading the byte `epoll` promised |
+//! | 120 | `/dev/null` was not empty to read or did not take what was written |
+//! | 121 | `/dev/zero` did not read as zeros |
+//! | 122 | `/dev/full` took a write |
+//! | 123 | a mapping of `/dev/zero` was not memory of zeros |
+//! | 124 | `O_EXCL` made a file over a device |
 
 #![no_std]
 #![no_main]
 
 use nexus_guest::{
     call, exit_group, expect, map_anonymous, say, syscall1, syscall2, syscall3, syscall4, syscall5,
+    syscall6,
 };
 
 nexus_guest::guest_main!(run);
@@ -258,6 +264,58 @@ fn run() -> ! {
     expect(syscall1(call::CLOSE, fifo as u64) == 0, 119);
     expect(syscall1(call::UNLINK, FIFO_PATH.as_ptr() as u64) == 0, 119);
 
+    devices();
+
     say("guest: descriptors, a pipe, poll and epoll all behaved");
     exit_group(0)
+}
+
+/// The devices with no hardware behind them, which half of everything opens.
+fn devices() {
+    const O_RDWR: u64 = 2;
+    const O_CREAT_EXCL: u64 = 0o300;
+    const ENOSPC: i64 = -28;
+    const EEXIST: i64 = -17;
+    let mut bytes = [0xFFu8; 64];
+    let into = bytes.as_mut_ptr() as u64;
+    let length = bytes.len() as u64;
+
+    let null = syscall2(call::OPEN, c"/dev/null".as_ptr() as u64, O_RDWR);
+    expect(null >= 0, 120);
+    let wrote = syscall3(call::WRITE, null as u64, into, length);
+    expect(wrote == length as i64, 120);
+    expect(syscall3(call::READ, null as u64, into, length) == 0, 120);
+    expect(syscall1(call::CLOSE, null as u64) == 0, 120);
+
+    let zero = syscall2(call::OPEN, c"/dev/zero".as_ptr() as u64, O_RDWR);
+    expect(zero >= 0, 121);
+    let read = syscall3(call::READ, zero as u64, into, length);
+    expect(read == length as i64, 121);
+    expect(bytes.iter().all(|byte| *byte == 0), 121);
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE.
+    let mapped = syscall6(call::MMAP, 0, 8192, 3, 2, zero as u64, 0);
+    expect(mapped > 0, 123);
+    // SAFETY: two pages were just mapped there, readable and writable.
+    unsafe {
+        let last = (mapped as *mut u8).add(8191);
+        expect(*last == 0, 123);
+        *last = 7;
+        expect(*last == 7, 123);
+    }
+    expect(syscall2(call::MUNMAP, mapped as u64, 8192) == 0, 123);
+    expect(syscall1(call::CLOSE, zero as u64) == 0, 121);
+
+    let full = syscall2(call::OPEN, c"/dev/full".as_ptr() as u64, O_RDWR);
+    expect(full >= 0, 122);
+    let wrote = syscall3(call::WRITE, full as u64, into, length);
+    expect(wrote == ENOSPC, 122);
+    expect(syscall1(call::CLOSE, full as u64) == 0, 122);
+
+    let made = syscall3(
+        call::OPEN,
+        c"/dev/null".as_ptr() as u64,
+        O_RDWR | O_CREAT_EXCL,
+        0o600,
+    );
+    expect(made == EEXIST, 124);
 }

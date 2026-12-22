@@ -92,7 +92,19 @@ function Get-NexusDiskSizes {
     #
     # Eight gigabytes leaves 7.9 for NexusFS, which is a great deal of room for
     # anything a browser is going to download.
-    return @{ SizeMiB = 8192; FatMiB = 256 }
+    #
+    # A second checkout -- a git worktree, one of several being worked in at
+    # once -- needs its own disk and not eight gigabytes of it. NEXUS_DISK_MIB
+    # says how big, for everything started from that shell. It does not resize a
+    # disk that already exists.
+    $size = 8192
+    if ($env:NEXUS_DISK_MIB) {
+        $size = [int]$env:NEXUS_DISK_MIB
+        if ($size -lt 1024 -or $size -gt 32768) {
+            throw "NEXUS_DISK_MIB is $size; it has to be from 1024 to 32768"
+        }
+    }
+    return @{ SizeMiB = $size; FatMiB = 256 }
 }
 
 # The image behind the USB stick.

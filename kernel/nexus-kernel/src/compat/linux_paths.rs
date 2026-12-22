@@ -192,6 +192,7 @@ fn resolve_with(
             if super::linux_proc::known(&candidate)
                 || super::linux_display::is_device(&candidate)
                 || super::linux_random::known(&candidate)
+                || super::linux_devices::known(&candidate)
             {
                 return Ok(Resolved {
                     path: candidate,

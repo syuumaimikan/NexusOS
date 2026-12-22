@@ -920,6 +920,9 @@ pub fn openat(directory: u64, pointer: u64, flags: u64) -> u64 {
     if super::linux_random::known(&resolved.path) {
         return super::linux_random::open(flags);
     }
+    if let Some(result) = super::linux_devices::open(&resolved.path, flags) {
+        return result;
+    }
 
     // A device rather than a file. Checked here, before the walk, because the
     // walk would create `dev/nexus/display` as an ordinary empty file the first
@@ -1178,6 +1181,13 @@ fn read_at(descriptor: u64, buffer: u64, count: u64, offset: Option<u64>) -> u64
                 super::linux_random::read(descriptor, buffer, count)
             };
         }
+        Ok(Descriptor::Other(crate::ipc::Object::Device(_))) => {
+            return if offset.is_some() {
+                ESPIPE
+            } else {
+                super::linux_devices::read(descriptor, buffer, count)
+            };
+        }
         Ok(Descriptor::Other(_)) => return error::EBADF,
         Err(reason) => return reason,
     };
@@ -1238,6 +1248,9 @@ pub fn write(descriptor: u64, buffer: u64, count: u64) -> u64 {
         }
         Ok(Descriptor::Other(crate::ipc::Object::Counter(_))) => {
             return super::linux_eventfd::write(descriptor, buffer, count);
+        }
+        Ok(Descriptor::Other(crate::ipc::Object::Device(_))) => {
+            return super::linux_devices::write(descriptor, buffer, count);
         }
         Ok(Descriptor::Other(_)) => return error::EBADF,
         Err(reason) => return reason,
@@ -1362,8 +1375,14 @@ pub fn lseek(descriptor: u64, offset: u64, whence: u64) -> u64 {
     ) {
         return ESPIPE;
     }
-    if let Ok(Descriptor::Other(crate::ipc::Object::ProcessData(view))) = describe(descriptor) {
-        return super::linux_proc::seek(&view, offset, whence);
+    match describe(descriptor) {
+        Ok(Descriptor::Other(crate::ipc::Object::ProcessData(view))) => {
+            return super::linux_proc::seek(&view, offset, whence);
+        }
+        Ok(Descriptor::Other(crate::ipc::Object::Device(open))) => {
+            return open.seek(offset, whence);
+        }
+        _ => {}
     }
     let (process, handle, node) = match opened(descriptor) {
         Ok(found) => found,
@@ -1439,6 +1458,9 @@ pub(super) fn metadata_at(directory: u64, path: Option<&str>, flags: u64) -> Res
         if super::linux_random::known(&resolved.path) {
             return Ok(super::linux_random::metadata());
         }
+        if let Some(info) = super::linux_devices::metadata(&resolved.path) {
+            return Ok(info);
+        }
         return resolved.node().and_then(|node| Metadata::node(&node));
     }
     if path.is_some() && flags & 0x1000 == 0 {
@@ -1452,6 +1474,9 @@ pub(super) fn metadata_at(directory: u64, path: Option<&str>, flags: u64) -> Res
     }
     if let Some(info) = super::linux_random::descriptor_metadata(directory) {
         return Ok(info);
+    }
+    if let Ok(Descriptor::Other(crate::ipc::Object::Device(open))) = describe(directory) {
+        return Ok(open.metadata());
     }
     opened(directory).and_then(|(_, _, node)| Metadata::node(&node))
 }
@@ -1594,6 +1619,9 @@ pub fn getcwd(buffer: u64, size: u64) -> u64 {
 /// it returns zero, and an implementation that returned everything or nothing
 /// would break on a directory larger than one buffer.
 pub fn getdents64(descriptor: u64, buffer: u64, count: u64) -> u64 {
+    if let Ok(Descriptor::Other(crate::ipc::Object::Device(open))) = describe(descriptor) {
+        return device_entries(&open, buffer, count);
+    }
     let (process, handle, node) = match opened(descriptor) {
         Ok(found) => found,
         Err(error) => return error,
@@ -1669,6 +1697,54 @@ pub fn getdents64(descriptor: u64, buffer: u64, count: u64) -> u64 {
         core::ptr::copy_nonoverlapping(out.as_ptr(), pointer as *mut u8, out.len());
     }
     set_position(&process, handle, done as u64);
+    out.len() as u64
+}
+
+/// `getdents64` on a folder of devices.
+fn device_entries(open: &super::linux_devices::Open, buffer: u64, count: u64) -> u64 {
+    let Some((entries, at)) = open.remaining() else {
+        return ENOTDIR;
+    };
+    let Ok(process) = process() else {
+        return error::EBADF;
+    };
+    let room = count.min(MAX_TRANSFER);
+    let Some((pointer, length)) =
+        crate::arch::syscall::user_range_for(&process, buffer, room, MAX_TRANSFER, true)
+    else {
+        return if room == 0 {
+            error::EINVAL
+        } else {
+            error::EFAULT
+        };
+    };
+    let start = at.load(core::sync::atomic::Ordering::Relaxed);
+    let mut out: Vec<u8> = Vec::new();
+    let mut done = start;
+    for entry in entries {
+        // The record described in `getdents64`.
+        let record = (8 + 8 + 2 + 1 + entry.name.len() + 1).next_multiple_of(8);
+        if out.len() + record > length {
+            break;
+        }
+        let from = out.len();
+        out.resize(from + record, 0);
+        let one = &mut out[from..];
+        one[0..8].copy_from_slice(&entry.inode.to_le_bytes());
+        one[8..16].copy_from_slice(&(done as u64 + 1).to_le_bytes());
+        one[16..18].copy_from_slice(&(record as u16).to_le_bytes());
+        // `DT_DIR` or `DT_CHR`.
+        one[18] = if entry.folder { 4 } else { 2 };
+        one[19..19 + entry.name.len()].copy_from_slice(entry.name.as_bytes());
+        done += 1;
+    }
+    if out.is_empty() && !entries.is_empty() {
+        return error::EINVAL;
+    }
+    // SAFETY: checked above to be mapped and writable, and `out` is no longer
+    // than what was checked.
+    unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), pointer as *mut u8, out.len()) };
+    at.store(done, core::sync::atomic::Ordering::Relaxed);
     out.len() as u64
 }
 

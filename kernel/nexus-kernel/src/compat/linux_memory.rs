@@ -359,6 +359,14 @@ pub fn mmap(
         {
             return share(&process, &memory, address, length, offset, protection);
         }
+        if let Ok(super::linux_files::Descriptor::Other(crate::ipc::Object::Device(open))) =
+            super::linux_files::describe(descriptor)
+        {
+            return match open.map(offset, length) {
+                Ok((memory, at)) => share(&process, &memory, address, length, at, protection),
+                Err(reason) => reason,
+            };
+        }
     }
 
     if flags & f::SHARED != 0 {

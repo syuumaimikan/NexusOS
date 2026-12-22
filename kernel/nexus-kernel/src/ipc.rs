@@ -506,6 +506,9 @@ pub enum Object {
     /// A read-only view of argument/environment bytes of the owning process.
     ProcessData(Arc<crate::process::ProcessData>),
     Random(Arc<crate::random::Device>),
+    /// A device a Linux program opened by name. See
+    /// [`crate::compat::linux_devices`].
+    Device(Arc<crate::compat::linux_devices::Open>),
     /// The machine's own log, as something a handle can name.
     ///
     /// Every program can already reach the log, through `nexus_user::log`, and
@@ -566,6 +569,7 @@ impl Object {
             Self::Counter(_) => "event counter",
             Self::ProcessData(_) => "process information",
             Self::Random(_) => "random source",
+            Self::Device(_) => "device",
             Self::Socket(socket) => {
                 if socket.listener().is_some() {
                     "socket (listening)"

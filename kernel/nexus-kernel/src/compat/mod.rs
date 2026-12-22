@@ -12,6 +12,7 @@
 
 pub mod linux;
 pub mod linux32;
+pub mod linux_devices;
 pub mod linux_display;
 pub mod linux_eventfd;
 pub mod linux_exec;

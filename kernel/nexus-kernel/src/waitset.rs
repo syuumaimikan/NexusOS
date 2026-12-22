@@ -70,6 +70,8 @@ pub enum Watched {
     Pipe(Arc<crate::pipe::PipeEnd>),
     /// A notification is ready when its counter can be read.
     Counter(Arc<crate::event::Counter>),
+    /// A Linux program's device, ready when there is something to read from it.
+    Device(Arc<crate::compat::linux_devices::Open>),
     /// Ready when a connection can be used, or when its peer has gone.
     Stream(Arc<crate::socket::Stream>),
     /// Ready when somebody has connected and nobody has accepted them yet.
@@ -84,6 +86,7 @@ impl Watched {
             Self::Process(completion) => completion.status().is_some(),
             Self::Pipe(end) => end.readable() || end.writable(),
             Self::Counter(counter) => counter.readiness().0,
+            Self::Device(open) => open.ready().0,
             Self::Stream(stream) => stream.readable() || !stream.connected(),
             Self::Listener(listener) => listener.ready(),
         }
@@ -97,6 +100,7 @@ impl Watched {
             Self::Process(completion) => completion.watch(weak),
             Self::Pipe(end) => end.pipe().watch(weak),
             Self::Counter(counter) => counter.watch(weak),
+            Self::Device(open) => open.watch(weak),
             Self::Stream(stream) => stream.watch(weak),
             Self::Listener(listener) => listener.watch(weak),
         }
