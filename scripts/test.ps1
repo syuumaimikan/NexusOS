@@ -126,7 +126,7 @@ $Guest32Programs = 'nexus-guest32'
 $Programs = @(
     'nexus-ai', 'nexus-assist', 'nexus-browser', 'nexus-client', 'nexus-compositor',
     'nexus-edit', 'nexus-files', 'nexus-find', 'nexus-hello', 'nexus-idle', 'nexus-init', 'nexus-install',
-    'nexus-api', 'nexus-count', 'nexus-solid', 'nexus-netool', 'nexus-launch', 'nexus-ls', 'nexus-nex', 'nexus-settings',
+    'nexus-api', 'nexus-count', 'nexus-solid', 'nexus-netool', 'nexus-launch', 'nexus-control', 'nexus-ls', 'nexus-nex', 'nexus-settings',
     'nexus-setup', 'nexus-shell', 'nexus-store', 'nexus-term', 'nexus-text', 'nexus-ui',
     'nexus-unpack', 'nexus-updater', 'nexus-view', 'nexus-wall', 'nexus-game', 'nexus-steam',
     'nexus-taskmgr', 'nexus-calc', 'nexus-devmgr',

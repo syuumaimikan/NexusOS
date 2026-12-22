@@ -91,6 +91,13 @@ pub mod key {
     pub const HOSTNAME: &str = "system.hostname";
     /// Dock auto-hide mode: "no", "yes".
     pub const DOCK_AUTOHIDE: &str = "desktop.dock_autohide";
+    /// Screen brightness the compositor applies, in percent, 30 to 100.
+    ///
+    /// Applied to the composed frame in software: it dims what reaches the
+    /// display rather than a backlight, which no driver here controls.
+    pub const BRIGHTNESS: &str = "display.brightness";
+    /// Warm the composed frame, for evenings. `yes` or `no`.
+    pub const NIGHT_SHIFT: &str = "display.night_shift";
 }
 
 /// A settings file, in memory.

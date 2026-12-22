@@ -59,6 +59,7 @@ members = [
     "user/nexus-store",
     "user/nexus-view",
     "user/nexus-launch",
+    "user/nexus-control",
     "user/nexus-edit",
     "user/nexus-files",
     "user/nexus-ls",

@@ -400,3 +400,25 @@ shell.mon.10 = 10
 shell.mon.11 = 11
 shell.mon.12 = 12
 shell.lang = JA
+
+# コントロールセンター。
+control.network = ネットワーク
+control.network.dhcp = 自動 (DHCP)
+control.night = ナイトシフト
+control.on = オン
+control.off = オフ
+control.bluetooth = Bluetooth
+control.bluetooth.none = 見つかりません
+control.bluetooth.nodriver = ドライバ未対応
+control.appearance = 外観
+control.appearance.detail = テーマと壁紙
+control.brightness = 明るさ
+control.lock = ロック
+control.keys = 矢印で移動、Enter で選択、Escape で閉じる
+control.graphics = ディスプレイアダプタ: {device}
+
+# ロック画面。
+lock.enter = パスワードを入力
+lock.wrong = パスワードが違います
+lock.nopassword = パスワード未設定: Enter で解除
+lock.welcome = Enter で続行

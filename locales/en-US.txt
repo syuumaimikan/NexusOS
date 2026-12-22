@@ -400,3 +400,25 @@ shell.mon.10 = Oct
 shell.mon.11 = Nov
 shell.mon.12 = Dec
 shell.lang = EN
+
+# The Control Center.
+control.network = Network
+control.network.dhcp = Automatic (DHCP)
+control.night = Night Shift
+control.on = On
+control.off = Off
+control.bluetooth = Bluetooth
+control.bluetooth.none = None found
+control.bluetooth.nodriver = No driver yet
+control.appearance = Appearance
+control.appearance.detail = Look & feel
+control.brightness = Brightness
+control.lock = Lock
+control.keys = Arrows move, Enter chooses, Escape closes
+control.graphics = Display adapter: {device}
+
+# The lock screen.
+lock.enter = Enter password
+lock.wrong = Wrong password, try again
+lock.nopassword = No password set; press Enter
+lock.welcome = Press Enter to continue

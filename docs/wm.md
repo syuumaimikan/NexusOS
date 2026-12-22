@@ -13,6 +13,8 @@ and are not sent as text to another application.
 | Super+1 … Super+9 | Open desk 1 … 9 |
 | Super+Shift+1 … Super+Shift+9 | Send the focused window to desk 1 … 9 |
 | Super+Space | Open command bar |
+| Super+C | Open / close the Control Center |
+| Super+comma | Open Appearance |
 | Super+Shift+Q, Super+Q, Super+W | Close focused window |
 | Super+F | Maximize / restore focused window |
 | Super+M | Minimize focused window |

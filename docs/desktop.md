@@ -26,11 +26,43 @@ It uses NexusOS's native compositor and applications.
   identities with the current driver/acceleration status. QEMU captures show the
   virtual graphics adapter; they do not verify physical RTX 5060 rendering.
 - Super+Space opens the command bar; Super+T opens a terminal; Super+C
-  opens Appearance. Super+Enter makes the focused window main, Super+L changes
+  toggles the Control Center and Super+comma opens Appearance. Super+Enter makes the focused window main, Super+L changes
   the desk's layout and Super+1…9 / Super+Shift+1…9 open desks and send windows
   to them — see [window manager](wm.md). Super+Shift+Q requests closing;
   applications can decline a close request for unsaved work. Existing
   function-key shortcuts remain available.
+
+## Control Center
+
+Super+C, or the power glyph at the right of the top bar, opens a glass pane
+under the top bar; pressing either again closes it, as does Escape. Arrow keys
+move between controls and Enter chooses. It is a separate program
+(`BIN/CTRL.ELF`) lent only the settings directory; everything it shows is read
+from the machine:
+
+- **Network** shows `network.mode` and the last address; it opens the network
+  tool.
+- **Night Shift** writes `display.night_shift`; **Brightness** writes
+  `display.brightness` (30–100%). The compositor applies both to every
+  presented frame in software, after composition and under the pointer. This
+  dims and warms pixels; it does not control a backlight.
+- **Bluetooth** names whether the kernel found an adapter (`hardware.txt`) and
+  says that no driver runs it. There is no radio switch, no volume slider (the
+  AC97 driver has no volume control yet) and no battery readout.
+- **Appearance** opens the settings window.
+- **Lock, Log out, Sleep, Restart, Off** send the same requests as the
+  desktop's own buttons, which remain in a small pill at the right edge.
+
+## Lock screen
+
+Lock in the Control Center replaces the desktop with the time, the date, the
+account and a password field over the wallpaper. Keys and clicks reach no
+application while locked. Enter checks the typed text against the salted
+PBKDF2-HMAC-SHA512 hash the setup wizard stored (`user.salt`, `user.hash`,
+`user.rounds`); a wrong password stays locked, and the typed text is
+overwritten in memory after each attempt. An account set up without a password
+unlocks on Enter, and says so. The boot greeting uses the same design but still
+continues on its own after a moment, so a restart is not protected by the lock.
 
 Backdrop blur is a bounded **CPU** box blur, not RTX acceleration. A pane copies
 the lower scene before blending; damage expands to its whole sampling region

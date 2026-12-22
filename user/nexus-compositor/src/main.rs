@@ -359,6 +359,10 @@ mod desk {
     pub const CYCLE_WORKSPACE: &[u8] = b"wksp";
     /// Go to the desk numbered by the little-endian `u32` that follows.
     pub const DESK: &[u8] = b"desk";
+    /// Open the Control Center, or close it if it is open.
+    pub const CONTROL: &[u8] = b"ctrl";
+    /// Lock the screen until the account's password is typed.
+    pub const LOCK: &[u8] = b"lock";
 
     /// Bring this window back and give it focus.
     pub const SHOW: &[u8] = b"show";
@@ -524,6 +528,10 @@ fn remember_language(message: &[u8]) {
 }
 
 static LAST_SETTINGS_HASH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Screen brightness in percent, from `display.brightness`.
+static BRIGHTNESS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(100);
+/// Whether the frame is warmed, from `display.night_shift`.
+static NIGHT_SHIFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static KEYBOARD_JP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 fn poll_compositor_settings() -> bool {
@@ -572,6 +580,17 @@ fn poll_compositor_settings() -> bool {
             wm::set_dock_autohide(want_autohide);
             changed = true;
         }
+    }
+
+    let brightness = settings
+        .get_number(nexus_config::key::BRIGHTNESS)
+        .map_or(100, |value| value.clamp(30, 100) as u32);
+    if BRIGHTNESS.swap(brightness, core::sync::atomic::Ordering::Relaxed) != brightness {
+        changed = true;
+    }
+    let night = settings.is_yes(nexus_config::key::NIGHT_SHIFT);
+    if NIGHT_SHIFT.swap(night, core::sync::atomic::Ordering::Relaxed) != night {
+        changed = true;
     }
 
     if let Some(kb) = settings.get("system.keyboard") {
@@ -648,6 +667,8 @@ const WALLPAPER: &[u8] = b"BIN/WALL.ELF";
 const SETTINGS_WINDOW: &[u8] = b"BIN/SET.ELF";
 /// And the one somebody types a name into.
 const LAUNCHER: &[u8] = b"BIN/LAUNCH.ELF";
+/// And the Control Center, which is lent the settings and nothing else.
+const CONTROL: &[u8] = b"BIN/CTRL.ELF";
 /// And the one that shows what is installed and installs more.
 const STORE: &[u8] = b"BIN/STORE.ELF";
 /// And the one that unpacks what was downloaded, which has no window at all.
@@ -804,7 +825,7 @@ const BACKGROUND: u32 = 0x0009_1428;
 const BLUR_RADIUS: u32 = 8;
 
 fn glass_window(tile: &Tile) -> bool {
-    matches!(tile.title, "Command bar" | "Appearance")
+    matches!(tile.title, "Command bar" | "Appearance" | "Control Center")
 }
 
 struct Backdrop {
@@ -1534,7 +1555,8 @@ fn read_configured_user() -> alloc::string::String {
     if let Ok(text) = core::str::from_utf8(&buf) {
         let settings = nexus_config::Settings::parse(text);
         if let Some(user) = settings
-            .get("account.user")
+            .get(nexus_config::key::USER_NAME)
+            .or_else(|| settings.get("account.user"))
             .or_else(|| settings.get("owner"))
         {
             return alloc::string::String::from(user);
@@ -1543,148 +1565,385 @@ fn read_configured_user() -> alloc::string::String {
     alloc::string::String::from("nexus")
 }
 
-fn draw_login_screen(screen: &Screen, username: &str, entered_len: usize) {
-    let bg_color = 0x000f172a; // Deep slate
+/// What the line under the password field says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Note {
+    /// Locked, nothing typed wrong yet.
+    Ask,
+    /// The last attempt was not the password.
+    Wrong,
+    /// The account has no password, so Enter is enough.
+    NoPassword,
+    /// The greeting at boot, which continues on its own.
+    Welcome,
+}
+
+/// The lock screen and the boot greeting: the time, large, over the desktop's
+/// own picture, with the account and a field for its password.
+///
+/// Drawn straight into the framebuffer through a canvas, so it uses the same
+/// anti-aliased shapes and text as every window. `wallpaper` is the desktop's
+/// picture when there is one; at boot there is not yet, and a soft gradient in
+/// the default colours stands in for it.
+fn draw_lock_scene(screen: &Screen, wallpaper: Option<&Tile>, user: &str, typed: usize, note: Note) {
+    use nexus_ui::{Colour, Rect};
+    clip::set(everything(screen));
     fill(
         screen,
         screen.x,
         screen.y,
         screen.width,
         screen.height,
-        bg_color,
+        BACKGROUND,
     );
-
-    let card_w = 380.min(screen.width.saturating_sub(40));
-    let card_h = 320.min(screen.usable_height().saturating_sub(40));
-    let card_x = screen.x + (screen.width.saturating_sub(card_w)) / 2;
-    let card_y = screen.y + (screen.usable_height().saturating_sub(card_h)) / 2;
-
-    let card_bg = 0x001e293b;
-    let border_color = 0x00334155;
-    for y in 0..card_h {
-        for x in 0..card_w {
-            let cov = nexus_ui::rounded_coverage(x, y, card_w, card_h, 16);
-            let col = if x == 0 || x == card_w - 1 || y == 0 || y == card_h - 1 {
-                border_color
-            } else {
-                card_bg
-            };
-            paint_pixel(screen, card_x + x, card_y + y, col, cov);
+    let (width, height) = (screen.width, screen.height);
+    let base = FRAMEBUFFER_AT + ((screen.y as usize * screen.stride as usize) + screen.x as usize) * 4;
+    // SAFETY: the framebuffer is mapped writable, and this rectangle is the
+    // one the kernel handed over, at the stride it said.
+    let mut canvas = unsafe { nexus_ui::Canvas::strided(base, width, height, screen.stride) };
+    match wallpaper {
+        Some(wallpaper) => composite(screen, wallpaper, false, false),
+        None => {
+            let look = nexus_look::Look::default();
+            canvas.gradient(
+                canvas.bounds(),
+                Colour(look.top.packed()),
+                Colour(look.bottom.packed()),
+            );
         }
     }
+    canvas.set_layer(true);
+    canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
+    if wallpaper.is_none() {
+        // Two soft discs of light for depth, in the accent's direction.
+        canvas.fill_circle_aa(
+            (width / 5) as i32,
+            (height * 4 / 5) as i32,
+            height / 2,
+            Colour(0x30ff_ffff),
+        );
+        canvas.fill_circle_aa(
+            (width * 4 / 5) as i32,
+            (height / 6) as i32,
+            height / 3,
+            Colour(0x24b8_a8f0),
+        );
+    }
+    // A veil, so white text reads over a pale picture.
+    canvas.fill_rounded(canvas.bounds(), 0, Colour(0x4a1a_2140));
 
-    // Avatar Circle
-    let avatar_cx = card_x + card_w / 2;
-    let avatar_cy = card_y + 56;
-    let accent_col = ACCENT.load(core::sync::atomic::Ordering::Relaxed);
-    for dy in 0..=48u32 {
-        let py = avatar_cy.saturating_sub(24) + dy;
-        for dx in 0..=48u32 {
-            let px = avatar_cx.saturating_sub(24) + dx;
-            let dist_sq = (dx as i32 - 24).pow(2) + (dy as i32 - 24).pow(2);
-            if dist_sq <= 576 {
-                let cov = if dist_sq > 520 { 180 } else { 255 };
-                paint_pixel(screen, px, py, accent_col, cov);
-            }
-        }
+    let white = Colour(0x00ff_ffff);
+    let soft = Colour(0x00dc_e0f4);
+    let (clock, date) = local_clock_and_date();
+    if !clock.is_empty() {
+        let scale = if height >= 900 { 7 } else { 5 };
+        let clock_width = nexus_ui::measure_scaled(&clock, scale);
+        let clock_y = height * 18 / 100;
+        canvas.text_scaled(width.saturating_sub(clock_width) / 2, clock_y, &clock, white, scale);
+        let date_width = nexus_ui::measure_scaled(&date, 2);
+        canvas.text_scaled(
+            width.saturating_sub(date_width) / 2,
+            clock_y + nexus_ui::LINE_HEIGHT * scale + 14,
+            &date,
+            soft,
+            2,
+        );
     }
 
-    // Username label
-    let user_text = if username.is_empty() {
-        "nexus"
+    // The account: a disc in the accent with the name's first letter.
+    let accent = Colour(ACCENT.load(core::sync::atomic::Ordering::Relaxed));
+    let centre_x = (width / 2) as i32;
+    let avatar_y = (height * 56 / 100) as i32;
+    canvas.fill_circle_aa(centre_x, avatar_y, 38, Colour(0x60ff_ffff));
+    canvas.fill_circle_aa(centre_x, avatar_y, 35, accent);
+    let initial: alloc::string::String = user.chars().take(1).flat_map(char::to_uppercase).collect();
+    let initial_width = nexus_ui::measure_scaled(&initial, 3);
+    canvas.text_scaled(
+        (centre_x as u32).saturating_sub(initial_width / 2),
+        (avatar_y as u32).saturating_sub(nexus_ui::LINE_HEIGHT * 3 / 2),
+        &initial,
+        white,
+        3,
+    );
+    let name_width = nexus_ui::measure(user);
+    let name_y = avatar_y as u32 + 50;
+    canvas.text(width.saturating_sub(name_width) / 2, name_y, user, white);
+
+    // The field: a glass pill with a dot for each character typed.
+    let pill = Rect::new(width.saturating_sub(300) / 2, name_y + 30, 300.min(width), 44);
+    canvas.fill_rounded(pill, 22, Colour(0x80ff_ffff));
+    canvas.fill_rounded(pill.inset(1), 21, Colour(0x5a14_1a34));
+    if typed > 0 {
+        let shown = typed.min(20) as u32;
+        let span = shown * 16;
+        let left = pill.x + pill.width.saturating_sub(span) / 2 + 8;
+        for index in 0..shown {
+            canvas.fill_circle_aa(
+                (left + index * 16) as i32,
+                (pill.y + pill.height / 2) as i32,
+                4,
+                white,
+            );
+        }
     } else {
-        username
+        let placeholder = nexus_i18n::text(match note {
+            Note::Welcome => "lock.welcome",
+            Note::NoPassword => "lock.nopassword",
+            _ => "lock.enter",
+        });
+        let placeholder_width = nexus_ui::measure(placeholder);
+        canvas.text(
+            pill.x + pill.width.saturating_sub(placeholder_width) / 2,
+            pill.y + (pill.height - nexus_ui::LINE_HEIGHT) / 2,
+            placeholder,
+            soft,
+        );
+    }
+    if note == Note::Wrong {
+        let wrong = nexus_i18n::text("lock.wrong");
+        let wrong_width = nexus_ui::measure(wrong);
+        canvas.text(
+            width.saturating_sub(wrong_width) / 2,
+            pill.y + pill.height + 14,
+            wrong,
+            Colour(0x00ff_d0da),
+        );
+    }
+}
+
+/// The time and today's date, as the lock screen shows them, in the
+/// machine's timezone and language. Empty when there is no clock.
+fn local_clock_and_date() -> (alloc::string::String, alloc::string::String) {
+    const WEEKDAYS: [&str; 7] = [
+        "shell.wd.0", "shell.wd.1", "shell.wd.2", "shell.wd.3", "shell.wd.4", "shell.wd.5",
+        "shell.wd.6",
+    ];
+    const MONTHS: [&str; 12] = [
+        "shell.mon.1", "shell.mon.2", "shell.mon.3", "shell.mon.4", "shell.mon.5",
+        "shell.mon.6", "shell.mon.7", "shell.mon.8", "shell.mon.9", "shell.mon.10",
+        "shell.mon.11", "shell.mon.12",
+    ];
+    let settings = read_settings();
+    if let Some(language) = settings.as_ref().and_then(|s| s.get(nexus_config::key::LANGUAGE)) {
+        nexus_i18n::set_locale(language);
+    }
+    let zone = settings
+        .as_ref()
+        .and_then(|s| s.get(nexus_config::key::TIMEZONE))
+        .and_then(nexus_time::zone_by_name)
+        .unwrap_or(&nexus_time::ZONES[0]);
+    let Ok(seconds) = nexus_user::now() else {
+        return (alloc::string::String::new(), alloc::string::String::new());
     };
-    let u_w = nexus_ui::measure(user_text);
-    if u_w <= card_w {
-        let tx = card_x + (card_w - u_w) / 2;
-        let ty = card_y + 104;
-        let mut pixels = alloc::vec![card_bg; u_w as usize * 16];
-        let mut canvas = unsafe { nexus_ui::Canvas::packed(pixels.as_mut_ptr() as usize, u_w, 16) };
-        canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
-        canvas.text(0, 0, user_text, nexus_ui::Colour(0x00f8fafc));
-        for y in 0..16 {
-            for x in 0..u_w {
-                fill(screen, tx + x, ty + y, 1, 1, pixels[(y * u_w + x) as usize]);
+    let local = nexus_time::local(seconds as i64, zone);
+    let days = local.unix_seconds().div_euclid(86_400);
+    let weekday = (days + 4).rem_euclid(7) as usize;
+    let month = usize::from(local.month.clamp(1, 12)) - 1;
+    let date = nexus_i18n::format(
+        "shell.date",
+        &[
+            ("weekday", &nexus_i18n::text(WEEKDAYS[weekday])),
+            ("month", &nexus_i18n::text(MONTHS[month])),
+            ("day", &local.day),
+        ],
+    );
+    (alloc::format!("{:02}:{:02}", local.hour, local.minute), date)
+}
+
+/// The settings file, parsed, if it reads.
+fn read_settings() -> Option<nexus_config::Settings> {
+    let file = nexus_user::open(SETTINGS, "settings.txt").ok()?;
+    let text = (|| {
+        let size = nexus_user::size(file).ok()?;
+        if size == 0 || size > 64 * 1024 {
+            return None;
+        }
+        let mut bytes = alloc::vec![0u8; size];
+        let read = nexus_user::read_at(file, 0, &mut bytes).ok()?;
+        bytes.truncate(read);
+        alloc::string::String::from_utf8(bytes).ok()
+    })();
+    nexus_user::close(file).ok();
+    text.map(|text| nexus_config::Settings::parse(&text))
+}
+
+/// What checking a typed password against the account found.
+#[derive(PartialEq, Eq)]
+enum Password {
+    Matches,
+    Wrong,
+    /// The account was set up without one.
+    NotSet,
+}
+
+/// Check a password against the salted PBKDF2 hash the setup wizard stored.
+///
+/// Fails closed: settings that will not read, or a hash that will not decode,
+/// is a wrong password rather than an open door.
+fn check_password(typed: &str) -> Password {
+    use nexus_crypto::password;
+    let Some(settings) = read_settings() else {
+        return Password::Wrong;
+    };
+    let Some(stored_hex) = settings.get(nexus_config::key::USER_HASH) else {
+        return Password::NotSet;
+    };
+    let mut salt = [0u8; password::SALT];
+    let mut stored = [0u8; password::HASH];
+    let salt_hex = settings.get(nexus_config::key::USER_SALT).unwrap_or("");
+    if nexus_config::from_hex(salt_hex, &mut salt) != password::SALT
+        || nexus_config::from_hex(stored_hex, &mut stored) != password::HASH
+    {
+        return Password::Wrong;
+    }
+    // Bounded, so a mangled settings file cannot make the lock spin for an
+    // hour; the wizard writes 4,096.
+    let rounds = settings
+        .get_number(nexus_config::key::USER_ROUNDS)
+        .map_or(password::ITERATIONS, |rounds| rounds.clamp(1, 1 << 20) as u32);
+    if password::matches(typed.as_bytes(), &salt, rounds, &stored) {
+        Password::Matches
+    } else {
+        Password::Wrong
+    }
+}
+
+/// The screen is locked; this is what has been typed towards the password.
+#[derive(Default)]
+struct Lock {
+    typed: alloc::string::String,
+    wrong: bool,
+}
+
+/// Take one key while locked. Returns whether the screen unlocked.
+fn lock_key(state: &mut Lock) -> bool {
+    let mut message = [0u8; 32];
+    let mut none = [Handle(0); 1];
+    let Ok(received) = nexus_user::receive(KEYS, &mut message, &mut none) else {
+        return false;
+    };
+    if received.bytes < key::SIZE {
+        return false;
+    }
+    remember_language(&message[..received.bytes]);
+    match message[0] {
+        key::CHARACTER => {
+            if let Some(letter) = char::from_u32(read_u32(&message, 1)) {
+                if !letter.is_control() && state.typed.chars().count() < 128 {
+                    state.typed.push(letter);
+                    state.wrong = false;
+                }
+            }
+            false
+        }
+        key::BACKSPACE => {
+            state.typed.pop();
+            false
+        }
+        key::ESCAPE => {
+            forget(&mut state.typed);
+            false
+        }
+        key::ENTER => {
+            let verdict = check_password(&state.typed);
+            forget(&mut state.typed);
+            match verdict {
+                Password::Matches => true,
+                Password::NotSet => {
+                    nexus_user::log("compositor: the account has no password; unlocking").ok();
+                    true
+                }
+                Password::Wrong => {
+                    state.wrong = true;
+                    nexus_user::log("compositor: lock: wrong password").ok();
+                    false
+                }
             }
         }
+        _ => false,
     }
+}
 
-    // Password input box
-    let input_w = card_w.saturating_sub(60);
-    let input_h = 36;
-    let input_x = card_x + 30;
-    let input_y = card_y + 144;
-    let input_bg = 0x000f172a;
-    for y in 0..input_h {
-        for x in 0..input_w {
-            let cov = nexus_ui::rounded_coverage(x, y, input_w, input_h, 8);
-            let col = if x == 0 || x == input_w - 1 || y == 0 || y == input_h - 1 {
-                accent_col
-            } else {
-                input_bg
-            };
-            paint_pixel(screen, input_x + x, input_y + y, col, cov);
-        }
-    }
+/// Clear typed secret text, overwriting it first so it does not linger in
+/// freed memory.
+fn forget(text: &mut alloc::string::String) {
+    // SAFETY: zero bytes are valid UTF-8, so the string stays well-formed.
+    unsafe { text.as_bytes_mut().fill(0) };
+    text.clear();
+}
 
-    // Password dots
-    let dots_str = "• ".repeat(entered_len.clamp(4, 12));
-    let d_w = nexus_ui::measure(&dots_str);
-    if d_w < input_w {
-        let tx = input_x + 16;
-        let ty = input_y + 10;
-        let mut pixels = alloc::vec![input_bg; d_w as usize * 16];
-        let mut canvas = unsafe { nexus_ui::Canvas::packed(pixels.as_mut_ptr() as usize, d_w, 16) };
-        canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
-        canvas.text(0, 0, &dots_str, nexus_ui::Colour(0x0094a3b8));
-        for y in 0..16 {
-            for x in 0..d_w {
-                fill(screen, tx + x, ty + y, 1, 1, pixels[(y * d_w + x) as usize]);
-            }
-        }
-    }
+/// Draw the lock screen for this state.
+fn draw_lock(screen: &Screen, wallpaper: Option<&Tile>, state: &Lock) {
+    let user = read_configured_user();
+    let note = if state.wrong {
+        Note::Wrong
+    } else if read_settings()
+        .as_ref()
+        .is_some_and(|settings| settings.get(nexus_config::key::USER_HASH).is_none())
+    {
+        Note::NoPassword
+    } else {
+        Note::Ask
+    };
+    draw_lock_scene(screen, wallpaper, &user, state.typed.chars().count(), note);
+}
 
-    // Login button
-    let btn_w = input_w;
-    let btn_h = 36;
-    let btn_x = input_x;
-    let btn_y = card_y + 196;
-    for y in 0..btn_h {
-        for x in 0..btn_w {
-            let cov = nexus_ui::rounded_coverage(x, y, btn_w, btn_h, 8);
-            paint_pixel(screen, btn_x + x, btn_y + y, accent_col, cov);
-        }
-    }
-    let btn_label = "ログイン / Sign In  ↵";
-    let b_w = nexus_ui::measure(btn_label);
-    if b_w < btn_w {
-        let tx = btn_x + (btn_w - b_w) / 2;
-        let ty = btn_y + 10;
-        let mut pixels = alloc::vec![accent_col; b_w as usize * 16];
-        let mut canvas = unsafe { nexus_ui::Canvas::packed(pixels.as_mut_ptr() as usize, b_w, 16) };
-        canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
-        canvas.text(0, 0, btn_label, nexus_ui::Colour(0x00ffffff));
-        for y in 0..16 {
-            for x in 0..b_w {
-                fill(screen, tx + x, ty + y, 1, 1, pixels[(y * b_w + x) as usize]);
-            }
-        }
-    }
+/// Whether this window speaks the command bar's request protocol: four-byte
+/// asks the compositor decides on. Known by the title this program gave it,
+/// which comes from the program it started and not from the client.
+fn is_palette(tile: &Tile) -> bool {
+    matches!(tile.title, "Command bar" | "Control Center")
+}
 
-    // Subtitle
-    let hint = "NexusOS 2.0 • Press Enter to Unlock";
-    let h_w = nexus_ui::measure(hint);
-    if h_w < card_w {
-        let tx = card_x + (card_w - h_w) / 2;
-        let ty = card_y + 252;
-        let mut pixels = alloc::vec![card_bg; h_w as usize * 16];
-        let mut canvas = unsafe { nexus_ui::Canvas::packed(pixels.as_mut_ptr() as usize, h_w, 16) };
-        canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
-        canvas.text(0, 0, hint, nexus_ui::Colour(0x0064748b));
-        for y in 0..16 {
-            for x in 0..h_w {
-                fill(screen, tx + x, ty + y, 1, 1, pixels[(y * h_w + x) as usize]);
+/// Close the Control Center if it is open, the second press of a toggle.
+/// Returns whether there was one to close.
+fn dismiss_control(tiles: &[Option<Tile>; CLIENTS]) -> bool {
+    let Some(control) = tiles
+        .iter()
+        .flatten()
+        .find(|tile| tile.live && tile.title == "Control Center")
+    else {
+        return false;
+    };
+    nexus_user::send(control.channel, b"dismiss", &[]).ok();
+    nexus_user::log("compositor: closed the Control Center").ok();
+    true
+}
+
+/// Apply brightness and Night Shift to a finished part of the frame.
+///
+/// Software, on the composed pixels: it changes what is sent to the display,
+/// not a backlight. Each channel is scaled by a fixed-point factor; Night
+/// Shift keeps red and takes some green and more blue, which is what makes a
+/// screen look warm.
+fn grade(screen: &Screen, area: Region) {
+    let brightness = BRIGHTNESS
+        .load(core::sync::atomic::Ordering::Relaxed)
+        .clamp(30, 100);
+    let night = NIGHT_SHIFT.load(core::sync::atomic::Ordering::Relaxed);
+    if brightness == 100 && !night {
+        return;
+    }
+    let scale = brightness * 256 / 100;
+    let (red, green, blue) = if night {
+        (scale, scale * 222 / 256, scale * 170 / 256)
+    } else {
+        (scale, scale, scale)
+    };
+    let right = area.right.min(screen.screen_width);
+    let bottom = area.bottom.min(screen.screen_height);
+    for row in area.top..bottom {
+        let line = FRAMEBUFFER_AT + row as usize * screen.stride as usize * 4;
+        for column in area.left..right {
+            let at = (line + column as usize * 4) as *mut u32;
+            // SAFETY: inside the framebuffer, which is mapped writable; the
+            // bounds were clipped to the screen above.
+            unsafe {
+                let pixel = core::ptr::read_volatile(at);
+                let r = (((pixel >> 16) & 0xff) * red) >> 8;
+                let g = (((pixel >> 8) & 0xff) * green) >> 8;
+                let b = ((pixel & 0xff) * blue) >> 8;
+                core::ptr::write_volatile(at, (pixel & 0xff00_0000) | (r << 16) | (g << 8) | b);
             }
         }
     }
@@ -1697,7 +1956,7 @@ fn run_login(screen: &Screen) {
     ))
     .ok();
 
-    draw_login_screen(screen, &username, 6);
+    draw_lock_scene(screen, None, &username, 0, Note::Welcome);
     flush(screen, everything(screen));
 
     let Ok(set) = nexus_user::wait_set() else {
@@ -1712,7 +1971,7 @@ fn run_login(screen: &Screen) {
     }
 
     let mut keys = [0u64; 2];
-    let mut dots = 6usize;
+    let mut dots = 0usize;
     for iter in 0..400 {
         let Ok(count) = nexus_user::wait_any_until(set, &mut keys, 50) else {
             break;
@@ -1738,12 +1997,12 @@ fn run_login(screen: &Screen) {
                             }
                             key::CHARACTER => {
                                 dots = (dots + 1).min(16);
-                                draw_login_screen(screen, &username, dots);
+                                draw_lock_scene(screen, None, &username, dots, Note::Welcome);
                                 flush(screen, everything(screen));
                             }
                             key::BACKSPACE => {
                                 dots = dots.saturating_sub(1);
-                                draw_login_screen(screen, &username, dots);
+                                draw_lock_scene(screen, None, &username, dots, Note::Welcome);
                                 flush(screen, everything(screen));
                             }
                             _ => {}
@@ -2203,6 +2462,7 @@ fn start_program(
             TERMINAL => "Terminal",
             EDITOR => "Editor",
             LAUNCHER => "Command bar",
+            CONTROL => "Control Center",
             SETTINGS_WINDOW => "Appearance",
             _ => "Nexus",
         },
@@ -2359,6 +2619,8 @@ fn serve(
     let mut stopping = false;
     // The screen is out. Not a power state; see `read_shell`.
     let mut asleep = false;
+    // The screen is locked: nothing but the password reaches anything.
+    let mut lock: Option<Lock> = None;
     let mut summarised = false;
     // How many frames the wallpaper has drawn, for the summary.
     let mut painted = 0u32;
@@ -2420,6 +2682,14 @@ fn serve(
 
         for key in &keys[..count] {
             if *key == KEY_KEYBOARD {
+                if let Some(state) = lock.as_mut() {
+                    if lock_key(state) {
+                        lock = None;
+                        nexus_user::log("compositor: unlocked").ok();
+                    }
+                    pending = pending.union(everything(screen));
+                    continue;
+                }
                 match read_key(set, tiles, shell, &mut focus) {
                     Some(Typed::Launch) => {
                         // Already open: bring it back rather than start a
@@ -2445,6 +2715,11 @@ fn serve(
                     Some(Typed::Window(what)) => wanted = Some(Launched::Window(what)),
                     Some(Typed::Terminal) => wanted = Some(Launched::Window(What::Terminal)),
                     Some(Typed::Settings) => wanted = Some(Launched::Window(What::Settings)),
+                    Some(Typed::Control) => {
+                        if !dismiss_control(tiles) {
+                            wanted = Some(Launched::Window(What::Control));
+                        }
+                    }
                     Some(Typed::Wm(action)) => {
                         wm::apply(action, screen, tiles, &mut focus, &mut order);
                         announce(shell, tiles, focus, &mut reported);
@@ -2477,6 +2752,13 @@ fn serve(
                 continue;
             }
 
+            if *key == KEY_POINTER && lock.is_some() {
+                // Read and dropped: a locked screen takes no clicks.
+                let mut message = [0u8; 32];
+                let mut none = [Handle(0); 1];
+                nexus_user::receive(POINTER, &mut message, &mut none).ok();
+                continue;
+            }
             if *key == KEY_POINTER {
                 match read_pointer(
                     screen,
@@ -2620,7 +2902,7 @@ fn serve(
                 let mut message = [0u8; 32];
                 let mut none = [Handle(0); 1];
                 match nexus_user::receive(tile.channel, &mut message, &mut none) {
-                    Ok(received) if Some(index) == launcher => {
+                    Ok(received) if is_palette(tile) => {
                         // The launcher is the one client whose messages are
                         // read rather than counted. What it sends is one of the
                         // same four-byte requests the desktop sends, and this
@@ -2681,7 +2963,7 @@ fn serve(
                 // operation before exiting. Drain ready messages before
                 // removing its channel watch; processing only one frame in
                 // this batch would otherwise discard the operation.
-                if Some(index) == launcher {
+                if is_palette(tile) {
                     let mut drained = 0;
                     // The kernel bounds an inbox at 64 messages.
                     for _ in 0..64 {
@@ -2713,9 +2995,11 @@ fn serve(
                         ))
                         .ok();
                     }
-                    // A replacement window may reuse this slot; it must not
-                    // inherit the retired launcher's control protocol.
-                    launcher = None;
+                    // A replacement window may reuse this slot; the next
+                    // command bar is found again rather than assumed.
+                    if Some(index) == launcher {
+                        launcher = None;
+                    }
                 }
                 // It has ended. Its window goes, because a dead client's last
                 // frame left on screen is a lie about what is running.
@@ -2881,6 +3165,11 @@ fn serve(
                     asleep = true;
                     pending = pending.union(everything(screen));
                 }
+                Launched::Lock => {
+                    nexus_user::log("compositor: the screen is locked").ok();
+                    lock = Some(Lock::default());
+                    pending = pending.union(everything(screen));
+                }
             }
         }
 
@@ -2891,7 +3180,13 @@ fn serve(
             go_dark(screen);
         }
 
-        if !asleep && !pending.is_empty() {
+        if let (Some(state), false) = (&lock, asleep) {
+            if !pending.is_empty() {
+                draw_lock(screen, wallpaper.as_ref(), state);
+                flush(screen, everything(screen));
+                pending = Region::nothing();
+            }
+        } else if !asleep && !pending.is_empty() {
             batched += 1;
             let started = nexus_user::uptime();
             repaint(
@@ -3074,6 +3369,9 @@ enum What {
     /// so the authority it needs is the authority to *ask*, which every client
     /// already has, and not the authority to start anything.
     Launcher,
+    /// The Control Center: the settings directory, to switch Night Shift and
+    /// brightness, and the same session requests the command bar may make.
+    Control,
     /// A window that says what is on the network.
     ///
     /// Given the network and nothing else. Read, write and transfer on the
@@ -3124,6 +3422,8 @@ enum Typed {
     Focus,
     Terminal,
     Settings,
+    /// Super+C: the Control Center, opened or closed.
+    Control,
     /// Nothing a client has to see: a language change, a focus move, a key for
     /// a window that has gone.
     Nothing,
@@ -3225,6 +3525,7 @@ fn launched(asked: &[u8]) -> Option<Launched> {
         tag if tag == desk::HALT => Launched::Halt,
         tag if tag == desk::RESTART => Launched::Restart,
         tag if tag == desk::SLEEP => Launched::Sleep,
+        tag if tag == desk::LOCK => Launched::Lock,
         _ => return None,
     })
 }
@@ -3241,6 +3542,8 @@ enum Launched {
     Restart,
     /// Put the screen out.
     Sleep,
+    /// Lock the screen.
+    Lock,
     /// Ask the machine which Linux calls it does not have. Not a window: it
     /// asks, writes a list, and ends.
     Probe,
@@ -3439,6 +3742,13 @@ fn read_shell(
 
     if message == desk::SETTINGS {
         return open_window(screen, set, tiles, focus, order, What::Settings);
+    }
+
+    if message == desk::CONTROL {
+        if dismiss_control(tiles) {
+            return Some(Asked::Nothing);
+        }
+        return open_window(screen, set, tiles, focus, order, What::Control);
     }
 
     if message == desk::PACKAGES {
@@ -4170,6 +4480,33 @@ fn open_window(
                 lent_slice,
             )?
         }
+        What::Control => {
+            // The settings directory, read and write, as the settings window
+            // has it: Night Shift and brightness are lines in that file.
+            let Ok(theirs) = nexus_user::duplicate(
+                SETTINGS,
+                nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER,
+            ) else {
+                failed("compositor: FAILED: could not lend the settings to the Control Center");
+                return Some(Asked::Nothing);
+            };
+            // Under the right-hand end of the top bar, where a person looks
+            // for it, and a fixed size: it is a panel, not a document.
+            let wide = 380u32.min(screen.width.saturating_sub(GAP * 2));
+            let tall = 432u32.min(screen.usable_height().saturating_sub(GAP * 2));
+            start_program(
+                CONTROL,
+                Placement {
+                    index: slot,
+                    x: screen.x + screen.width.saturating_sub(wide + 12),
+                    y: screen.y + wm::TOP_RESERVED + 4,
+                    width: wide,
+                    height: tall,
+                },
+                0,
+                &[theirs],
+            )?
+        }
         What::Launcher => {
             // Nothing lent. Not a narrow set -- none.
             //
@@ -4262,6 +4599,7 @@ fn open_window(
                 "compositor: started the agent, and lent it the disk to read and nothing to write"
             }
             What::Launcher => "compositor: started the launcher, and lent it nothing at all",
+            What::Control => "compositor: opened the Control Center, and lent it the settings",
         }
     ))
     .ok();
@@ -4320,7 +4658,13 @@ fn read_key(
                 nexus_user::log("compositor: Super+Enter opens a terminal").ok();
                 return Some(Typed::Terminal);
             }
-            0x63 => return Some(Typed::Settings),
+            0x63 => {
+                nexus_user::log("compositor: Super+C toggles the Control Center").ok();
+                return Some(Typed::Control);
+            }
+            // Super+comma: the full Settings, for what the Control Center
+            // does not hold.
+            0x2c => return Some(Typed::Settings),
             0x72 => return Some(Typed::Launch),
             0x65 => return Some(Typed::Window(What::Files)),
             0x62 => return Some(Typed::Window(What::Browser)),
@@ -5034,9 +5378,9 @@ fn repaint(
     // The desktop owns one surface, projected to two places. Its former top
     // strip is now the screen's top bar, so its damage must follow it too.
     if shell.is_some()
-        && damage.intersects(Region::of(screen.x, screen.taskbar_y(), screen.width, 22))
+        && damage.intersects(Region::of(screen.x, screen.taskbar_y(), screen.width, TOP_BAR))
     {
-        damage = damage.union(Region::of(screen.x, screen.y + 8, screen.width, 22));
+        damage = damage.union(Region::of(screen.x, screen.y + TOP_BAR_AT, screen.width, TOP_BAR));
     }
     // Refresh the entire lower scene and sampling halo of every affected
     // glass pane before capturing it. Iterate to a fixed point when panes
@@ -5155,6 +5499,11 @@ fn repaint(
             0x0006_0D1A,
         ),
     }
+
+    // Brightness and Night Shift, over the finished frame and under the
+    // pointer. Everything inside `damage` was drawn afresh above, so each
+    // pixel is graded exactly once.
+    grade(screen, damage);
 
     if pointing {
         draw_cursor(screen, cursor);

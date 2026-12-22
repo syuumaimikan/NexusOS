@@ -140,6 +140,8 @@ mod wire {
     pub const SLEEP: &[u8] = b"slep";
     /// Go to the desk numbered by the little-endian `u32` that follows.
     pub const DESK: &[u8] = b"desk";
+    /// Open or close the Control Center.
+    pub const CONTROL: &[u8] = b"ctrl";
 }
 
 /// What state a window can be in, as the compositor reports it.
@@ -985,6 +987,12 @@ fn clicked(desktop: &mut Desktop, x: u32, y: u32) -> Option<bool> {
             ))
             .ok();
             return Some(true);
+        }
+        if target(island.power).contains(x, y) {
+            nexus_user::log("shell: power glyph clicked, toggling the Control Center").ok();
+            return nexus_user::send(COMPOSITOR, wire::CONTROL, &[])
+                .ok()
+                .map(|_| true);
         }
         if target(island.clock).contains(x, y) && island.clock.width > 0 {
             nexus_user::log("shell: clock clicked, opening calculator").ok();

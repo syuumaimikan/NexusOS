@@ -126,7 +126,29 @@ try {
     Wait-DesktopMarker 'wm: automatic tiling enabled'
     Wait-DesktopMarker 'wm: tiled visible windows'
     Save-DesktopFrame 'wm-tiled'
+    # The Control Center. Its switches are put back as they were found, so
+    # the disk's settings keep their values.
     Send-DesktopKey 'meta_l-c'
+    Wait-DesktopMarker 'compositor: opened the Control Center, and lent it the settings'
+    Wait-DesktopMarker 'control: Control Center open'
+    Save-DesktopFrame 'control-center'
+    Send-DesktopKey 'right'
+    Send-DesktopKey 'ret'
+    Wait-DesktopMarker 'control: night shift on'
+    Save-DesktopFrame 'night-shift'
+    Send-DesktopKey 'ret'
+    Wait-DesktopMarker 'control: night shift off'
+    Send-DesktopKey 'down'
+    Send-DesktopKey 'down'
+    Send-DesktopKey 'left'
+    Wait-DesktopMarker 'control: saved display.brightness = 90'
+    Save-DesktopFrame 'brightness'
+    Send-DesktopKey 'right'
+    Wait-DesktopMarker 'control: saved display.brightness = 100'
+    Send-DesktopKey 'up'
+    Send-DesktopKey 'right'
+    Send-DesktopKey 'ret'
+    Wait-DesktopMarker 'control: asked for sett'
     Wait-DesktopMarker 'compositor: started the settings, and lent them the settings'
     Wait-DesktopMarker 'settings: detected device inventory loaded'
     Save-DesktopFrame 'appearance'
@@ -139,10 +161,30 @@ try {
     Send-DesktopKey 'ret'
     Wait-DesktopMarker 'launch: asked to switch to an open window'
     Wait-DesktopMarker 'compositor: command bar switched to an existing window'
+    # Lock from the Control Center; a wrong password stays locked and the
+    # account's password (the configured test disk's) unlocks.
+    # Super+C is a toggle: open, close, and open again.
+    Send-DesktopKey 'meta_l-c'
+    Start-Sleep -Milliseconds 1200
+    Send-DesktopKey 'meta_l-c'
+    Wait-DesktopMarker 'compositor: closed the Control Center'
+    Wait-DesktopMarker 'control: dismissed'
+    Send-DesktopKey 'meta_l-c'
+    Start-Sleep -Milliseconds 1200
+    foreach ($Key in @('home', 'down', 'down', 'down', 'ret')) { Send-DesktopKey $Key }
+    Wait-DesktopMarker 'control: asked for lock'
+    Wait-DesktopMarker 'compositor: the screen is locked'
+    Save-DesktopFrame 'locked'
+    foreach ($Key in @('x', 'y', 'ret')) { Send-DesktopKey $Key }
+    Wait-DesktopMarker 'compositor: lock: wrong password'
+    Save-DesktopFrame 'lock-wrong'
+    foreach ($Key in @('p', 'a', 's', 's', 'w', 'o', 'r', 'd', 'ret')) { Send-DesktopKey $Key }
+    Wait-DesktopMarker 'compositor: unlocked'
+    Save-DesktopFrame 'unlocked'
     $Writer.WriteLine('quit')
     if (-not $Runner.WaitForExit(15000)) { throw 'Runner did not stop after monitor quit' }
     if ($Runner.ExitCode -ne 0) { throw "run.ps1 failed (exit $($Runner.ExitCode)); see $Evidence" }
-    Write-Host "PASS: native AA, blur, three tiling layouts, make-main, nine desks, maximize/restore/move/resize/minimize, launch, switching and appearance; $Evidence"
+    Write-Host "PASS: native AA, blur, three tiling layouts, make-main, nine desks, maximize/restore/move/resize/minimize, Control Center, password lock, launch, switching and appearance; $Evidence"
 } finally {
     if ($null -ne $Writer) {
         if (-not $Runner.HasExited) { try { $Writer.WriteLine('quit') } catch { } }

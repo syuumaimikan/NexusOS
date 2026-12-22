@@ -204,6 +204,10 @@ $LaunchElf = Join-Path $RepoRoot "target/x86_64-nexus-user/$Profile/nexus-launch
 $StagedLaunch = Publish-Program -Elf $LaunchElf -ProgramDir $ProgramDir -Name 'launch.elf'
 $launchSize = [math]::Round((Get-Item $StagedLaunch).Length / 1KB, 1)
 
+$ControlElf = Join-Path $RepoRoot "target/x86_64-nexus-user/$Profile/nexus-control"
+$StagedControl = Publish-Program -Elf $ControlElf -ProgramDir $ProgramDir -Name 'ctrl.elf'
+$controlSize = [math]::Round((Get-Item $StagedControl).Length / 1KB, 1)
+
 $EditElf = Join-Path $RepoRoot "target/x86_64-nexus-user/$Profile/nexus-edit"
 $StagedEdit = Publish-Program -Elf $EditElf -ProgramDir $ProgramDir -Name 'edit.elf'
 $editSize = [math]::Round((Get-Item $StagedEdit).Length / 1KB, 1)
@@ -746,6 +750,7 @@ Write-Host "  settings   : $settingsSize KiB  -> BIN\SET.ELF on the disk"
 Write-Host "  packages   : $storeSize KiB  -> BIN\STORE.ELF on the disk"
 Write-Host "  viewer     : $viewSize KiB  -> BIN\VIEW.ELF on the disk"
 Write-Host "  launcher   : $launchSize KiB  -> BIN\LAUNCH.ELF on the disk"
+Write-Host "  control    : $controlSize KiB  -> BIN\CTRL.ELF on the disk"
 Write-Host "  editor     : $editSize KiB  -> BIN\EDIT.ELF on the disk"
 Write-Host "  files      : $filesSize KiB  -> BIN\FILES.ELF on the disk"
 Write-Host "  ls         : $lsSize KiB  -> BIN\LS.ELF on the disk"
