@@ -78,6 +78,21 @@ try {
     Wait-DesktopMarker 'launch: asked for term'
     Wait-DesktopMarker 'compositor: started a terminal, and lent it the filesystem and the network'
     Save-DesktopFrame 'terminal'
+    # Windows place themselves. The terminal joined the two demo windows in
+    # the desk's main-and-stack layout; Super+L steps through the other two.
+    Wait-DesktopMarker 'compositor: resized frame presented for client 0:'
+    Send-DesktopKey 'meta_l-l'
+    Wait-DesktopMarker 'wm: desk 1 layout is now Columns'
+    Save-DesktopFrame 'layout-columns'
+    Send-DesktopKey 'meta_l-l'
+    Wait-DesktopMarker 'wm: desk 1 layout is now Monocle'
+    Save-DesktopFrame 'layout-monocle'
+    Send-DesktopKey 'meta_l-l'
+    Wait-DesktopMarker 'wm: desk 1 layout is now Main and stack'
+    Send-DesktopKey 'meta_l-ret'
+    Wait-DesktopMarker 'compositor: Super+Enter makes the focused window main'
+    Wait-DesktopMarker 'wm: made the focused window main'
+    Save-DesktopFrame 'layout-main'
     Send-DesktopKey 'meta_l-f'
     Wait-DesktopMarker 'wm: maximized focused window'
     Save-DesktopFrame 'wm-maximized'
@@ -87,21 +102,30 @@ try {
     Wait-DesktopMarker 'wm: moved focused window'
     Send-DesktopKey 'meta_l-shift-l'
     Wait-DesktopMarker 'wm: resized focused window'
+    Send-DesktopKey 'meta_l-shift-q'
+    Wait-DesktopMarker 'compositor: Super+Shift+Q requested closing'
+    Wait-DesktopMarker 'term: accepted decoration close'
+    Send-DesktopKey 'meta_l-t'
+    Wait-DesktopMarker 'compositor: Super+T opens a terminal'
+    # Nine desks: send the new terminal to desk 2, look at it there, return.
+    Send-DesktopKey 'meta_l-shift-2'
+    Wait-DesktopMarker 'wm: sent a window to desk 2'
+    Save-DesktopFrame 'desk-1-after-send'
+    Send-DesktopKey 'meta_l-2'
+    Wait-DesktopMarker 'wm: switched to desk 2'
+    Save-DesktopFrame 'desk-2'
+    Send-DesktopKey 'meta_l-1'
+    Wait-DesktopMarker 'wm: switched to desk 1'
     Send-DesktopKey 'meta_l-m'
     Wait-DesktopMarker 'wm: minimized focused window'
     Send-DesktopKey 'meta_l-shift-m'
     Wait-DesktopMarker 'wm: restored hidden windows'
-    Send-DesktopKey 'meta_l-t'
+    Send-DesktopKey 'meta_l-shift-t'
+    Wait-DesktopMarker 'wm: automatic tiling disabled'
+    Send-DesktopKey 'meta_l-shift-t'
+    Wait-DesktopMarker 'wm: automatic tiling enabled'
     Wait-DesktopMarker 'wm: tiled visible windows'
-    Wait-DesktopMarker 'compositor: resized frame presented for client 0: 942x516'
-    Wait-DesktopMarker 'compositor: resized frame presented for client 1: 942x516'
     Save-DesktopFrame 'wm-tiled'
-    Send-DesktopKey 'meta_l-shift-q'
-    Wait-DesktopMarker 'compositor: Super+Shift+Q requested closing'
-    Wait-DesktopMarker 'term: accepted decoration close'
-    Send-DesktopKey 'meta_l-ret'
-    Wait-DesktopMarker 'compositor: Super+Enter opens a terminal'
-    Send-DesktopKey 'meta_l-shift-q'
     Send-DesktopKey 'meta_l-c'
     Wait-DesktopMarker 'compositor: started the settings, and lent them the settings'
     Wait-DesktopMarker 'settings: detected device inventory loaded'
@@ -118,7 +142,7 @@ try {
     $Writer.WriteLine('quit')
     if (-not $Runner.WaitForExit(15000)) { throw 'Runner did not stop after monitor quit' }
     if ($Runner.ExitCode -ne 0) { throw "run.ps1 failed (exit $($Runner.ExitCode)); see $Evidence" }
-    Write-Host "PASS: native AA, blur, button-free decorations, WM maximize/restore/move/resize/minimize/tiling, launch, switching and appearance; $Evidence"
+    Write-Host "PASS: native AA, blur, three tiling layouts, make-main, nine desks, maximize/restore/move/resize/minimize, launch, switching and appearance; $Evidence"
 } finally {
     if ($null -ne $Writer) {
         if (-not $Runner.HasExited) { try { $Writer.WriteLine('quit') } catch { } }

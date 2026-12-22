@@ -141,7 +141,7 @@ function Boot([string]$Name) {
         Send-Key 'ret'
     }
     Wait-Marker 'shell: took the strip'
-    Send-Key 'meta_l-ret'
+    Send-Key 'meta_l-t'
     Wait-Marker 'compositor: started a terminal'
     Start-Sleep -Milliseconds 1500
 }
@@ -178,7 +178,7 @@ try {
     Send-Key 'down'
     Send-Key 'ret'
     Wait-Marker 'store: could not install demo: cannot acquire installation lock'
-    Send-Key 'meta_l-ret'
+    Send-Key 'meta_l-t'
     Wait-Marker 'compositor: started a terminal'
     Start-Sleep -Milliseconds 400
     Command 'npkg install PKG/LINUX.NEX' 'npkg: FAILED: cannot acquire installation lock'

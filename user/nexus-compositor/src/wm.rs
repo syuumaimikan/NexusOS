@@ -1,35 +1,101 @@
-//! Window-management policy. Komorebi-inspired tiling window manager
-//! with multiple layout modes (MasterStack, Grid, Columns), auto-tiling,
-//! and native window controls.
+//! Window-management policy: nine desks, and windows that place themselves.
+//!
+//! Every desk has its own layout. Three of them, one key (Super+L) to step
+//! through them:
+//!
+//! * **Main and stack** -- one large window on the left, the rest stacked
+//!   down the right. Super+Enter makes the focused window the main one.
+//! * **Columns** -- equal columns side by side.
+//! * **Monocle** -- every window takes the whole work area, and focus decides
+//!   which one is in front.
+//!
+//! Tiling is automatic: opening, closing, hiding and moving windows between
+//! desks re-tiles the desks involved. Super+Shift+T turns it off for a
+//! floating desktop and on again. Transient glass panes -- the command bar,
+//! Control Center and Appearance -- are never tiled.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use super::{clamp, glass_window, raise, resize, Screen, Tile, CLIENTS, MIN_SIZE};
+use super::{CLIENTS, MIN_SIZE, Screen, Tile, clamp, glass_window, raise, resize};
 
+/// Pixels above the work area kept for the floating top bar.
 pub const TOP_RESERVED: u32 = 40;
 
-/// Available Komorebi-style tiling layout modes.
+/// How many desks there are. Super+1 to Super+9 reach them.
+pub const DESKS: u8 = 9;
+
+/// Pixels between tiled windows, and between them and the edges.
+const GAP: u32 = 12;
+
+/// No window has been made main on a desk.
+const NO_MAIN: u8 = u8::MAX;
+
+/// The ways a desk can arrange its windows.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum LayoutMode {
-    Grid,
-    MasterStack,
+pub enum Layout {
+    MainStack,
     Columns,
+    Monocle,
 }
 
-static CURRENT_LAYOUT: AtomicU8 = AtomicU8::new(0); // 0 = Grid, 1 = MasterStack, 2 = Columns
-static AUTO_TILE: AtomicBool = AtomicBool::new(false);
-static CURRENT_WORKSPACE: AtomicU8 = AtomicU8::new(0); // 0 = WS1, 1 = WS2, 2 = WS3, 3 = WS4
-static DOCK_AUTOHIDE: AtomicBool = AtomicBool::new(false);
+impl Layout {
+    const fn from_byte(value: u8) -> Self {
+        match value {
+            1 => Self::Columns,
+            2 => Self::Monocle,
+            _ => Self::MainStack,
+        }
+    }
 
-/// Current active workspace index (0..=3).
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::MainStack => 0,
+            Self::Columns => 1,
+            Self::Monocle => 2,
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::MainStack => Self::Columns,
+            Self::Columns => Self::Monocle,
+            Self::Monocle => Self::MainStack,
+        }
+    }
+
+    /// What the layout is called, in logs and on screen.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MainStack => "Main and stack",
+            Self::Columns => "Columns",
+            Self::Monocle => "Monocle",
+        }
+    }
+}
+
+static AUTO_TILE: AtomicBool = AtomicBool::new(true);
+static CURRENT_WORKSPACE: AtomicU8 = AtomicU8::new(0);
+static DOCK_AUTOHIDE: AtomicBool = AtomicBool::new(false);
+static LAYOUTS: [AtomicU8; DESKS as usize] = [const { AtomicU8::new(0) }; DESKS as usize];
+static MAIN: [AtomicU8; DESKS as usize] = [const { AtomicU8::new(NO_MAIN) }; DESKS as usize];
+
+/// The desk on screen, `0..DESKS`.
 pub fn current_workspace() -> u8 {
     CURRENT_WORKSPACE.load(Ordering::Relaxed)
 }
 
-/// Set active workspace index clamped to 0..=3.
+/// Put a desk on screen. Out-of-range numbers land on the last desk.
 pub fn set_workspace(ws: u8) {
-    CURRENT_WORKSPACE.store(ws.min(3), Ordering::Relaxed);
+    CURRENT_WORKSPACE.store(ws.min(DESKS - 1), Ordering::Relaxed);
+}
+
+/// The layout a desk uses.
+pub fn layout(desk: u8) -> Layout {
+    LAYOUTS
+        .get(desk as usize)
+        .map_or(Layout::MainStack, |slot| {
+            Layout::from_byte(slot.load(Ordering::Relaxed))
+        })
 }
 
 /// Whether dock auto-hide is enabled.
@@ -49,19 +115,31 @@ pub fn toggle_dock_autohide() -> bool {
     next
 }
 
-/// Current active layout name for status bar display.
-#[allow(dead_code)]
-pub fn current_layout_name() -> &'static str {
-    match CURRENT_LAYOUT.load(Ordering::Relaxed) {
-        1 => "Master",
-        2 => "Columns",
-        _ => "Grid",
-    }
-}
-
-/// Whether automatic tiling on window lifecycle events is active.
+/// Whether windows place themselves.
 pub fn is_auto_tile_enabled() -> bool {
     AUTO_TILE.load(Ordering::Relaxed)
+}
+
+/// Turn automatic tiling on or off, without tiling anything.
+pub fn set_auto_tile(enabled: bool) {
+    AUTO_TILE.store(enabled, Ordering::Relaxed);
+}
+
+/// A window that a desk's layout arranges: alive, shown, on that desk, and not
+/// a transient glass pane.
+fn tileable(tile: &Tile, desk: u8) -> bool {
+    tile.live && !tile.minimised && tile.workspace == desk && !glass_window(tile)
+}
+
+/// Which desks have at least one live window, one bit per desk.
+pub fn occupied(tiles: &[Option<Tile>; CLIENTS]) -> u16 {
+    tiles
+        .iter()
+        .flatten()
+        .filter(|tile| tile.live && !glass_window(tile))
+        .fold(0u16, |bits, tile| {
+            bits | (1u16 << tile.workspace.min(DESKS - 1))
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -72,6 +150,8 @@ pub enum Action {
     Restore,
     Tile,
     ToggleAutoTile,
+    NextLayout,
+    MakeMain,
     Swap,
     SnapLeft,
     SnapRight,
@@ -86,37 +166,51 @@ pub enum Action {
     ToggleDockAutoHide,
 }
 
+/// The window-management meaning of a Super chord, if it has one.
+///
+/// Super+Enter, Super+T and Super+C are not here: whether Super+Enter makes a
+/// window main or opens a terminal depends on whether there is a window to
+/// make main, which only the compositor knows.
 pub fn chord(chord: u32) -> Option<Action> {
     let shifted = chord & 0x10000 != 0;
-    Some(match (chord & 0xffff, shifted) {
-        (0x66, _) => Action::Maximize,           // Super+F
-        (0x6d, false) => Action::Minimize,       // Super+M
-        (0x6d, true) => Action::Restore,         // Super+Shift+M
-        (0x74, false) => Action::Tile,           // Super+T (Cycle layouts / tile)
-        (0x74, true) => Action::ToggleAutoTile,  // Super+Shift+T
-        (0x77 | 0x71, _) => Action::Close,       // Super+W / Super+Q (Close window)
-        (0x64, _) => Action::ShowDesktop,        // Super+D (Show Desktop / Toggle minimize all)
-        (0x63, true) => Action::Center,          // Super+Shift+C (Center window)
-        (0x31..=0x34, false) => Action::SwitchWorkspace(((chord & 0xffff) - 0x31) as u8), // Super+1..4
-        (0x31..=0x34, true) => Action::SendToWorkspace(((chord & 0xffff) - 0x31) as u8), // Super+Shift+1..4
-        (0x110, false) => Action::Maximize,      // Super+Up (Maximize)
-        (0x111, false) => Action::Minimize,      // Super+Down (Minimize)
-        (0x112, false) => Action::SnapLeft,      // Super+Left (Snap Left)
-        (0x113, false) => Action::SnapRight,     // Super+Right (Snap Right)
-        (0x110, true) => Action::Move(0, -32),   // Super+Shift+Up
-        (0x111, true) => Action::Move(0, 32),    // Super+Shift+Down
-        (0x112, true) => Action::Move(-32, 0),   // Super+Shift+Left
-        (0x113, true) => Action::Move(32, 0),    // Super+Shift+Right
-        (0x68, true) => Action::Resize(-32, 0),  // Super+Shift+H
-        (0x6c, true) => Action::Resize(32, 0),   // Super+Shift+L
-        (0x6b, true) => Action::Resize(0, -32),  // Super+Shift+K
-        (0x6a, true) => Action::Resize(0, 32),   // Super+Shift+J
-        (0x09, false) => Action::Focus(false),   // Super+Tab (Next window)
-        (0x09, true) => Action::Focus(true),     // Super+Shift+Tab (Previous window)
+    let key = chord & 0xffff;
+    Some(match (key, shifted) {
+        (0x66, _) => Action::Maximize,              // Super+F
+        (0x6d, false) => Action::Minimize,          // Super+M
+        (0x6d, true) => Action::Restore,            // Super+Shift+M
+        (0x74, true) => Action::ToggleAutoTile,     // Super+Shift+T
+        (0x6c, false) => Action::NextLayout,        // Super+L
+        (0x77, _) | (0x71, false) => Action::Close, // Super+W / Super+Q
+        (0x64, _) => Action::ShowDesktop,           // Super+D
+        (0x63, true) => Action::Center,             // Super+Shift+C
+        (0x31..=0x39, false) => Action::SwitchWorkspace((key - 0x31) as u8), // Super+1..9
+        (0x31..=0x39, true) => Action::SendToWorkspace((key - 0x31) as u8), // Super+Shift+1..9
+        (0x110, false) => Action::Maximize,         // Super+Up
+        (0x111, false) => Action::Minimize,         // Super+Down
+        (0x112, false) => Action::SnapLeft,         // Super+Left
+        (0x113, false) => Action::SnapRight,        // Super+Right
+        (0x110, true) => Action::Move(0, -32),      // Super+Shift+Up
+        (0x111, true) => Action::Move(0, 32),       // Super+Shift+Down
+        (0x112, true) => Action::Move(-32, 0),      // Super+Shift+Left
+        (0x113, true) => Action::Move(32, 0),       // Super+Shift+Right
+        (0x68, true) => Action::Resize(-32, 0),     // Super+Shift+H
+        (0x6c, true) => Action::Resize(32, 0),      // Super+Shift+L
+        (0x6b, true) => Action::Resize(0, -32),     // Super+Shift+K
+        (0x6a, true) => Action::Resize(0, 32),      // Super+Shift+J
+        (0x09, false) => Action::Focus(false),      // Super+Tab
+        (0x09, true) => Action::Focus(true),        // Super+Shift+Tab
         (0x68 | 0x6b, false) => Action::Focus(true), // Super+H / Super+K
-        (0x6a | 0x6c, false) => Action::Focus(false), // Super+J / Super+L
+        (0x6a, false) => Action::Focus(false),      // Super+J
         _ => return None,
     })
+}
+
+/// Whether the focused window is one Super+Enter could make main.
+pub fn can_make_main(tiles: &[Option<Tile>; CLIENTS], focus: usize) -> bool {
+    tiles
+        .get(focus)
+        .and_then(Option::as_ref)
+        .is_some_and(|tile| tileable(tile, current_workspace()))
 }
 
 fn fit(index: usize, tile: &mut Tile, x: u32, y: u32, width: u32, height: u32) -> bool {
@@ -126,6 +220,160 @@ fn fit(index: usize, tile: &mut Tile, x: u32, y: u32, width: u32, height: u32) -
     tile.x = x;
     tile.y = y;
     true
+}
+
+/// Focus the front-most visible window on a desk, if it has one.
+fn focus_front(
+    desk: u8,
+    tiles: &[Option<Tile>; CLIENTS],
+    focus: &mut usize,
+    order: &[usize; CLIENTS],
+) {
+    for &idx in order.iter().rev() {
+        if let Some(Some(t)) = tiles.get(idx) {
+            if t.live && !t.minimised && t.workspace == desk {
+                *focus = idx;
+                return;
+            }
+        }
+    }
+}
+
+/// Arrange one desk's windows in its layout.
+///
+/// Returns whether every window took the size it was given. The main window
+/// goes first when it is on this desk; the others follow in slot order, so a
+/// window does not jump about when an unrelated one opens.
+pub fn tile_desk(
+    desk: u8,
+    screen: &Screen,
+    tiles: &mut [Option<Tile>; CLIENTS],
+    focus: usize,
+    order: &mut [usize; CLIENTS],
+) -> bool {
+    let work_y = screen.y + TOP_RESERVED;
+    let work_height = screen.usable_height().saturating_sub(TOP_RESERVED);
+
+    let mut slots = [0usize; CLIENTS];
+    let mut count = 0;
+    let main = MAIN
+        .get(desk as usize)
+        .map_or(NO_MAIN, |slot| slot.load(Ordering::Relaxed)) as usize;
+    if tiles
+        .get(main)
+        .and_then(Option::as_ref)
+        .is_some_and(|tile| tileable(tile, desk))
+    {
+        slots[0] = main;
+        count = 1;
+    }
+    for (index, tile) in tiles.iter().enumerate() {
+        if index != main && tile.as_ref().is_some_and(|tile| tileable(tile, desk)) {
+            slots[count] = index;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return true;
+    }
+
+    let full_width = screen.width.saturating_sub(GAP * 2);
+    let full_height = work_height.saturating_sub(GAP * 2);
+    let mut layout = layout(desk);
+    if layout == Layout::Columns {
+        let width = screen.width.saturating_sub(GAP * (count as u32 + 1)) / count as u32;
+        if width < MIN_SIZE * 3 {
+            // Too many for columns to be readable; stack them instead.
+            layout = Layout::MainStack;
+        }
+    }
+
+    let mut complete = true;
+    match layout {
+        Layout::Monocle => {
+            for &idx in &slots[..count] {
+                if let Some(tile) = tiles[idx].as_mut() {
+                    complete &= fit(
+                        idx,
+                        tile,
+                        screen.x + GAP,
+                        work_y + GAP,
+                        full_width,
+                        full_height,
+                    );
+                    tile.restored = None;
+                }
+            }
+            // The focused window is the one in front.
+            if slots[..count].contains(&focus) {
+                raise(order, focus);
+            }
+        }
+        Layout::Columns => {
+            let width = screen.width.saturating_sub(GAP * (count as u32 + 1)) / count as u32;
+            for (pos, &idx) in slots[..count].iter().enumerate() {
+                if let Some(tile) = tiles[idx].as_mut() {
+                    let x = screen.x + GAP + pos as u32 * (width + GAP);
+                    complete &= fit(idx, tile, x, work_y + GAP, width, full_height);
+                    tile.restored = None;
+                }
+            }
+        }
+        Layout::MainStack => {
+            if count == 1 {
+                if let Some(tile) = tiles[slots[0]].as_mut() {
+                    complete &= fit(
+                        slots[0],
+                        tile,
+                        screen.x + GAP,
+                        work_y + GAP,
+                        full_width,
+                        full_height,
+                    );
+                    tile.restored = None;
+                }
+            } else {
+                let inner = screen.width.saturating_sub(GAP * 3);
+                let main_width = inner * 58 / 100;
+                let stack_width = inner.saturating_sub(main_width);
+                let stack_count = (count - 1) as u32;
+                let stack_height =
+                    work_height.saturating_sub(GAP * (stack_count + 1)) / stack_count;
+                if let Some(tile) = tiles[slots[0]].as_mut() {
+                    complete &= fit(
+                        slots[0],
+                        tile,
+                        screen.x + GAP,
+                        work_y + GAP,
+                        main_width,
+                        full_height,
+                    );
+                    tile.restored = None;
+                }
+                for (pos, &idx) in slots[1..count].iter().enumerate() {
+                    if let Some(tile) = tiles[idx].as_mut() {
+                        let x = screen.x + GAP * 2 + main_width;
+                        let y = work_y + GAP + pos as u32 * (stack_height + GAP);
+                        complete &= fit(idx, tile, x, y, stack_width, stack_height);
+                        tile.restored = None;
+                    }
+                }
+            }
+        }
+    }
+    complete
+}
+
+/// Re-tile the desk on screen if windows place themselves.
+pub fn settle(
+    screen: &Screen,
+    tiles: &mut [Option<Tile>; CLIENTS],
+    focus: usize,
+    order: &mut [usize; CLIENTS],
+) {
+    if is_auto_tile_enabled() {
+        tile_desk(current_workspace(), screen, tiles, focus, order);
+    }
 }
 
 pub fn apply(
@@ -148,45 +396,62 @@ pub fn apply(
             }
         }
         Action::SwitchWorkspace(ws) => {
-            let target_ws = ws.min(3);
-            set_workspace(target_ws);
-            // Switch focus to front-most visible window in target workspace, if any
-            for &idx in order.iter().rev() {
-                if let Some(Some(t)) = tiles.get(idx) {
-                    if t.live && !t.minimised && t.workspace == target_ws {
-                        *focus = idx;
-                        break;
-                    }
-                }
-            }
-            nexus_user::log("wm: switched workspace").ok();
+            let target = ws.min(DESKS - 1);
+            set_workspace(target);
+            focus_front(target, tiles, focus, order);
+            // Windows sent here while the desk was hidden kept the size they
+            // had where they came from.
+            settle(screen, tiles, *focus, order);
+            nexus_user::log(&alloc::format!("wm: switched to desk {}", target + 1)).ok();
         }
         Action::SendToWorkspace(ws) => {
-            let target_ws = ws.min(3);
-            if let Some(tile) = tiles
+            let target = ws.min(DESKS - 1);
+            let Some(tile) = tiles
                 .get_mut(*focus)
                 .and_then(Option::as_mut)
-                .filter(|t| t.live)
-            {
-                tile.workspace = target_ws;
-                nexus_user::log("wm: sent window to workspace").ok();
+                .filter(|t| t.live && !glass_window(t))
+            else {
+                return;
+            };
+            if tile.workspace == target {
+                return;
             }
-            // If the moved window left current workspace, switch focus to another visible window here
-            let cur = current_workspace();
-            if tiles
-                .get(*focus)
-                .and_then(Option::as_ref)
-                .is_some_and(|t| t.workspace != cur)
-            {
-                for &idx in order.iter().rev() {
-                    if let Some(Some(t)) = tiles.get(idx) {
-                        if t.live && !t.minimised && t.workspace == cur {
-                            *focus = idx;
-                            break;
-                        }
-                    }
-                }
+            tile.workspace = target;
+            nexus_user::log(&alloc::format!("wm: sent a window to desk {}", target + 1)).ok();
+            if is_auto_tile_enabled() {
+                tile_desk(target, screen, tiles, *focus, order);
             }
+            focus_front(cur_ws, tiles, focus, order);
+            settle(screen, tiles, *focus, order);
+        }
+        Action::NextLayout => {
+            let next = layout(cur_ws).next();
+            if let Some(slot) = LAYOUTS.get(cur_ws as usize) {
+                slot.store(next.byte(), Ordering::Relaxed);
+            }
+            // Choosing a layout is asking for one, so a floating desk tiles.
+            set_auto_tile(true);
+            let complete = tile_desk(cur_ws, screen, tiles, *focus, order);
+            nexus_user::log(&alloc::format!(
+                "wm: desk {} layout is now {}",
+                cur_ws + 1,
+                next.name()
+            ))
+            .ok();
+            if complete {
+                nexus_user::log("wm: tiled visible windows").ok();
+            }
+        }
+        Action::MakeMain => {
+            if !can_make_main(tiles, *focus) {
+                return;
+            }
+            if let Some(slot) = MAIN.get(cur_ws as usize) {
+                slot.store(*focus as u8, Ordering::Relaxed);
+            }
+            set_auto_tile(true);
+            tile_desk(cur_ws, screen, tiles, *focus, order);
+            nexus_user::log("wm: made the focused window main").ok();
         }
         Action::Focus(backwards) => {
             for step in 1..=CLIENTS {
@@ -214,26 +479,25 @@ pub fn apply(
             {
                 tile.minimised = false;
             }
+            settle(screen, tiles, *focus, order);
             nexus_user::log("wm: restored hidden windows").ok();
         }
         Action::ToggleAutoTile => {
-            let next = !AUTO_TILE.load(Ordering::Relaxed);
-            AUTO_TILE.store(next, Ordering::Relaxed);
+            let next = !is_auto_tile_enabled();
+            set_auto_tile(next);
             if next {
                 nexus_user::log("wm: automatic tiling enabled").ok();
-                apply(Action::Tile, screen, tiles, focus, order);
+                if tile_desk(cur_ws, screen, tiles, *focus, order) {
+                    nexus_user::log("wm: tiled visible windows").ok();
+                }
             } else {
                 nexus_user::log("wm: automatic tiling disabled").ok();
             }
         }
         Action::Swap => {
-            // Find another visible window and swap positions
             let current = *focus;
             let other = tiles.iter().enumerate().position(|(idx, tile)| {
-                idx != current
-                    && tile.as_ref().is_some_and(|t| {
-                        t.live && !t.minimised && t.workspace == cur_ws && !glass_window(t)
-                    })
+                idx != current && tile.as_ref().is_some_and(|t| tileable(t, cur_ws))
             });
             if let Some(other_idx) = other {
                 if let (Some(t1), Some(t2)) = (&tiles[current], &tiles[other_idx]) {
@@ -250,114 +514,7 @@ pub fn apply(
             }
         }
         Action::Tile => {
-            let mut slots = [0; CLIENTS];
-            let mut count = 0;
-            for (index, tile) in tiles.iter().enumerate() {
-                if tile.as_ref().is_some_and(|tile| {
-                    tile.live && !tile.minimised && tile.workspace == cur_ws && !glass_window(tile)
-                }) {
-                    slots[count] = index;
-                    count += 1;
-                }
-            }
-            if count == 0 {
-                return;
-            }
-
-            let mode_val = CURRENT_LAYOUT.load(Ordering::Relaxed);
-            let gap = 12;
-
-            let mut complete = true;
-
-            match mode_val {
-                1 => {
-                    // Master-Stack Layout: primary window on left (58%), remaining on right
-                    if count == 1 {
-                        let width = screen.width.saturating_sub(gap * 2);
-                        let height = work_height.saturating_sub(gap * 2);
-                        if let Some(tile) = tiles[slots[0]].as_mut() {
-                            complete &=
-                                fit(slots[0], tile, screen.x + gap, work_y + gap, width, height);
-                            tile.restored = None;
-                        }
-                    } else {
-                        let master_width = ((screen.width.saturating_sub(gap * 3)) * 58) / 100;
-                        let stack_width = screen
-                            .width
-                            .saturating_sub(gap * 3)
-                            .saturating_sub(master_width);
-                        let stack_count = count - 1;
-                        let stack_height = (work_height
-                            .saturating_sub(gap * (stack_count as u32 + 1)))
-                            / stack_count as u32;
-
-                        // Master window
-                        if let Some(tile) = tiles[slots[0]].as_mut() {
-                            let master_height = work_height.saturating_sub(gap * 2);
-                            complete &= fit(
-                                slots[0],
-                                tile,
-                                screen.x + gap,
-                                work_y + gap,
-                                master_width,
-                                master_height,
-                            );
-                            tile.restored = None;
-                        }
-
-                        // Stack windows
-                        for (pos, &idx) in slots[1..count].iter().enumerate() {
-                            if let Some(tile) = tiles[idx].as_mut() {
-                                let x = screen.x + gap * 2 + master_width;
-                                let y = work_y + gap + pos as u32 * (stack_height + gap);
-                                complete &= fit(idx, tile, x, y, stack_width, stack_height);
-                                tile.restored = None;
-                            }
-                        }
-                    }
-                }
-                2 => {
-                    // Columns layout: side-by-side equal columns
-                    let width =
-                        screen.width.saturating_sub(gap * (count as u32 + 1)) / count as u32;
-                    let height = work_height.saturating_sub(gap * 2);
-                    for (pos, &idx) in slots[..count].iter().enumerate() {
-                        if let Some(tile) = tiles[idx].as_mut() {
-                            let x = screen.x + gap + pos as u32 * (width + gap);
-                            let y = work_y + gap;
-                            complete &= fit(idx, tile, x, y, width, height);
-                            tile.restored = None;
-                        }
-                    }
-                }
-                _ => {
-                    // Grid Layout: balanced row/column matrix
-                    let columns = if count == 1 {
-                        1
-                    } else if count <= 4 {
-                        2
-                    } else {
-                        3
-                    };
-                    let rows = count.div_ceil(columns);
-                    let width =
-                        screen.width.saturating_sub(gap * (columns as u32 + 1)) / columns as u32;
-                    let height = work_height.saturating_sub(gap * (rows as u32 + 1)) / rows as u32;
-                    if width >= MIN_SIZE && height >= MIN_SIZE {
-                        for (position, &index) in slots[..count].iter().enumerate() {
-                            if let Some(tile) = tiles[index].as_mut() {
-                                let x =
-                                    screen.x + gap + (position % columns) as u32 * (width + gap);
-                                let y = work_y + gap + (position / columns) as u32 * (height + gap);
-                                complete &= fit(index, tile, x, y, width, height);
-                                tile.restored = None;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if complete {
+            if tile_desk(cur_ws, screen, tiles, *focus, order) {
                 nexus_user::log("wm: tiled visible windows").ok();
             }
         }
@@ -373,12 +530,28 @@ pub fn apply(
             {
                 tile.minimised = any_visible;
             }
+            if !any_visible {
+                settle(screen, tiles, *focus, order);
+            }
             nexus_user::log(if any_visible {
                 "wm: showed desktop"
             } else {
                 "wm: restored windows from desktop"
             })
             .ok();
+        }
+        Action::Minimize => {
+            let Some(tile) = tiles
+                .get_mut(*focus)
+                .and_then(Option::as_mut)
+                .filter(|tile| tile.live && !tile.minimised)
+            else {
+                return;
+            };
+            tile.minimised = true;
+            nexus_user::log("wm: minimized focused window").ok();
+            focus_front(cur_ws, tiles, focus, order);
+            settle(screen, tiles, *focus, order);
         }
         action => {
             let Some(tile) = tiles
@@ -421,10 +594,6 @@ pub fn apply(
                     tile.y = work_y + (work_height.saturating_sub(tile.height)) / 2;
                     tile.restored = None;
                     nexus_user::log("wm: centered focused window").ok();
-                }
-                Action::Minimize => {
-                    tile.minimised = true;
-                    nexus_user::log("wm: minimized focused window").ok();
                 }
                 Action::Maximize => {
                     if let Some((x, y, w, h)) = tile.restored {

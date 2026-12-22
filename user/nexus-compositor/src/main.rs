@@ -357,6 +357,8 @@ mod desk {
     pub const LANGUAGE: &[u8] = b"lng";
     /// Cycle active workspace.
     pub const CYCLE_WORKSPACE: &[u8] = b"wksp";
+    /// Go to the desk numbered by the little-endian `u32` that follows.
+    pub const DESK: &[u8] = b"desk";
 
     /// Bring this window back and give it focus.
     pub const SHOW: &[u8] = b"show";
@@ -536,7 +538,7 @@ fn poll_compositor_settings() -> bool {
         nexus_user::close(file).ok();
         return false;
     }
-    let mut buf = alloc::vec![0u8; size as usize];
+    let mut buf = alloc::vec![0u8; size];
     let read = nexus_user::read_at(file, 0, &mut buf).unwrap_or(0);
     nexus_user::close(file).ok();
     buf.truncate(read);
@@ -779,7 +781,11 @@ const GRIP: u32 = 20;
 /// strip was sized when it lived at the bottom of a fifth of the display, and
 /// on a screen twelve hundred tall a twenty-four-pixel bar with twenty-pixel
 /// tabs in it is a row of targets a hand has to aim at.
-const TASKBAR: u32 = 92;
+const TASKBAR: u32 = 98;
+/// The first rows of the desktop's strip are the floating top bar, shown this
+/// far below the top of the screen; the rest is the dock, at the bottom.
+const TOP_BAR: u32 = 30;
+const TOP_BAR_AT: u32 = 6;
 
 /// The smallest a window may be made.
 ///
@@ -1521,7 +1527,7 @@ fn read_configured_user() -> alloc::string::String {
         nexus_user::close(file).ok();
         return alloc::string::String::from("nexus");
     }
-    let mut buf = alloc::vec![0u8; size as usize];
+    let mut buf = alloc::vec![0u8; size];
     let read = nexus_user::read_at(file, 0, &mut buf).unwrap_or(0);
     nexus_user::close(file).ok();
     buf.truncate(read);
@@ -1570,7 +1576,7 @@ fn draw_login_screen(screen: &Screen, username: &str, entered_len: usize) {
     // Avatar Circle
     let avatar_cx = card_x + card_w / 2;
     let avatar_cy = card_y + 56;
-    let accent_col = ACCENT.load(core::sync::atomic::Ordering::Relaxed) as u32;
+    let accent_col = ACCENT.load(core::sync::atomic::Ordering::Relaxed);
     for dy in 0..=48u32 {
         let py = avatar_cy.saturating_sub(24) + dy;
         for dx in 0..=48u32 {
@@ -1623,7 +1629,7 @@ fn draw_login_screen(screen: &Screen, username: &str, entered_len: usize) {
     }
 
     // Password dots
-    let dots_str = "• ".repeat(entered_len.max(4).min(12));
+    let dots_str = "• ".repeat(entered_len.clamp(4, 12));
     let d_w = nexus_ui::measure(&dots_str);
     if d_w < input_w {
         let tx = input_x + 16;
@@ -2286,6 +2292,9 @@ fn serve(
     // Back to front. Windows can overlap now, so there has to be an order, and
     // a click raises what was clicked.
     let mut order: [usize; CLIENTS] = core::array::from_fn(|index| index);
+    // The windows that were started before the session began place themselves
+    // like any other.
+    wm::settle(screen, tiles, focus, &mut order);
     // How many programs the desktop has asked to start, and how many of its
     // commands changed a window.
     let mut opened = 0u32;
@@ -2295,6 +2304,8 @@ fn serve(
     let mut reported = ReportedState {
         states: [u8::MAX; CLIENTS],
         workspace: u8::MAX,
+        layout: u8::MAX,
+        occupied: u16::MAX,
     };
     // Damage gathered over everything one wake-up brought, and composited once
     // at the end of it.
@@ -2505,7 +2516,14 @@ fn serve(
                     }
                     Some(Asked::Drew) => {
                         composited += 1;
-                        strip(screen)
+                        // The strip is shown in two places: the dock along the
+                        // bottom and the floating bar along the top.
+                        strip(screen).union(Region::of(
+                            screen.x,
+                            screen.y + TOP_BAR_AT,
+                            screen.width,
+                            TOP_BAR,
+                        ))
                     }
                     Some(Asked::Changed) => {
                         commanded += 1;
@@ -2704,9 +2722,7 @@ fn serve(
                 if tile.live {
                     tile.live = false;
                     ended += 1;
-                    if wm::is_auto_tile_enabled() {
-                        wm::apply(wm::Action::Tile, screen, tiles, &mut focus, &mut order);
-                    }
+                    wm::settle(screen, tiles, focus, &mut order);
                 }
                 nexus_user::unwatch(set, *key).ok();
                 nexus_user::unwatch(set, channel_key(index)).ok();
@@ -3296,6 +3312,8 @@ fn ask_power(off: bool) -> bool {
 struct ReportedState {
     states: [u8; CLIENTS],
     workspace: u8,
+    layout: u8,
+    occupied: u16,
 }
 
 /// Tell the desktop which windows exist and what state each is in.
@@ -3325,6 +3343,8 @@ fn announce(
     let current_state = ReportedState {
         states,
         workspace: cur_ws,
+        layout: wm::layout(cur_ws).byte(),
+        occupied: wm::occupied(tiles),
     };
     if current_state == *last {
         return;
@@ -3359,10 +3379,15 @@ fn announce(
     }
 
     let Some(shell) = shell else { return };
-    let mut message = [0u8; desk::WINDOWS.len() + CLIENTS + 1];
+    // The window states, then the desk on screen, its layout, and one bit per
+    // desk that has a window on it -- what the top bar's desk dots show.
+    let mut message = [0u8; desk::WINDOWS.len() + CLIENTS + 4];
     message[..desk::WINDOWS.len()].copy_from_slice(desk::WINDOWS);
     message[desk::WINDOWS.len()..desk::WINDOWS.len() + CLIENTS].copy_from_slice(&states);
-    message[desk::WINDOWS.len() + CLIENTS] = cur_ws;
+    let tail = desk::WINDOWS.len() + CLIENTS;
+    message[tail] = cur_ws;
+    message[tail + 1] = current_state.layout;
+    message[tail + 2..tail + 4].copy_from_slice(&current_state.occupied.to_le_bytes());
     // A failure means the desktop has gone, which its process key will say.
     nexus_user::send(shell.channel, &message, &[]).ok();
 }
@@ -3483,9 +3508,25 @@ fn read_shell(
         return Some(Asked::Sleeping);
     }
 
+    // A desk dot in the top bar: go to that desk.
+    if message.len() >= 8 && message.starts_with(desk::DESK) {
+        let target = read_u32(message, 4);
+        if target >= u32::from(wm::DESKS) {
+            return Some(Asked::Nothing);
+        }
+        wm::apply(
+            wm::Action::SwitchWorkspace(target as u8),
+            screen,
+            tiles,
+            focus,
+            order,
+        );
+        return Some(Asked::Changed);
+    }
+
     if message.starts_with(desk::CYCLE_WORKSPACE) {
         let cur = wm::current_workspace();
-        let next = (cur + 1) % 4;
+        let next = (cur + 1) % wm::DESKS;
         wm::apply(
             wm::Action::SwitchWorkspace(next),
             screen,
@@ -4161,6 +4202,8 @@ fn open_window(
     tiles[slot] = Some(tile);
     raise(order, slot);
     *focus = slot;
+    // Windows place themselves: the desk's layout makes room for this one.
+    wm::settle(screen, tiles, *focus, order);
     nexus_user::log(&alloc::format!(
         "{} in slot {slot}, {width}x{height}",
         match what {
@@ -4268,6 +4311,12 @@ fn read_key(
                 return Some(Typed::Launch);
             }
             0x100 => {
+                // Super+Enter makes the focused window the main one. With no
+                // window to promote it is the quickest way to a terminal.
+                if wm::can_make_main(tiles, *focus) {
+                    nexus_user::log("compositor: Super+Enter makes the focused window main").ok();
+                    return Some(Typed::Wm(wm::Action::MakeMain));
+                }
                 nexus_user::log("compositor: Super+Enter opens a terminal").ok();
                 return Some(Typed::Terminal);
             }
@@ -4275,7 +4324,10 @@ fn read_key(
             0x72 => return Some(Typed::Launch),
             0x65 => return Some(Typed::Window(What::Files)),
             0x62 => return Some(Typed::Window(What::Browser)),
-            0x74 => return Some(Typed::Terminal),
+            0x74 => {
+                nexus_user::log("compositor: Super+T opens a terminal").ok();
+                return Some(Typed::Terminal);
+            }
             0x61 => return Some(Typed::Window(What::Assistant)),
             0x6d => return Some(Typed::Window(What::Music)),
             0x70 => return Some(Typed::Window(What::Paint)),
@@ -4586,11 +4638,12 @@ fn act_on_pointer(
     //
     // Checked before the windows are: windows are clamped above the strip, so
     // nothing else can be there.
-    let in_top_bar = cursor.y >= screen.y + 8 && cursor.y < screen.y + 30;
+    let in_top_bar =
+        cursor.y >= screen.y + TOP_BAR_AT && cursor.y < screen.y + TOP_BAR_AT + TOP_BAR;
     let dock_visible = !wm::is_dock_autohide_enabled() || cursor.y >= screen.taskbar_y();
     if pressed
         && !cursor.held
-        && ((dock_visible && cursor.y >= screen.taskbar_y() + 22) || in_top_bar)
+        && ((dock_visible && cursor.y >= screen.taskbar_y() + TOP_BAR) || in_top_bar)
     {
         cursor.held = true;
         if let Some(shell) = shell {
@@ -4598,7 +4651,7 @@ fn act_on_pointer(
             message[..desk::CLICK.len()].copy_from_slice(desk::CLICK);
             let local_x = cursor.x - screen.x;
             let local_y = if in_top_bar {
-                cursor.y - screen.y - 8
+                cursor.y - screen.y - TOP_BAR_AT
             } else {
                 cursor.y - screen.taskbar_y()
             };
@@ -5076,7 +5129,7 @@ fn repaint(
     // deciding what a dock looks like.
     match shell {
         Some(shell) => {
-            composite_slice(screen, shell, false, true, 0, 22, screen.y + 8);
+            composite_slice(screen, shell, false, true, 0, TOP_BAR, screen.y + TOP_BAR_AT);
             let show_dock = !wm::is_dock_autohide_enabled() || cursor.y >= screen.taskbar_y();
             if show_dock {
                 composite_slice(
@@ -5084,9 +5137,9 @@ fn repaint(
                     shell,
                     false,
                     true,
-                    22,
-                    shell.height.saturating_sub(22),
-                    shell.y + 22,
+                    TOP_BAR,
+                    shell.height.saturating_sub(TOP_BAR),
+                    shell.y + TOP_BAR,
                 );
             }
         }

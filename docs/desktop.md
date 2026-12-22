@@ -1,6 +1,7 @@
 # Native desktop
 
-The desktop follows the three Nava OS references supplied by the user:
+The desktop's layout ideas follow the Nava OS references supplied by the user
+(own artwork and wording; no Nava branding or assets are used):
 [trailer](https://www.youtube.com/watch?v=v2MOPr2SoD0),
 [command bar](https://www.youtube.com/watch?v=HyYjPYj4nKA), and
 [personalization](https://www.youtube.com/watch?v=E7nGN03tvKI).
@@ -9,8 +10,13 @@ It uses NexusOS's native compositor and applications.
 - The default landscape wallpaper has overlapping pastel hills, crest
   highlights and depth shading. Existing explicit wallpaper styles and pictures
   still apply. Appearance offers `landscape` alongside the other styles.
-- A translucent top bar and floating Dock are projected from the desktop's one
-  shared surface. Clicks are translated back into its local coordinates.
+- A floating glass top bar sits in the middle of the screen's top edge: a
+  network glyph (opens the network tool), a speaker (opens settings), the input
+  language (click switches it), nine desk dots, the time and a localized date,
+  and a power glyph. The session buttons are a small pill at the right edge.
+  The icons are drawn with vector primitives rather than emoji glyphs. The bar
+  and the floating Dock are projected from the desktop's one shared surface;
+  clicks are translated back into its local coordinates.
 - The command bar searches application names and existing windows. Enter
   starts an application, or restores/focuses the selected existing window.
   Up/Down choose, Escape dismisses. Long lists scroll to keep selection visible.
@@ -19,11 +25,12 @@ It uses NexusOS's native compositor and applications.
 - The Detected devices section shows boot-time Wi-Fi, Bluetooth and graphics
   identities with the current driver/acceleration status. QEMU captures show the
   virtual graphics adapter; they do not verify physical RTX 5060 rendering.
-- Super+Space opens the command bar; Super+Enter opens a terminal; Super+C
-  opens Appearance. Super+arrows cycle visible windows and Super+Shift+Q
-  requests closing. Applications can decline a close request for unsaved work.
-  Existing function-key shortcuts remain available. Virtual desks and the
-  video's Dock auto-hide/off controls are not implemented yet.
+- Super+Space opens the command bar; Super+T opens a terminal; Super+C
+  opens Appearance. Super+Enter makes the focused window main, Super+L changes
+  the desk's layout and Super+1…9 / Super+Shift+1…9 open desks and send windows
+  to them — see [window manager](wm.md). Super+Shift+Q requests closing;
+  applications can decline a close request for unsaved work. Existing
+  function-key shortcuts remain available.
 
 Backdrop blur is a bounded **CPU** box blur, not RTX acceleration. A pane copies
 the lower scene before blending; damage expands to its whole sampling region

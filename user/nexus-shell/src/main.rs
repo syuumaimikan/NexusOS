@@ -49,7 +49,7 @@ extern crate alloc;
 use alloc::string::{String, ToString as _};
 use core::panic::PanicInfo;
 
-use nexus_config::{key, Settings};
+use nexus_config::{Settings, key};
 use nexus_look::Look;
 use nexus_time::Zone;
 use nexus_ui::{Canvas, Colour, Rect};
@@ -138,8 +138,8 @@ mod wire {
     pub const RESTART: &[u8] = b"rest";
     /// Put the screen out until somebody touches the machine.
     pub const SLEEP: &[u8] = b"slep";
-    /// Cycle active workspace.
-    pub const CYCLE_WORKSPACE: &[u8] = b"wksp";
+    /// Go to the desk numbered by the little-endian `u32` that follows.
+    pub const DESK: &[u8] = b"desk";
 }
 
 /// What state a window can be in, as the compositor reports it.
@@ -164,6 +164,13 @@ const MAX_WINDOWS: usize = 8;
 
 /// Pixels between things in the strip.
 const GAP: u32 = 4;
+
+/// Rows of the strip that are the floating top bar. The compositor shows these
+/// at the top of the screen and the rest, the dock, at the bottom.
+const TOP: u32 = 30;
+
+/// How many desks the compositor has.
+const DESKS: usize = 9;
 
 /// Everything this program knows about the desktop.
 struct Desktop {
@@ -212,8 +219,14 @@ struct Desktop {
     /// compare rather than a frame. Empty before the first draw, which no
     /// clock ever reads as, so the first tick always draws.
     clock: String,
-    /// Currently active workspace index (0..=3).
+    /// The desk on screen, `0..DESKS`.
     workspace: u8,
+    /// The layout that desk uses: 0 main and stack, 1 columns, 2 monocle.
+    layout: u8,
+    /// One bit per desk with a window on it.
+    occupied: u16,
+    /// Today's date, worded for the interface language. Kept with the clock.
+    date: String,
     /// Audio volume level text from settings.
     volume: String,
 }
@@ -229,7 +242,12 @@ impl Desktop {
 
     fn app(&self, index: u32) -> Rect {
         let width = self.dock_width().saturating_sub(6 * 8 + 28) / 7;
-        Rect::new(self.dock_left() + 14 + index * (width + 8), 26, width, 48)
+        Rect::new(
+            self.dock_left() + 14 + index * (width + 8),
+            TOP + 4,
+            width,
+            48,
+        )
     }
 
     fn launcher(&self) -> Rect {
@@ -262,7 +280,12 @@ impl Desktop {
     /// clip one of them.
     fn leave(&self) -> Rect {
         let width = nexus_ui::measure(nexus_i18n::text("shell.leave")) + GAP * 4;
-        Rect::new(self.width.saturating_sub(width + GAP), GAP / 2, width, 20)
+        Rect::new(
+            self.width.saturating_sub(width + GAP * 2),
+            (TOP - 20) / 2,
+            width,
+            20,
+        )
     }
 
     /// Where the button that turns the machine off is.
@@ -306,7 +329,7 @@ impl Desktop {
     /// tab somebody clicked and missed.
     fn tab(&self, slot: usize) -> Rect {
         let left = self.dock_left() + 14;
-        Rect::new(left + slot as u32 * 28, 77, 24, 10)
+        Rect::new(left + slot as u32 * 28, TOP + 55, 24, 10)
     }
 
     /// What to say about updates, if there is anything to say.
@@ -363,6 +386,146 @@ impl Desktop {
             Ok(seconds) => nexus_time::local(seconds as i64, self.zone).to_clock(),
             Err(_) => String::new(),
         }
+    }
+
+    /// Today, as the top bar shows it: "Fri, Dec 18" or "12月18日(金)".
+    ///
+    /// Empty when there is no clock, for the same reason [`Desktop::now`] is.
+    fn today(&self) -> String {
+        const WEEKDAYS: [&str; 7] = [
+            "shell.wd.0",
+            "shell.wd.1",
+            "shell.wd.2",
+            "shell.wd.3",
+            "shell.wd.4",
+            "shell.wd.5",
+            "shell.wd.6",
+        ];
+        const MONTHS: [&str; 12] = [
+            "shell.mon.1",
+            "shell.mon.2",
+            "shell.mon.3",
+            "shell.mon.4",
+            "shell.mon.5",
+            "shell.mon.6",
+            "shell.mon.7",
+            "shell.mon.8",
+            "shell.mon.9",
+            "shell.mon.10",
+            "shell.mon.11",
+            "shell.mon.12",
+        ];
+        let Ok(seconds) = nexus_user::now() else {
+            return String::new();
+        };
+        let local = nexus_time::local(seconds as i64, self.zone);
+        // The epoch was a Thursday. Days are counted from the local date, so a
+        // timezone east of UTC does not show yesterday's weekday after midnight.
+        let days = local.unix_seconds().div_euclid(86_400);
+        let weekday = (days + 4).rem_euclid(7) as usize;
+        let month = usize::from(local.month.clamp(1, 12)) - 1;
+        nexus_i18n::format(
+            "shell.date",
+            &[
+                ("weekday", &nexus_i18n::text(WEEKDAYS[weekday])),
+                ("month", &nexus_i18n::text(MONTHS[month])),
+                ("day", &local.day),
+            ],
+        )
+    }
+
+    /// Where everything in the floating top bar is.
+    ///
+    /// One rounded island in the middle of the screen, as wide as what is in
+    /// it: network, sound and input language on the left, a dot for each desk
+    /// in the middle, the time and date on the right, and the power control.
+    fn island(&self) -> Island {
+        const PAD: u32 = 16;
+        const ICON: u32 = 16;
+        const NEAR: u32 = 12;
+        const APART: u32 = 22;
+        const DOT: u32 = 6;
+        const ACTIVE: u32 = 18;
+        let language = nexus_ui::measure(nexus_i18n::text("shell.lang"));
+        let time = nexus_ui::measure(&self.clock);
+        let date = nexus_ui::measure(&self.date);
+        let dots = DOT * (DESKS as u32 - 1) + ACTIVE + DOT * (DESKS as u32 - 1);
+        let clock = if self.clock.is_empty() {
+            0
+        } else {
+            time + if date > 0 { 10 + date } else { 0 }
+        };
+        let width = PAD
+            + ICON
+            + NEAR
+            + ICON
+            + NEAR
+            + language
+            + APART
+            + dots
+            + APART
+            + clock
+            + if clock > 0 { APART } else { 0 }
+            + ICON
+            + PAD;
+        let width = width.min(self.width.saturating_sub(16));
+        let left = self.width.saturating_sub(width) / 2;
+        let bar = Rect::new(left, 1, width, TOP - 2);
+        let mut x = left + PAD;
+        let network = Rect::new(x, 7, ICON, ICON);
+        x += ICON + NEAR;
+        let volume = Rect::new(x, 7, ICON, ICON);
+        x += ICON + NEAR;
+        let language_at = Rect::new(x, 7, language, 16);
+        x += language + APART;
+        let mut desks = [Rect::new(0, 0, 0, 0); DESKS];
+        for (index, desk) in desks.iter_mut().enumerate() {
+            let wide = if index == usize::from(self.workspace) {
+                ACTIVE
+            } else {
+                DOT
+            };
+            *desk = Rect::new(x, 12, wide, DOT);
+            x += wide + DOT;
+        }
+        x += APART - DOT;
+        let clock_at = Rect::new(x, 7, clock, 16);
+        if clock > 0 {
+            x += clock + APART;
+        }
+        let power = Rect::new(x, 7, ICON, ICON);
+        Island {
+            bar,
+            network,
+            volume,
+            language: language_at,
+            time,
+            desks,
+            clock: clock_at,
+            power,
+        }
+    }
+}
+
+/// Where everything in the floating top bar is, from [`Desktop::island`].
+struct Island {
+    bar: Rect,
+    network: Rect,
+    volume: Rect,
+    language: Rect,
+    /// How wide the time is, so the date can follow it in another colour.
+    time: u32,
+    desks: [Rect; DESKS],
+    clock: Rect,
+    power: Rect,
+}
+
+impl Island {
+    /// What a press on a desk dot should reach: the dot with room around it,
+    /// because a six-pixel target is one a person misses.
+    fn desk_target(&self, index: usize) -> Rect {
+        let dot = self.desks[index];
+        Rect::new(dot.x.saturating_sub(3), 2, dot.width + 6, TOP - 4)
     }
 }
 
@@ -433,6 +596,9 @@ extern "C" fn main() -> ! {
         installed: 0,
         clock: String::new(),
         workspace: 0,
+        layout: 0,
+        occupied: 0,
+        date: String::new(),
         volume,
     };
     let surface = handles[0];
@@ -581,6 +747,7 @@ fn run(desktop: &mut Desktop) {
     for _ in 0..65_536 {
         if stale && !in_flight {
             desktop.clock = desktop.now();
+            desktop.date = desktop.today();
             draw(desktop);
             if nexus_user::send(COMPOSITOR, wire::DAMAGED, &[]).is_err() {
                 break;
@@ -692,8 +859,17 @@ fn run(desktop: &mut Desktop) {
             let count = (message.len() - 3).min(MAX_WINDOWS);
             desktop.windows = [state::GONE; MAX_WINDOWS];
             desktop.windows[..count].copy_from_slice(&message[3..3 + count]);
-            if message.len() > 3 + MAX_WINDOWS {
-                desktop.workspace = message[3 + MAX_WINDOWS];
+            // Then the desk on screen, its layout, and which desks have
+            // windows. Each is optional, so an older compositor still works.
+            let tail = 3 + MAX_WINDOWS;
+            if let Some(&desk) = message.get(tail) {
+                desktop.workspace = desk.min(DESKS as u8 - 1);
+            }
+            if let Some(&layout) = message.get(tail + 1) {
+                desktop.layout = layout;
+            }
+            if message.len() >= tail + 4 {
+                desktop.occupied = u16::from_le_bytes([message[tail + 2], message[tail + 3]]);
             }
             stale = true;
             continue;
@@ -769,39 +945,53 @@ fn run(desktop: &mut Desktop) {
 /// program. Nothing is changed here: this program says what should happen and
 /// the compositor decides whether it does.
 fn clicked(desktop: &mut Desktop, x: u32, y: u32) -> Option<bool> {
-    let ws_pill = Rect::new(12, 2, 80, 18);
-    if ws_pill.contains(x, y) {
-        nexus_user::log("shell: workspace pill clicked, cycling workspace").ok();
-        return nexus_user::send(COMPOSITOR, wire::CYCLE_WORKSPACE, &[])
-            .ok()
-            .map(|_| false);
-    }
-
-    if !desktop.clock.is_empty() {
-        let clock_w = nexus_ui::measure(&desktop.clock) + 16;
-        if Rect::new(106, 2, clock_w, 18).contains(x, y) {
-            nexus_user::log("shell: clock clicked, opening calculator").ok();
-            return nexus_user::send(COMPOSITOR, wire::CALC, &[]).ok().map(|_| true);
+    // The floating top bar. Its controls are checked first; a press between
+    // them falls through to the session buttons at the right edge.
+    if y < TOP {
+        let island = desktop.island();
+        for index in 0..DESKS {
+            if island.desk_target(index).contains(x, y) {
+                let mut message = [0u8; 8];
+                message[..4].copy_from_slice(wire::DESK);
+                message[4..8].copy_from_slice(&(index as u32).to_le_bytes());
+                nexus_user::log(&alloc::format!(
+                    "shell: desk {} chosen in the top bar",
+                    index + 1
+                ))
+                .ok();
+                return nexus_user::send(COMPOSITOR, &message, &[])
+                    .ok()
+                    .map(|_| false);
+            }
         }
-    }
-
-    let net_x = 180.min(desktop.width.saturating_sub(320));
-    if net_x > 150 && Rect::new(net_x, 2, 70, 18).contains(x, y) {
-        nexus_user::log("shell: network chip clicked, opening network tool").ok();
-        return nexus_user::send(COMPOSITOR, wire::NETOOL, &[]).ok().map(|_| true);
-    }
-
-    let audio_x = net_x + 76;
-    if net_x > 150 && audio_x + 60 < desktop.sleep().x && Rect::new(audio_x, 2, 54, 18).contains(x, y) {
-        nexus_user::log("shell: audio chip clicked, opening settings").ok();
-        return nexus_user::send(COMPOSITOR, wire::SETTINGS, &[]).ok().map(|_| true);
-    }
-
-    let ime_x = audio_x + 60;
-    if net_x > 150 && ime_x + 40 < desktop.sleep().x && Rect::new(ime_x, 2, 36, 18).contains(x, y) {
-        let next_locale = nexus_i18n::next_locale();
-        nexus_user::log(&alloc::format!("shell: toggled IME language to {}", next_locale.tag)).ok();
-        return Some(true);
+        let target = |area: Rect| Rect::new(area.x.saturating_sub(5), 2, area.width + 10, TOP - 4);
+        if target(island.network).contains(x, y) {
+            nexus_user::log("shell: network chip clicked, opening network tool").ok();
+            return nexus_user::send(COMPOSITOR, wire::NETOOL, &[])
+                .ok()
+                .map(|_| true);
+        }
+        if target(island.volume).contains(x, y) {
+            nexus_user::log("shell: audio chip clicked, opening settings").ok();
+            return nexus_user::send(COMPOSITOR, wire::SETTINGS, &[])
+                .ok()
+                .map(|_| true);
+        }
+        if target(island.language).contains(x, y) {
+            let next_locale = nexus_i18n::next_locale();
+            nexus_user::log(&alloc::format!(
+                "shell: toggled IME language to {}",
+                next_locale.tag
+            ))
+            .ok();
+            return Some(true);
+        }
+        if target(island.clock).contains(x, y) && island.clock.width > 0 {
+            nexus_user::log("shell: clock clicked, opening calculator").ok();
+            return nexus_user::send(COMPOSITOR, wire::CALC, &[])
+                .ok()
+                .map(|_| true);
+        }
     }
 
     if desktop.terminal().contains(x, y) {
@@ -924,66 +1114,33 @@ fn draw(desktop: &Desktop) {
         canvas.text_centred(canvas.bounds(), what, ink);
         return;
     }
-    let top_bar = Rect::new(8, 0, desktop.width.saturating_sub(16), 22);
-    canvas.fill_rounded(top_bar, 9, Colour(0xb2f5f5ff));
-    canvas.outline(top_bar, 1, Colour(0x25ffffff));
+    draw_island(&mut canvas, desktop, ink, muted, accent);
 
-    // YASB Pill: Logo & Workspace
-    canvas.fill_rounded(Rect::new(12, 2, 90, 18), 6, Colour(0x15000000));
-    canvas.text(18, 3, "Nexus", ink);
-    let ws_text = match desktop.workspace {
-        1 => "WS 2",
-        2 => "WS 3",
-        3 => "WS 4",
-        _ => "WS 1",
-    };
-    canvas.text(58, 3, ws_text, muted);
-
-    // YASB Pill: Clock
-    if !desktop.clock.is_empty() {
-        let clock_w = nexus_ui::measure(&desktop.clock) + 16;
-        canvas.fill_rounded(Rect::new(106, 2, clock_w, 18), 6, Colour(0x12000000));
-        canvas.text(114, 3, &desktop.clock, muted);
-    }
-
-    // YASB Pill: Network & Audio status chips
-    let net_x = 180.min(desktop.width.saturating_sub(320));
-    if net_x > 150 {
-        canvas.fill_rounded(Rect::new(net_x, 2, 70, 18), 6, Colour(0x12000000));
-        canvas.text(net_x + 6, 3, "🛜 Online", muted);
-
-        let audio_x = net_x + 76;
-        if audio_x + 60 < desktop.sleep().x {
-            canvas.fill_rounded(Rect::new(audio_x, 2, 54, 18), 6, Colour(0x12000000));
-            let icon = if desktop.volume.starts_with('0') { "🔇" } else { "🔊" };
-            let vol_str = if desktop.volume.starts_with('0') {
-                "0%"
-            } else {
-                desktop.volume.split_whitespace().next().unwrap_or("100%")
-            };
-            canvas.text(audio_x + 6, 3, &alloc::format!("{icon} {vol_str}"), muted);
-
-            let ime_x = audio_x + 60;
-            if ime_x + 36 < desktop.sleep().x {
-                canvas.fill_rounded(Rect::new(ime_x, 2, 32, 18), 6, Colour(0x12000000));
-                let is_jp = nexus_i18n::current().tag == "ja-JP";
-                let ime_label = if is_jp { "あ" } else { "A" };
-                canvas.text(ime_x + 10, 3, ime_label, muted);
-            }
-        }
-    }
-
-    // YASB Pill: Power & Session Controls
+    // The session controls: their own small glass pill at the right edge.
+    let first = desktop.sleep();
+    let last = desktop.leave();
+    let left = first.x.saturating_sub(6);
+    let session = Rect::new(
+        left,
+        1,
+        (last.x + last.width + 6).saturating_sub(left),
+        TOP - 2,
+    );
+    canvas.fill_rounded(session, session.height / 2, Colour(0x78ff_ffff));
+    canvas.fill_rounded(
+        session.inset(1),
+        (session.height / 2).saturating_sub(1),
+        Colour(0xbcf4_f5fb),
+    );
     for (area, label) in [
         (desktop.sleep(), "shell.sleep"),
         (desktop.restart(), "shell.restart"),
         (desktop.shutdown(), "shell.shutdown"),
         (desktop.leave(), "shell.leave"),
     ] {
-        canvas.fill_rounded(area, 6, Colour(0x10000000));
         canvas.text_centred(area, nexus_i18n::text(label), muted);
     }
-    let dock = Rect::new(desktop.dock_left(), 22, desktop.dock_width(), 68);
+    let dock = Rect::new(desktop.dock_left(), TOP, desktop.dock_width(), 66);
     canvas.fill_rounded(dock, 18, Colour(0xaef5f3ff));
     canvas.fill_rounded(
         Rect::new(dock.x + 8, dock.y, dock.width.saturating_sub(16), 1),
@@ -1075,8 +1232,147 @@ fn draw(desktop: &Desktop) {
         }
     }
     if let Some(text) = desktop.update_line() {
-        canvas.text(dock.x + 250, 76, &text, muted);
+        canvas.text(dock.x + 250, TOP + 52, &text, muted);
     }
+}
+
+/// The floating top bar: a glass island in the middle of the screen.
+fn draw_island(canvas: &mut Canvas, desktop: &Desktop, ink: Colour, muted: Colour, accent: Colour) {
+    let island = desktop.island();
+    let bar = island.bar;
+    // Glass: a bright rim, a translucent body, and a highlight along the top
+    // edge where the light would catch it.
+    canvas.fill_rounded(bar, bar.height / 2, Colour(0x78ff_ffff));
+    canvas.fill_rounded(
+        bar.inset(1),
+        (bar.height / 2).saturating_sub(1),
+        Colour(0xbcf4_f5fb),
+    );
+    canvas.fill_rounded(
+        Rect::new(
+            bar.x + bar.height / 2,
+            bar.y + 1,
+            bar.width.saturating_sub(bar.height),
+            1,
+        ),
+        0,
+        Colour(0xb0ff_ffff),
+    );
+
+    network_icon(canvas, island.network, ink);
+    let muted_sound = desktop.volume.starts_with('0');
+    speaker_icon(canvas, island.volume, ink, muted_sound);
+    canvas.text(
+        island.language.x,
+        island.language.y,
+        nexus_i18n::text("shell.lang"),
+        ink,
+    );
+
+    for (index, dot) in island.desks.iter().enumerate() {
+        let colour = if index == usize::from(desktop.workspace) {
+            accent
+        } else if desktop.occupied & (1 << index) != 0 {
+            Colour(0xb026_2d3f)
+        } else {
+            Colour(0x4826_2d3f)
+        };
+        canvas.fill_rounded(*dot, dot.height / 2, colour);
+    }
+
+    if island.clock.width > 0 {
+        canvas.text(island.clock.x, island.clock.y, &desktop.clock, ink);
+        if !desktop.date.is_empty() {
+            canvas.text(
+                island.clock.x + island.time + 10,
+                island.clock.y,
+                &desktop.date,
+                muted,
+            );
+        }
+    }
+    power_icon(canvas, island.power, ink);
+}
+
+/// Points on a circle of radius 1000, sixteen to a turn, starting straight up
+/// and going clockwise. Integers, because the user target has no floating
+/// point it would want to spend on an icon.
+const CIRCLE: [(i32, i32); 16] = [
+    (0, -1000),
+    (383, -924),
+    (707, -707),
+    (924, -383),
+    (1000, 0),
+    (924, 383),
+    (707, 707),
+    (383, 924),
+    (0, 1000),
+    (-383, 924),
+    (-707, 707),
+    (-924, 383),
+    (-1000, 0),
+    (-924, -383),
+    (-707, -707),
+    (-383, -924),
+];
+
+/// Part of a circle, from one sixteenth-turn step to another, clockwise.
+fn arc(canvas: &mut Canvas, cx: i32, cy: i32, radius: i32, from: usize, to: usize, colour: Colour) {
+    let mut step = from;
+    while step != to {
+        let next = (step + 1) % CIRCLE.len();
+        let (ax, ay) = CIRCLE[step];
+        let (bx, by) = CIRCLE[next];
+        canvas.line_aa(
+            cx + ax * radius / 1000,
+            cy + ay * radius / 1000,
+            cx + bx * radius / 1000,
+            cy + by * radius / 1000,
+            colour,
+        );
+        step = next;
+    }
+}
+
+/// Three rising bars: the network.
+fn network_icon(canvas: &mut Canvas, area: Rect, colour: Colour) {
+    for (index, height) in [5u32, 9, 13].into_iter().enumerate() {
+        let x = area.x + 2 + index as u32 * 5;
+        canvas.fill_rounded(Rect::new(x, area.y + 14 - height, 3, height), 1, colour);
+    }
+}
+
+/// A speaker, with sound coming out of it or a cross through it.
+fn speaker_icon(canvas: &mut Canvas, area: Rect, colour: Colour, silent: bool) {
+    let (x, y) = (area.x as i32, area.y as i32);
+    canvas.fill(Rect::new(area.x + 1, area.y + 6, 3, 5), colour);
+    for row in 0..9i32 {
+        let reach = 4 - (row - 4).abs();
+        canvas.fill(
+            Rect::new(
+                area.x + 4,
+                (y + 4 + row) as u32,
+                (reach.max(0) + 2) as u32,
+                1,
+            ),
+            colour,
+        );
+    }
+    if silent {
+        canvas.line_aa(x + 11, y + 5, x + 15, y + 11, colour);
+        canvas.line_aa(x + 15, y + 5, x + 11, y + 11, colour);
+    } else {
+        arc(canvas, x + 8, y + 8, 4, 2, 6, colour);
+        arc(canvas, x + 8, y + 8, 7, 2, 6, colour);
+    }
+}
+
+/// The power symbol: a broken ring with a stroke through the gap.
+fn power_icon(canvas: &mut Canvas, area: Rect, colour: Colour) {
+    let (cx, cy) = (area.x as i32 + 8, area.y as i32 + 9);
+    arc(canvas, cx, cy, 6, 2, 14, colour);
+    arc(canvas, cx, cy, 5, 2, 14, colour);
+    canvas.fill(Rect::new(area.x + 7, area.y + 1, 2, 8), colour);
 }
 
 /// Say what this program did, at the end.

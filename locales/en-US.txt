@@ -377,3 +377,26 @@ net.progress = {left} of {of} left
 net.finished = tried {tried}: {machines} machine(s) answered, {open} port(s) open
 net.nothing = nothing answered
 net.keys = Enter scan/stop, left/right field, up/down scroll, Escape close
+
+# The floating top bar: date, desks and the Control Center.
+shell.date = {weekday}, {month} {day}
+shell.wd.0 = Sun
+shell.wd.1 = Mon
+shell.wd.2 = Tue
+shell.wd.3 = Wed
+shell.wd.4 = Thu
+shell.wd.5 = Fri
+shell.wd.6 = Sat
+shell.mon.1 = Jan
+shell.mon.2 = Feb
+shell.mon.3 = Mar
+shell.mon.4 = Apr
+shell.mon.5 = May
+shell.mon.6 = Jun
+shell.mon.7 = Jul
+shell.mon.8 = Aug
+shell.mon.9 = Sep
+shell.mon.10 = Oct
+shell.mon.11 = Nov
+shell.mon.12 = Dec
+shell.lang = EN

@@ -377,3 +377,26 @@ net.progress = 残り {left} / {of}
 net.finished = {tried} 件試行: {machines} 台が応答、{open} ポートが開いています
 net.nothing = 応答はありませんでした
 net.keys = Enter 走査/中止、左右 欄、上下 スクロール、Escape 閉じる
+
+# 浮かぶトップバー: 日付、デスク、コントロールセンター。
+shell.date = {month}月{day}日({weekday})
+shell.wd.0 = 日
+shell.wd.1 = 月
+shell.wd.2 = 火
+shell.wd.3 = 水
+shell.wd.4 = 木
+shell.wd.5 = 金
+shell.wd.6 = 土
+shell.mon.1 = 1
+shell.mon.2 = 2
+shell.mon.3 = 3
+shell.mon.4 = 4
+shell.mon.5 = 5
+shell.mon.6 = 6
+shell.mon.7 = 7
+shell.mon.8 = 8
+shell.mon.9 = 9
+shell.mon.10 = 10
+shell.mon.11 = 11
+shell.mon.12 = 12
+shell.lang = JA
