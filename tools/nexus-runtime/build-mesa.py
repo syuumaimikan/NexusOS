@@ -53,7 +53,10 @@ def fetch(url, path, digest):
         raise ValueError(f"checksum mismatch: {path.name}")
 
 
-def main():
+def prepare():
+    """The source, the tools it is built with, and an environment to run them in.
+
+    Shared with build-gl.py, which builds the same source for the GPU."""
     WORK.mkdir(parents=True, exist_ok=True)
     if not ZIG.exists():
         raise ValueError("Run build-posix-runtime.ps1 first")
@@ -81,14 +84,16 @@ def main():
         source_text = source_text.replace(old_cpp, new_cpp)
     if meson_source.read_text(encoding="utf-8") != source_text:
         meson_source.write_text(source_text, encoding="utf-8")
-    osmesa_meson = SOURCE / "src/gallium/targets/osmesa/meson.build"
-    osmesa_text = osmesa_meson.read_text(encoding="utf-8")
-    old_version = "'-Wl,--version-script', join_paths(meson.current_source_dir(), 'osmesa.sym')"
-    new_version = "'-Wl,--version-script=' + join_paths(meson.current_source_dir(), 'osmesa.sym')"
-    if old_version in osmesa_text:
-        osmesa_meson.write_text(osmesa_text.replace(old_version, new_version), encoding="utf-8")
-    elif new_version not in osmesa_text:
-        raise ValueError("unexpected upstream version-script configuration")
+    # Zig's driver takes the script joined to the option, not after it.
+    for target in ["osmesa", "dri"]:
+        target_meson = SOURCE / f"src/gallium/targets/{target}/meson.build"
+        target_text = target_meson.read_text(encoding="utf-8")
+        old_version = f"'-Wl,--version-script', join_paths(meson.current_source_dir(), '{target}.sym')"
+        new_version = f"'-Wl,--version-script=' + join_paths(meson.current_source_dir(), '{target}.sym')"
+        if old_version in target_text:
+            target_meson.write_text(target_text.replace(old_version, new_version), encoding="utf-8")
+        elif new_version not in target_text:
+            raise ValueError("unexpected upstream version-script configuration")
     flex = WORK / "winflexbison.zip"
     fetch("https://github.com/lexxmark/winflexbison/releases/download/v2.5.25/win_flex_bison-2.5.25.zip", flex,
           "8d324b62be33604b2c45ad1dd34ab93d722534448f55a16ca7292de32b6ac135")
@@ -107,6 +112,14 @@ def main():
         shutil.copyfile(python, python3)
     subprocess.run([str(python), "-m", "pip", "install", "meson==1.10.0", "ninja==1.11.1.3",
                     "mako==1.3.5", "packaging==24.2", "pyyaml==6.0.2", "MarkupSafe==3.0.4"], check=True)
+    env = dict(os.environ)
+    env["PATH"] = str(VENV / "Scripts") + os.pathsep + str(tools) + os.pathsep + env["PATH"]
+    env["PYTHONUTF8"] = "1"
+    return python, env
+
+
+def main():
+    python, env = prepare()
     zig = ZIG.as_posix()
     cross = WORK / "cross.ini"
     ar_wrapper = (REPO / "tools/nexus-runtime/mesa-ar.py").as_posix()
@@ -133,9 +146,6 @@ ar = ['{python.as_posix()}', '{ar_wrapper}']
 python3 = '{python.as_posix()}'
 nm = 'C:/Program Files/LLVM/bin/llvm-nm.exe'
 """)
-    env = dict(os.environ)
-    env["PATH"] = str(VENV / "Scripts") + os.pathsep + str(tools) + os.pathsep + env["PATH"]
-    env["PYTHONUTF8"] = "1"
     build = WORK / "out"
     meson = [str(python), "-m", "mesonbuild.mesonmain"]
     if not (build / "build.ninja").exists():

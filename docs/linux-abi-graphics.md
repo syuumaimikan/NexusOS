@@ -134,8 +134,9 @@ above touches.
    guest encodes a command stream and the *host* does the drawing. The
    virtio-gpu driver here already exists for 2D, so 3D contexts are an extension
    of it rather than a new device. **The ioctls are done**, as
-   `/dev/dri/renderD128`, and a test program draws through them; Mesa's virgl
-   driver has not been built or run here yet.
+   `/dev/dri/renderD128`, and **Mesa's virgl driver runs on them**: OpenGL 3.3
+   core on the host's GPU. See [the GPU](gpu.md#real-mesa-on-it-opengl-33).
+   Showing what it draws in a window is the next step.
 
 Steps 1 and 2 are an afternoon each. Step 3 is a build problem rather than a
 programming one. Step 5 is the large one, and it is the only step that needs a

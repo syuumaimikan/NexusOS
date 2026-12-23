@@ -36,6 +36,10 @@
 .PARAMETER WithGlibc32Runtime
     Also embed the i386 GNU loader, libraries and pthread/dlopen probes.
     Implies WithGlibcRuntime.
+.PARAMETER WithGlRuntime
+    Build and embed Mesa's EGL, GBM and virgl driver: OpenGL on the host's GPU
+    for Linux programs, when the machine is run with -Gpu3D. Implies
+    WithGlibcRuntime, and is i386 as well with WithGlibc32Runtime.
 .PARAMETER WithSteamRuntime
     Stage Valve's SHA256-pinned i386 Steam bootstrap and its official update archive.
     Implies WithGlibc32Runtime; this does not provide a working Steam UI or sign-in.
@@ -57,6 +61,7 @@ param(
     [switch]$WithWaylandRuntime,
     [switch]$WithMesaRuntime,
     [switch]$WithGlibcRuntime,
+    [switch]$WithGlRuntime,
     [switch]$WithGlibc32Runtime,
     [switch]$WithSteamRuntime,
     [switch]$WithVulkanRuntime,
@@ -74,7 +79,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($WithSteamRuntime) { $WithGlibc32Runtime = $true }
-if ($WithGlibc32Runtime) { $WithGlibcRuntime = $true }
+if ($WithGlibc32Runtime -or $WithGlRuntime) { $WithGlibcRuntime = $true }
 if ($WithGspFirmware) { $WithRtxFirmware = $true }
 
 . (Join-Path $PSScriptRoot 'stage.ps1')
@@ -540,6 +545,10 @@ if ($WithPosixRuntime -or $WithWaylandRuntime -or $WithMesaRuntime -or $WithGlib
         if ($LASTEXITCODE -ne 0) { throw 'could not fetch and verify Valve Steam bootstrap' }
     }
     Publish-PosixRuntime -ProgramDir $ProgramDir -WithWayland:$WithWaylandRuntime -WithMesa:$WithMesaRuntime -WithGlibc:$WithGlibcRuntime -WithVulkan:$WithVulkanRuntime -WithGlibc32:$WithGlibc32Runtime -WithSteam:$WithSteamRuntime
+    if ($WithGlRuntime) {
+        & (Join-Path $PSScriptRoot 'build-gl-runtime.ps1') -SkipPosixBuild -WithI386:$WithGlibc32Runtime
+        Publish-GlRuntime -ProgramDir $ProgramDir -Width $(if ($WithGlibc32Runtime) { 'x86_64', 'i386' } else { 'x86_64' })
+    }
 }
 
 # A package, built on this machine by the tool that makes them and read on the

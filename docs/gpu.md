@@ -447,8 +447,15 @@ driver is written against. Each open node is a context on the host. A program
 
 The version reported is 0.0.1, from before submissions could carry fences:
 every request has finished by the time it returns, because the kernel waits for
-the device's answer. `WAIT` therefore returns at once. A larger number would
+the device's answer. `WAIT` therefore returns at once, except on a buffer a
+query's answer is still to arrive in: the host writes that only when a fenced
+command has passed its GPU, so the kernel sends one. A larger version would
 promise a program fence descriptors that are not here.
+
+`kernel/nexus-kernel/src/compat/linux_sys.rs` is the `/sys` libdrm asks what the
+device *is*: `/sys/dev/char/226:128`, the PCI function behind it with its
+identifiers, and the links between them. A driver says where its device is with
+`Driver::place` and the folders follow from that; without one there is no `/sys`.
 
 There is no `card0` and no mode setting, since the screen is the compositor's.
 A machine with no 3D device has no `/dev/dri` at all.
@@ -463,8 +470,41 @@ above without Mesa. It draws a triangle, compares the pixels, gives the texture
 to a second open node and reads the same pixels there, then checks that a bad
 handle, offset, length and pointer are each refused. It runs at every boot;
 `scripts/test-linux.ps1 -Gpu3D` requires it to have drawn, and
-`scripts/test-linux.ps1` requires it to say there is no GPU. **Mesa itself has
-not been run on it yet.**
+`scripts/test-linux.ps1` requires it to say there is no GPU.
+
+### Real Mesa on it: OpenGL 3.3
+
+`scripts/test-gl.ps1` runs Mesa 23.3.6 itself there: its EGL, GBM and virgl
+driver, cross-built from source by `tools/nexus-runtime/build-gl.py` against
+Debian's glibc 2.36, with libdrm 2.4.120. `tools/nexus-runtime/gl.c` asks for an
+OpenGL 3.3 core context and reads back what it draws:
+
+```
+gl-probe: renderer=virgl (ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 5060/P...)
+gl-probe: version=3.3 (Core Profile) Mesa 23.3.6
+gl-probe: PASS GLSL triangles with depth, drawn by the host's GPU
+gl-probe: PASS occlusion queries, and draws that depend on them
+gl-probe: PASS sRGB targets
+gl-probe: PASS a geometry shader
+gl-probe: 0 edge pixels blended without anti-aliasing, 907 with 4x of at most 8x
+gl-probe: PASS 4x multisample anti-aliasing
+gl-probe: 60 frames in 21 ms
+```
+
+What the version is depends on the host's OpenGL. QEMU's here is ANGLE, and
+ANGLE over Direct3D 11 gives the guest OpenGL 2.1 and no more; over the card's
+own OpenGL it gives what is above, so `-Gpu3D` sets `ANGLE_DEFAULT_PLATFORM=gl`
+unless it is already set. Over Vulkan this build of QEMU crashes as it starts.
+QEMU's windowed displays, which use the desktop's OpenGL directly, crash too.
+
+ANGLE is OpenGL *ES* 3.1, and three differences are made up for in the guest's
+driver, each with its reason in `build-gl.py`: conditional rendering, control of
+sRGB conversion, and the shading language's number. What is left of them shows
+in two places. A query that counts samples says only whether there were any. And
+drawing to an sRGB texture with `GL_FRAMEBUFFER_SRGB` off is converted anyway.
+
+There is no window system in it yet: a program draws off the screen. Nothing is
+compiled to machine code in the guest, so Mesa is built without LLVM.
 
 ### The desktop is composed with it
 

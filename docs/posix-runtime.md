@@ -60,6 +60,12 @@ script argument syntax); the renderer/compiler code is unchanged. A regular
 GNU archive wrapper works around Zig's lack of thin-archive support. Debug
 symbols are stripped from the staged library, retaining dynamic symbols.
 
+OpenGL on the host's GPU is another build of the same source, with EGL, GBM and
+the virgl driver and against glibc: `build-gl-runtime.ps1`, tested by
+`test-gl.ps1` and described in [the GPU](gpu.md#real-mesa-on-it-opengl-33). Its
+changes to the driver are listed, with why, in `tools/nexus-runtime/build-gl.py`.
+`build.ps1 -WithGlRuntime` installs it.
+
 `-SkipDiskImage` stages artifacts without replacing the existing persistent
 disk. The ordinary build recreates a stale disk, including its stored settings.
 An isolated ready-to-boot image from this implementation is under

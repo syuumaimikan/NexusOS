@@ -417,6 +417,11 @@ function Get-NexusQemuArgs {
     # kernel/nexus-kernel/src/drivers/virtio_gpu.rs.
     if ($Gpu3D) {
         $arguments += @('-device', 'virtio-gpu-gl-pci,id=nexus3d')
+        # The host's OpenGL here is ANGLE, which left alone draws with Direct3D
+        # 11 and is then OpenGL ES 3.0, too little for a guest to have more than
+        # OpenGL 2.1. On top of the graphics card's own OpenGL it is ES 3.1.
+        # QEMU has no option for it: ANGLE reads its environment.
+        if (-not $env:ANGLE_DEFAULT_PLATFORM) { $env:ANGLE_DEFAULT_PLATFORM = 'gl' }
     }
 
     # A sound card, and nothing to play it through.

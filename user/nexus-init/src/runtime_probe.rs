@@ -66,6 +66,25 @@ extern "C" fn main() -> ! {
     if !nexus_user::heap::init(nexus_user::heap::DEFAULT_SIZE) {
         fail("runtime-probe: FAIL heap");
     }
+    // The GPU is a test of its own: it needs a machine with one, and nothing
+    // the rest of this file asks about.
+    #[cfg(feature = "runtime-gl-probe")]
+    {
+        run(b"linux:/usr/bin/gl-probe", "real Mesa OpenGL on the GPU");
+        #[cfg(feature = "runtime-glibc32-probe")]
+        run(
+            b"linux32:/usr/bin/gl-probe32",
+            "real i386 Mesa OpenGL on the GPU",
+        );
+        nexus_user::log("runtime-probe: PASS all configured runtimes").ok();
+        nexus_user::exit()
+    }
+    #[cfg(not(feature = "runtime-gl-probe"))]
+    everything_else()
+}
+
+#[cfg(not(feature = "runtime-gl-probe"))]
+fn everything_else() -> ! {
     let root = nexus_user::open(Handle(2), "linux")
         .unwrap_or_else(|_| fail("runtime-probe: FAIL native Linux root"));
     let directory = nexus_user::create(root, "native-link-probe", nexus_user::Kind::Directory)

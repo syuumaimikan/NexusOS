@@ -15,13 +15,16 @@
 //! a machine without a virgl device has no such node at all, rather than one
 //! that fails.
 //!
-//! Everything a request does has finished when it returns, because the device
-//! answers each command after it has carried it out. That is why waiting for a
-//! buffer returns at once, and why the version reported is the one before
-//! fences could be asked for.
+//! What a request does to a buffer has been done when it returns, because the
+//! device answers each command after it has carried it out. That is why waiting
+//! for a buffer returns at once, and why the version reported is the one before
+//! fences could be asked for. The exception is what a query counted, which the
+//! host writes when its GPU has got that far: waiting for the buffer that goes in
+//! is waiting for the GPU.
 
 use super::linux::error;
 use super::linux_devices::{Access, Call, Device, Driver, Identity, Name};
+use super::linux_sys::{Inner, Place};
 use crate::drivers::virtio_gpu::{self, Context3d, Piece, Refusal, Shape, Shared3d};
 use crate::ipc::MemoryObject;
 use crate::sync::IrqSpinLock;
@@ -37,6 +40,8 @@ const DESCRIPTION: &[u8] = b"virtio GPU";
 const ENOENT: u64 = (-2i64) as u64;
 const EIO: u64 = (-5i64) as u64;
 const EACCES: u64 = (-13i64) as u64;
+const EINTR: u64 = (-4i64) as u64;
+const EBUSY: u64 = (-16i64) as u64;
 const ENODEV: u64 = (-19i64) as u64;
 const EOPNOTSUPP: u64 = (-95i64) as u64;
 
@@ -93,6 +98,20 @@ impl Driver for RenderNode {
         }]
     }
 
+    fn place(&self, _name: &Name) -> Option<Place> {
+        Some(Place {
+            function: virtio_gpu::render_function()?,
+            function_driver: "virtio-pci",
+            inner: Some(Inner {
+                bus: "virtio",
+                name: "virtio0".to_string(),
+                driver: "virtio_gpu",
+            }),
+            class: "drm",
+            kind: "drm_minor",
+        })
+    }
+
     fn open(&self, _path: &str, _access: Access) -> Result<Box<dyn Device>, u64> {
         let process = crate::sched::current_process().ok_or(ENODEV)?;
         let context = Context3d::open(process.name.as_str()).map_err(refused)?;
@@ -141,6 +160,26 @@ struct Buffer {
     /// What a mapping of it is asked for by, and how much of it there is.
     offset: u64,
     size: u64,
+    /// Whether it was made for a query's answer.
+    answer: bool,
+}
+
+impl Buffer {
+    /// Whether it is waiting for what a query counted. Mesa writes that it is
+    /// before it asks, and the host that it no longer is, with the answer.
+    fn unanswered(&self) -> bool {
+        /// `VIRGL_QUERY_STATE_WAIT_HOST`, the first word of
+        /// `virgl_host_query_state`.
+        const WAITING: u32 = 2;
+        self.answer
+            && self.resource.memory().frame(0).is_some_and(|frame| {
+                let at = nexus_abi::layout::phys_to_virt(frame) as *const u32;
+                // SAFETY: a page of the buffer's own, which the direct map
+                // reaches. The program and the host write it meanwhile, which is
+                // what volatile is for.
+                unsafe { at.read_volatile() == WAITING }
+            })
+    }
 }
 
 impl Buffers {
@@ -148,7 +187,7 @@ impl Buffers {
         self.held.get(&handle).cloned().ok_or(ENOENT)
     }
 
-    fn insert(&mut self, resource: Arc<Shared3d>) -> u32 {
+    fn insert(&mut self, resource: Arc<Shared3d>, answer: bool) -> u32 {
         let size = resource.memory().size() as u64;
         let handle = self.next_handle;
         self.next_handle += 1;
@@ -161,6 +200,7 @@ impl Buffers {
                 resource,
                 offset,
                 size,
+                answer,
             },
         );
         handle
@@ -264,11 +304,7 @@ impl Device for Render {
             }
             request::TRANSFER_FROM_HOST => self.transfer(call, false),
             request::TRANSFER_TO_HOST => self.transfer(call, true),
-            // See the top of the file: it has already happened.
-            request::WAIT => {
-                let handle = Fields::<8>::take(call)?.word(0);
-                self.buffers.lock().get(handle).map(|_| 0)
-            }
+            request::WAIT => self.wait(call),
             request::GET_CAPS => capabilities(call),
             // A request that exists and is a display server's, or one from a
             // newer driver than this says it is.
@@ -304,7 +340,9 @@ impl Render {
         let resource = Shared3d::create(&shape, memory).map_err(refused)?;
         self.context.attach(&resource, true).map_err(refused)?;
         let number = resource.id();
-        let handle = self.buffers.lock().insert(resource);
+        // `VIRGL_BIND_CUSTOM`, and as long as a `virgl_host_query_state`.
+        let answer = shape.bind == 1 << 17 && shape.width == 16;
+        let handle = self.buffers.lock().insert(resource, answer);
         fields.set_word(40, handle);
         fields.set_word(44, number);
         fields.answer(call)
@@ -350,6 +388,33 @@ impl Render {
         }
         let stream = call.take(stream, size, virtio_gpu::MAX_STREAM)?;
         self.context.submit(&stream).map_err(refused)?;
+        Ok(0)
+    }
+
+    /// Wait for a buffer. See the top of the file: whatever was asked for has
+    /// already happened to it, unless it is where a query's answer goes.
+    fn wait(&self, call: &Call<'_>) -> Result<u64, u64> {
+        const NOWAIT: u32 = 1;
+        /// Long enough for any draw, and an end to it if the host has lost the
+        /// query. Mesa looks for itself then, and asks again.
+        const LONGEST_MS: u64 = 1000;
+        let fields = Fields::<8>::take(call)?;
+        let buffer = self.buffers.lock().get(fields.word(0))?;
+        let since = crate::arch::time::uptime_ms();
+        // The host looks for answers as a fence passes, and the GPU can be a
+        // moment later with one than with the fence.
+        while buffer.unanswered() {
+            if crate::sched::cancelled() {
+                return Err(EINTR);
+            }
+            if crate::arch::time::uptime_ms() - since > LONGEST_MS {
+                break;
+            }
+            self.context.settle().map_err(refused)?;
+            if fields.word(4) & NOWAIT != 0 && buffer.unanswered() {
+                return Err(EBUSY);
+            }
+        }
         Ok(0)
     }
 
@@ -422,7 +487,7 @@ impl Render {
             Some(handle) => handle,
             None => {
                 self.context.attach(&resource, true).map_err(refused)?;
-                self.buffers.lock().insert(resource)
+                self.buffers.lock().insert(resource, false)
             }
         };
         fields.set_word(0, handle);

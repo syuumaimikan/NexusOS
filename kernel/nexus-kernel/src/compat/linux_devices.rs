@@ -98,6 +98,12 @@ pub(crate) trait Driver: Sync {
 
     /// Open one of them. The error is Linux's, as every error here is.
     fn open(&self, path: &str, access: Access) -> Result<Box<dyn Device>, u64>;
+
+    /// Where in the machine it is, for `/sys` to say. A device made of nothing
+    /// but this kernel is nowhere.
+    fn place(&self, _name: &Name) -> Option<super::linux_sys::Place> {
+        None
+    }
 }
 
 /// An open device. Dropped when the last descriptor for it is closed.
@@ -213,7 +219,8 @@ impl Call<'_> {
     }
 }
 
-/// What a descriptor for a device, or for a folder of them, leads to.
+/// What a descriptor for a device leads to; or for a folder of them, or for a
+/// file in `/sys` that says something about one.
 pub struct Open {
     what: What,
     nonblocking: AtomicBool,
@@ -230,14 +237,28 @@ enum What {
         /// The next one `getdents64` returns.
         at: AtomicUsize,
     },
+    /// What was true when it was opened.
+    Text {
+        bytes: Vec<u8>,
+        at: AtomicUsize,
+        metadata: Metadata,
+    },
 }
 
-/// Something in a folder of devices.
+/// Something in a folder.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Entry {
     pub name: String,
-    pub folder: bool,
+    /// `d_type`, as `getdents64` gives it.
+    pub kind: u8,
     pub inode: u64,
+}
+
+impl Entry {
+    pub const DEVICE: u8 = 2;
+    pub const FOLDER: u8 = 4;
+    pub const FILE: u8 = 8;
+    pub const LINK: u8 = 10;
 }
 
 impl Open {
@@ -253,6 +274,15 @@ impl Open {
         match &self.what {
             What::Device { identity, .. } => identity.metadata(),
             What::Folder { path, entries, .. } => folder_metadata(path, entries),
+            What::Text { metadata, .. } => *metadata,
+        }
+    }
+
+    /// The path of the folder this is, for the names that start from it.
+    pub(super) fn folder_path(&self) -> Option<&str> {
+        match &self.what {
+            What::Folder { path, .. } => Some(path),
+            _ => None,
         }
     }
 
@@ -260,7 +290,7 @@ impl Open {
     pub fn ready(&self) -> (bool, bool) {
         match &self.what {
             What::Device { device, .. } => device.ready(),
-            What::Folder { .. } => (true, false),
+            What::Folder { .. } | What::Text { .. } => (true, false),
         }
     }
 
@@ -273,7 +303,7 @@ impl Open {
     pub(super) fn map(&self, offset: u64, length: u64) -> Result<(Arc<MemoryObject>, u64), u64> {
         match &self.what {
             What::Device { device, .. } => device.map(offset, length),
-            What::Folder { .. } => Err(ENODEV),
+            What::Folder { .. } | What::Text { .. } => Err(ENODEV),
         }
     }
 
@@ -284,7 +314,7 @@ impl Open {
                 request: request as u32,
                 argument,
             }),
-            What::Folder { .. } => Err(error::ENOTTY),
+            What::Folder { .. } | What::Text { .. } => Err(error::ENOTTY),
         }
     }
 
@@ -292,7 +322,23 @@ impl Open {
     /// was told about; a device has no positions.
     pub(super) fn seek(&self, offset: u64, whence: u64) -> u64 {
         const SET: u64 = 0;
+        const CURRENT: u64 = 1;
+        const END: u64 = 2;
         match &self.what {
+            What::Text { bytes, at, .. } => {
+                let from = match whence {
+                    SET => 0,
+                    CURRENT => at.load(Ordering::Relaxed),
+                    END => bytes.len(),
+                    _ => return error::EINVAL,
+                };
+                let to = (from as i64).checked_add(offset as i64);
+                let Some(to) = to.and_then(|to| usize::try_from(to).ok()) else {
+                    return error::EINVAL;
+                };
+                at.store(to, Ordering::Relaxed);
+                to as u64
+            }
             What::Folder { at, entries, .. } if whence == SET => {
                 let Ok(to) = usize::try_from(offset) else {
                     return error::EINVAL;
@@ -313,7 +359,7 @@ impl Open {
                 let start = at.load(Ordering::Relaxed).min(entries.len());
                 Some((&entries[start..], at))
             }
-            What::Device { .. } => None,
+            What::Device { .. } | What::Text { .. } => None,
         }
     }
 }
@@ -347,7 +393,16 @@ pub(super) fn with_device<T: 'static, R>(descriptor: u64, work: impl FnOnce(&T) 
     let (_, open) = opened(descriptor, Rights::NONE).ok()?;
     match &open.what {
         What::Device { device, .. } => device.any()?.downcast_ref::<T>().map(work),
-        What::Folder { .. } => None,
+        What::Folder { .. } | What::Text { .. } => None,
+    }
+}
+
+/// Every device there is, and its driver.
+pub(super) fn each(mut work: impl FnMut(&'static dyn Driver, &Name)) {
+    for driver in DRIVERS {
+        for name in driver.names() {
+            work(*driver, &name);
+        }
     }
 }
 
@@ -384,9 +439,9 @@ fn folder(path: &str) -> Option<Vec<Entry>> {
         };
         let entry = Entry {
             name: first.to_string(),
-            folder,
+            kind: if folder { Entry::FOLDER } else { Entry::DEVICE },
             inode: if folder {
-                folder_inode(&alloc::format!("{path}/{first}"))
+                path_inode(&alloc::format!("{path}/{first}"))
             } else {
                 name.identity.metadata().inode
             },
@@ -398,8 +453,8 @@ fn folder(path: &str) -> Option<Vec<Entry>> {
     (!entries.is_empty()).then_some(entries)
 }
 
-/// A number that is the same every time for one folder and is no device's.
-fn folder_inode(path: &str) -> u64 {
+/// A number that is the same every time for one path and is no device's.
+pub(super) fn path_inode(path: &str) -> u64 {
     let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
@@ -410,9 +465,12 @@ fn folder_metadata(path: &str, entries: &[Entry]) -> Metadata {
     Metadata {
         device: 3,
         rdevice: 0,
-        inode: folder_inode(path.strip_suffix('/').unwrap_or(path)),
+        inode: path_inode(path.strip_suffix('/').unwrap_or(path)),
         mode: 0o040755,
-        links: 2 + entries.iter().filter(|entry| entry.folder).count() as u64,
+        links: 2 + entries
+            .iter()
+            .filter(|entry| entry.kind == Entry::FOLDER)
+            .count() as u64,
         size: 0,
         blocks: 0,
     }
@@ -437,8 +495,6 @@ pub(super) fn metadata(path: &str) -> Option<Metadata> {
 pub(super) fn open(path: &str, flags: u64) -> Option<u64> {
     const CREAT_EXCL: u64 = 0o100 | 0o200;
     const DIRECTORY: u64 = 0o200000;
-    const NONBLOCK: u64 = 0o4000;
-    const CLOEXEC: u64 = 0o2000000;
 
     if !path.starts_with("/dev/") {
         return None;
@@ -469,8 +525,40 @@ pub(super) fn open(path: &str, flags: u64) -> Option<u64> {
             at: AtomicUsize::new(0),
         }
     };
+    Some(descriptor(what, access, flags))
+}
+
+/// Open a folder of `entries` that is not on the disk.
+pub(super) fn open_folder(path: &str, entries: Vec<Entry>, flags: u64) -> u64 {
+    let what = What::Folder {
+        path: path.to_string(),
+        entries,
+        at: AtomicUsize::new(0),
+    };
+    descriptor(what, READING, flags)
+}
+
+/// Open a file whose contents are `bytes`.
+pub(super) fn open_text(bytes: Vec<u8>, metadata: Metadata, flags: u64) -> u64 {
+    let what = What::Text {
+        bytes,
+        at: AtomicUsize::new(0),
+        metadata,
+    };
+    descriptor(what, READING, flags)
+}
+
+const READING: Access = Access {
+    reading: true,
+    writing: false,
+};
+
+/// A descriptor of the calling program's for `what`.
+fn descriptor(what: What, access: Access, flags: u64) -> u64 {
+    const NONBLOCK: u64 = 0o4000;
+    const CLOEXEC: u64 = 0o2000000;
     let Some(process) = crate::sched::current_process() else {
-        return Some(error::EBADF);
+        return error::EBADF;
     };
     let mut rights = Rights::CLOSE | Rights::TRANSFER;
     if access.reading {
@@ -487,7 +575,7 @@ pub(super) fn open(path: &str, flags: u64) -> Option<u64> {
         rights,
     ));
     super::linux_more::remember_cloexec(process.id.0, descriptor, flags & CLOEXEC != 0);
-    Some(descriptor)
+    descriptor
 }
 
 /// The device behind a descriptor, if the descriptor may be used that way.
@@ -506,8 +594,17 @@ pub(super) fn read(descriptor: u64, buffer: u64, count: u64) -> u64 {
         Ok(found) => found,
         Err(reason) => return reason,
     };
-    let What::Device { device, .. } = &open.what else {
-        return EISDIR;
+    let device = match &open.what {
+        What::Device { device, .. } => device,
+        What::Folder { .. } => return EISDIR,
+        What::Text { bytes, at, .. } => {
+            let from = at.load(Ordering::Relaxed);
+            let taken = give_text(&process, bytes, from as u64, buffer, count);
+            if (taken as i64) > 0 {
+                at.store(from + taken as usize, Ordering::Relaxed);
+            }
+            return taken;
+        }
     };
     let count = count.min(MAX_TRANSFER);
     if count == 0 {
@@ -541,6 +638,36 @@ pub(super) fn read(descriptor: u64, buffer: u64, count: u64) -> u64 {
             unsafe { core::ptr::copy_nonoverlapping(held.as_ptr(), to as *mut u8, taken) };
             taken as u64
         }
+        Err(reason) => reason,
+    }
+}
+
+/// `pread64`, which a device has no positions for.
+pub(super) fn read_at(descriptor: u64, buffer: u64, count: u64, offset: u64) -> u64 {
+    match opened(descriptor, Rights::READ) {
+        Ok((process, open)) => match &open.what {
+            What::Text { bytes, .. } => give_text(&process, bytes, offset, buffer, count),
+            What::Folder { .. } => EISDIR,
+            What::Device { .. } => ESPIPE,
+        },
+        Err(reason) => reason,
+    }
+}
+
+/// Copy what there is of `bytes` from `from` on, up to `count` of them.
+fn give_text(process: &Process, bytes: &[u8], from: u64, buffer: u64, count: u64) -> u64 {
+    let rest = usize::try_from(from)
+        .ok()
+        .and_then(|from| bytes.get(from..))
+        .unwrap_or(&[]);
+    let taken = &rest[..rest.len().min(usize::try_from(count).unwrap_or(usize::MAX))];
+    let call = Call {
+        process,
+        request: 0,
+        argument: 0,
+    };
+    match call.give(buffer, taken) {
+        Ok(()) => taken.len() as u64,
         Err(reason) => reason,
     }
 }

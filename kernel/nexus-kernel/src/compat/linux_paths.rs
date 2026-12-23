@@ -145,6 +145,17 @@ fn resolve_with(
     if path.len() >= 4096 {
         return Err(ENAMETOOLONG);
     }
+    // A name that starts from a folder no disk has: `/dev/dri`, or one of
+    // `/sys`'s.
+    if !path.starts_with('/') {
+        if let Ok(linux_files::Descriptor::Other(Object::Device(open))) =
+            linux_files::describe(directory)
+        {
+            let folder = open.folder_path().ok_or(ENOTDIR)?;
+            let whole = alloc::format!("{}/{path}", folder.trim_end_matches('/'));
+            return resolve_with(directory, &whole, follow_final, follow_trailing);
+        }
+    }
     let root = linux_files::root()?;
     let (mut nodes, mut names) = if path.starts_with('/') {
         (alloc::vec![root.clone()], alloc::vec::Vec::new())
@@ -178,6 +189,25 @@ fn resolve_with(
         }
         if part.len() > 255 {
             return Err(ENAMETOOLONG);
+        }
+        if nodes.len() == 1 && part == "sys" {
+            let mut candidate = String::from("/sys");
+            for remainder in &parts {
+                candidate.push('/');
+                candidate.push_str(remainder);
+            }
+            if require_directory {
+                candidate.push('/');
+            }
+            if let Some(path) = super::linux_sys::resolve(&candidate, follow_final) {
+                return Ok(Resolved {
+                    path,
+                    node: None,
+                    parent: None,
+                    name: None,
+                    special: true,
+                });
+            }
         }
         if nodes.len() == 1 && (part == "proc" || part == "dev") {
             let mut candidate = String::from("/");

@@ -126,3 +126,40 @@ function Publish-PosixRuntime {
     $RuntimeText = $RuntimeText.TrimEnd() + "`nBIN/MNOTICE.TXT /usr/share/nexus-runtime/NOTICE`n"
     [IO.File]::WriteAllText($RuntimeManifest, $RuntimeText, [Text.UTF8Encoding]::new($false))
 }
+
+# Mesa's OpenGL for the host's GPU, beside the glibc it was linked against,
+# which `Publish-PosixRuntime -WithGlibc` puts there.
+function Publish-GlRuntime {
+    param([Parameter(Mandatory)][string]$ProgramDir, [string[]]$Width = @('x86_64'))
+    $Runtime = Join-Path (Split-Path -Parent $PSScriptRoot) 'build/runtime'
+    $Manifest = Join-Path $ProgramDir 'linux.lst'
+    $Text = [IO.File]::ReadAllText($Manifest)
+    foreach ($One in $Width) {
+        $Is32 = $One -eq 'i386'
+        $Folder = if ($Is32) { '/usr/lib/i386-linux-gnu' } else { '/usr/lib/x86_64-linux-gnu' }
+        # Names on the EFI partition are eight letters and three.
+        $Tag = if ($Is32) { 'gl3' } else { 'gl6' }
+        $Entries = @(
+            @('libEGL.so.1', 'egl', "$Folder/libEGL.so.1"),
+            @('libgbm.so.1', 'gbm', "$Folder/libgbm.so.1"),
+            @('libGLESv2.so.2', 'es2', "$Folder/libGLESv2.so.2"),
+            @('libglapi.so.0', 'api', "$Folder/libglapi.so.0"),
+            @('libdrm.so.2', 'drm', "$Folder/libdrm.so.2"),
+            @('virtio_gpu_dri.so', 'dri', "$Folder/dri/virtio_gpu_dri.so"),
+            @('gl-probe', 'prb', $(if ($Is32) { '/usr/bin/gl-probe32' } else { '/usr/bin/gl-probe' }))
+        )
+        foreach ($Entry in $Entries) {
+            $Source = Get-Item -LiteralPath (Join-Path $Runtime "gl/$One/$($Entry[0])")
+            if ($Source.Length -gt 64MB) { throw "Runtime file exceeds NexusFS's 64 MiB limit: $($Source.FullName)" }
+            $Short = "$Tag$($Entry[1]).lx"
+            Copy-Item -LiteralPath $Source.FullName -Destination (Join-Path $ProgramDir $Short) -Force
+            $Text = [regex]::Replace($Text, '(?m)^\S+\s+' + [regex]::Escape($Entry[2]) + '\s*$', '')
+            $Text = $Text.TrimEnd() + "`nBIN/" + $Short.ToUpperInvariant() + ' ' + $Entry[2] + "`n"
+        }
+    }
+    [IO.File]::WriteAllText($Manifest, $Text, [Text.UTF8Encoding]::new($false))
+    $Notice = Join-Path $ProgramDir 'mnotice.txt'
+    foreach ($Name in 'mesa-notice.txt', 'gl/libdrm-notice.txt') {
+        [IO.File]::AppendAllText($Notice, "`n`n" + [IO.File]::ReadAllText((Join-Path $Runtime $Name)), [Text.UTF8Encoding]::new($false))
+    }
+}

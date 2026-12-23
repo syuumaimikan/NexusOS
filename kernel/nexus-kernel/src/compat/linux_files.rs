@@ -923,6 +923,9 @@ pub fn openat(directory: u64, pointer: u64, flags: u64) -> u64 {
     if let Some(result) = super::linux_devices::open(&resolved.path, flags) {
         return result;
     }
+    if let Some(result) = super::linux_sys::open(&resolved.path, flags) {
+        return result;
+    }
 
     // A device rather than a file. Checked here, before the walk, because the
     // walk would create `dev/nexus/display` as an ordinary empty file the first
@@ -1182,10 +1185,9 @@ fn read_at(descriptor: u64, buffer: u64, count: u64, offset: Option<u64>) -> u64
             };
         }
         Ok(Descriptor::Other(crate::ipc::Object::Device(_))) => {
-            return if offset.is_some() {
-                ESPIPE
-            } else {
-                super::linux_devices::read(descriptor, buffer, count)
+            return match offset {
+                Some(offset) => super::linux_devices::read_at(descriptor, buffer, count, offset),
+                None => super::linux_devices::read(descriptor, buffer, count),
             };
         }
         Ok(Descriptor::Other(_)) => return error::EBADF,
@@ -1414,6 +1416,7 @@ pub fn lseek(descriptor: u64, offset: u64, whence: u64) -> u64 {
 /// Bytes in the `struct stat` x86-64 Linux passes back.
 const STAT_SIZE: u64 = 144;
 
+#[derive(Clone, Copy)]
 pub(super) struct Metadata {
     pub device: u64,
     pub rdevice: u64,
@@ -1458,7 +1461,9 @@ pub(super) fn metadata_at(directory: u64, path: Option<&str>, flags: u64) -> Res
         if super::linux_random::known(&resolved.path) {
             return Ok(super::linux_random::metadata());
         }
-        if let Some(info) = super::linux_devices::metadata(&resolved.path) {
+        if let Some(info) = super::linux_devices::metadata(&resolved.path)
+            .or_else(|| super::linux_sys::metadata(&resolved.path))
+        {
             return Ok(info);
         }
         return resolved.node().and_then(|node| Metadata::node(&node));
@@ -1733,8 +1738,7 @@ fn device_entries(open: &super::linux_devices::Open, buffer: u64, count: u64) ->
         one[0..8].copy_from_slice(&entry.inode.to_le_bytes());
         one[8..16].copy_from_slice(&(done as u64 + 1).to_le_bytes());
         one[16..18].copy_from_slice(&(record as u16).to_le_bytes());
-        // `DT_DIR` or `DT_CHR`.
-        one[18] = if entry.folder { 4 } else { 2 };
+        one[18] = entry.kind;
         one[19..19 + entry.name.len()].copy_from_slice(entry.name.as_bytes());
         done += 1;
     }

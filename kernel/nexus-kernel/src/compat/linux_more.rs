@@ -792,7 +792,14 @@ fn readlinkat(directory: u64, path: u64, buffer: u64, size: u64) -> u64 {
     if super::linux_random::known(&resolved.path) || super::linux_devices::known(&resolved.path) {
         return error::EINVAL;
     }
-    let target = match super::linux_proc::link(&resolved.path) {
+    if super::linux_sys::known(&resolved.path)
+        && super::linux_sys::link_at(&resolved.path).is_none()
+    {
+        return error::EINVAL;
+    }
+    let target = match super::linux_proc::link(&resolved.path)
+        .or_else(|| super::linux_sys::link_at(&resolved.path).map(Ok))
+    {
         Some(Ok(target)) => target,
         Some(Err(error)) => return error,
         None => match resolved.node() {

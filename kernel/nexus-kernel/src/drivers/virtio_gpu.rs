@@ -208,6 +208,8 @@ struct Gpu {
     isr: Option<u64>,
     /// Whether the device agreed to the 3D feature.
     virgl: bool,
+    /// Which PCI function it is.
+    function: crate::drivers::pci::Address,
 }
 
 // SAFETY: every field is a plain number, and all access goes through the lock
@@ -462,7 +464,7 @@ unsafe fn start(device: &Device) -> Option<Gpu> {
 
     // SAFETY: the structures are mapped and this driver is the only thing
     // touching the device.
-    let started = unsafe { bring_up(common, notify, notify_window.multiplier, isr) };
+    let started = unsafe { bring_up(device, common, notify, notify_window.multiplier, isr) };
     if started.is_none() {
         // SAFETY: as above. Telling the device the driver gave up is the last
         // thing the protocol asks for, and a device left half-configured is one
@@ -498,9 +500,15 @@ unsafe fn map_window(device: &Device, window: Window) -> Option<u64> {
 ///
 /// # Safety
 ///
-/// `common` and `notify` must be mapped structures of a virtio device nothing
-/// else is driving.
-unsafe fn bring_up(common: u64, notify: u64, multiplier: u32, isr: Option<u64>) -> Option<Gpu> {
+/// `common` and `notify` must be mapped structures of `device`, a virtio device
+/// nothing else is driving.
+unsafe fn bring_up(
+    device: &Device,
+    common: u64,
+    notify: u64,
+    multiplier: u32,
+    isr: Option<u64>,
+) -> Option<Gpu> {
     // SAFETY: upheld by the caller. The order below is the protocol: a driver
     // may not read features before saying DRIVER, may not touch a queue before
     // FEATURES_OK, and may not expect the device to work before DRIVER_OK.
@@ -641,6 +649,7 @@ unsafe fn bring_up(common: u64, notify: u64, multiplier: u32, isr: Option<u64>) 
             scratch_physical,
             isr,
             virgl,
+            function: device.address,
             frame: 0,
             frame_physical: 0,
             width: 0,
@@ -1100,6 +1109,15 @@ static VIRGL_RESULT: IrqSpinLock<Option<alloc::string::String>> = IrqSpinLock::n
 #[must_use]
 pub fn renderer() -> Option<alloc::string::String> {
     VIRGL_RESULT.lock().clone()
+}
+
+/// The PCI function that renders, if one does.
+#[must_use]
+pub fn render_function() -> Option<crate::drivers::pci::Address> {
+    let render = *RENDER.lock();
+    render
+        .or_else(|| (*GPU.lock()).filter(|gpu| gpu.virgl))
+        .map(|gpu| gpu.function)
 }
 
 /// The virgl command stream: Gallium state, objects and draws, as the host's
@@ -2024,7 +2042,28 @@ impl Context3d {
     }
 
     /// Run a command stream in this context.
+    ///
+    /// Returns when the host has taken all of it, which is not when the host's
+    /// GPU has finished with it: see [`Self::settle`].
     pub fn submit(&self, stream: &[u8]) -> Result<(), Refusal> {
+        self.send(stream, None)
+    }
+
+    /// Wait until the host's GPU has done everything sent to it so far.
+    ///
+    /// A read of what was drawn waits for that by itself. What a *query* counted
+    /// does not: the host looks for the answers when a fence has passed, and
+    /// writes them to the program's memory then.
+    pub fn settle(&self) -> Result<(), Refusal> {
+        /// Numbered from one in the order they are sent, because the host
+        /// answers every one up to the number that has passed.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        /// `VIRGL_CCMD_NOP`, with nothing after it.
+        const NOTHING: [u8; 4] = [0; 4];
+        self.send(&NOTHING, Some(&NEXT))
+    }
+
+    fn send(&self, stream: &[u8], fences: Option<&AtomicU64>) -> Result<(), Refusal> {
         if stream.is_empty() || stream.len() > MAX_STREAM || !stream.len().is_multiple_of(4) {
             return Err(Refusal::Invalid);
         }
@@ -2042,6 +2081,14 @@ impl Context3d {
         let answered = with_render(true, |gpu| {
             let mut submit = header_in(command::SUBMIT_3D, context);
             words(&mut submit, &[stream.len() as u32, 0]);
+            // Numbered with the gate held, so that they are sent in order.
+            if let Some(fences) = fences {
+                /// `VIRTIO_GPU_FLAG_FENCE`: answer when it is *done*.
+                const FENCE: u32 = 1;
+                let number = fences.fetch_add(1, Ordering::Relaxed);
+                submit[4..8].copy_from_slice(&FENCE.to_le_bytes());
+                submit[8..16].copy_from_slice(&number.to_le_bytes());
+            }
             let mut reply = [0u8; 64];
             // SAFETY: the gate is held and the stream memory is this driver's.
             unsafe {
