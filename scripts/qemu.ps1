@@ -287,7 +287,8 @@ function Get-NexusQemuArgs {
         # that two tests in flight at once do not fight over one socket -- and
         # so that a stale QEMU holding the port is a test that says so rather
         # than one that quietly talks to the wrong machine.
-        [int]$HostHttpPort = 18080,
+        # Nought is whichever is free, for the many callers with no use for it.
+        [int]$HostHttpPort = 0,
         [string]$Resolution = '1920x1200',
         [switch]$Headless,
         [switch]$StopOnFault,
