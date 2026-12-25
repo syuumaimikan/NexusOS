@@ -330,6 +330,9 @@ struct Launcher {
     /// What the machine looks like. Read once: this window is open for a few
     /// seconds and a person does not change the accent while using it.
     look: nexus_look::Look,
+    /// The text face and smoothing, kept in step with the compositor's `fnt `
+    /// announcements.
+    text_style: (nexus_ui::font::Face, bool),
     /// Calculated result if typed text is a math expression.
     calc_result: Option<i64>,
 }
@@ -344,6 +347,7 @@ impl Launcher {
             open: true,
             awaiting_acceptance: false,
             look: nexus_look::Look::default(),
+            text_style: (nexus_ui::font::Face::Smooth, true),
             calc_result: None,
         };
         launcher.narrow();
@@ -498,11 +502,22 @@ impl App for Launcher {
             self.narrow();
             return true;
         }
+        // The compositor announcing the text face: redraw in the face that is
+        // in force instead of the one this pane was born with.
+        if bytes.len() >= 8 && bytes.starts_with(b"fnt ") {
+            let face = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            self.text_style = if face == 1 {
+                (nexus_ui::font::Face::Smooth, true)
+            } else {
+                (nexus_ui::font::Face::Crisp, true)
+            };
+            return true;
+        }
         false
     }
     fn draw(&mut self, canvas: &mut Canvas) {
         canvas.set_layer(true);
-        canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
+        canvas.set_text_style(self.text_style.0, self.text_style.1);
         let accent = Colour(self.look.accent.packed());
         let ink = Colour(0x00333c57);
         let quiet = Colour(0x006c7490);

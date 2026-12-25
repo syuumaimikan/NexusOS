@@ -251,7 +251,7 @@ extern "C" fn main() -> ! {
         scrolled: 0,
         ime: nexus_ime::Ime::new(),
         choosing: None,
-        style: (nexus_ui::font::Face::Crisp, false),
+        style: (nexus_ui::font::Face::Smooth, true),
         repl_lang: None,
         py_vars: alloc::collections::BTreeMap::new(),
         clipboard: String::new(),
@@ -3145,7 +3145,7 @@ impl Terminal {
     /// What the settings file says text should look like.
     fn read_style(&self) -> (nexus_ui::font::Face, bool) {
         let Some(directory) = self.system() else {
-            return (nexus_ui::font::Face::Crisp, false);
+            return (nexus_ui::font::Face::Smooth, true);
         };
         let look = match read_text(directory, SETTINGS_NAME) {
             Some(text) => nexus_look::Look::parse(&text),

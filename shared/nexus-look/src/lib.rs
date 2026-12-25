@@ -97,9 +97,9 @@ impl Fit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Font {
     /// Hinted and sharp: every pixel is on or off.
-    #[default]
     Crisp,
     /// Anti-aliased: sixteen levels of coverage a pixel, softer edges.
+    #[default]
     Smooth,
 }
 

@@ -279,6 +279,9 @@ struct Viewer {
     trouble: bool,
     /// What the machine looks like, so this window matches it.
     look: nexus_look::Look,
+    /// The text face and smoothing, kept in step with the compositor's `fnt `
+    /// announcements.
+    text_style: (nexus_ui::font::Face, bool),
 }
 
 impl Viewer {
@@ -292,6 +295,7 @@ impl Viewer {
             said: String::new(),
             trouble: false,
             look: nexus_look::Look::default(),
+            text_style: (nexus_ui::font::Face::Smooth, true),
         };
 
         let Some(root) = root else {
@@ -601,13 +605,7 @@ impl Viewer {
 
 impl App for Viewer {
     fn draw(&mut self, canvas: &mut Canvas) {
-        // Both together, and from the settings file: the face and whether its
-        // edges are blended are what a person chose, and a window that ignored
-        // them would be a window that looks like it came from somewhere else.
-        canvas.set_text_style(
-            nexus_ui::font::Face::parse(Some(self.look.font.name())),
-            self.look.smooth,
-        );
+        canvas.set_text_style(self.text_style.0, self.text_style.1);
         let top = Colour(self.look.top.packed());
         let bottom = Colour(self.look.bottom.packed());
         let accent = Colour(self.look.accent.packed());
@@ -691,6 +689,21 @@ impl App for Viewer {
             }),
             quiet,
         );
+    }
+
+    fn message(&mut self, bytes: &[u8]) -> bool {
+        // The compositor announcing the text face: redraw in the face that is
+        // in force instead of the one this pane was born with.
+        if bytes.len() >= 8 && bytes.starts_with(b"fnt ") {
+            let face = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            self.text_style = if face == 1 {
+                (nexus_ui::font::Face::Smooth, true)
+            } else {
+                (nexus_ui::font::Face::Crisp, true)
+            };
+            return true;
+        }
+        false
     }
 
     /// When the next frame is due, or nothing when there is no recording

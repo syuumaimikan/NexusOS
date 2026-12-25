@@ -37,6 +37,7 @@ use core::panic::PanicInfo;
 
 use nexus_config::Settings;
 use nexus_ui::{Canvas, Colour, Rect};
+use nexus_ui::font;
 use nexus_user::{Handle, Kind};
 use nexus_window::{App, Key, Movement, Window};
 
@@ -197,6 +198,12 @@ struct Pane {
     open: bool,
     /// A request went to the compositor; close when it says it took it.
     awaiting_acceptance: bool,
+    /// The text face and smoothing, from the machine's persisted look.
+    ///
+    /// Read from settings at startup, and kept in step with the compositor's
+    /// `fnt ` announcements so the control pane redraws in the face that is
+    /// in force instead of its own hard-coded choice.
+    text_style: (font::Face, bool),
 }
 
 impl Pane {
@@ -215,6 +222,10 @@ impl Pane {
             width: 380,
             open: true,
             awaiting_acceptance: false,
+            text_style: (
+                nexus_ui::font::Face::parse(Some(nexus_look::Font::default().name())),
+                true,
+            ),
         };
         pane.reload();
         pane
@@ -234,6 +245,11 @@ impl Pane {
                 .get_number(key::BRIGHTNESS)
                 .map_or(100, |value| value.clamp(u64::from(DIMMEST), 100) as u32);
             self.accent = Colour(nexus_look::Look::parse(&text).accent.packed());
+            let look = nexus_look::Look::parse(&text);
+            self.text_style = (
+                nexus_ui::font::Face::parse(Some(look.font.name())),
+                look.smooth,
+            );
         }
         if let Some(report) = read_text(directory, HARDWARE_NAME) {
             self.bluetooth = device_name(report_value(&report, "bluetooth"));
@@ -419,12 +435,31 @@ impl App for Pane {
             self.open = false;
             return true;
         }
+        // The compositor announcing the input script: not drawn here, but the
+        // pane passes it on by redrawing nothing -- kept for parity with the
+        // other clients that react to it.
+        if bytes.len() >= 4 && bytes.starts_with(b"ime ") {
+            nexus_user::log("control: input script changed").ok();
+            return true;
+        }
+        // The compositor announcing the text face: redraw in the face that is
+        // in force instead of the one this pane was born with.
+        if bytes.len() >= 8 && bytes.starts_with(b"fnt ") {
+            let face = read_u32(bytes, 4);
+            self.text_style = if face == 1 {
+                (nexus_ui::font::Face::Smooth, true)
+            } else {
+                (nexus_ui::font::Face::Crisp, true)
+            };
+            nexus_user::log("control: text face changed").ok();
+            return true;
+        }
         false
     }
 
     fn draw(&mut self, canvas: &mut Canvas) {
         canvas.set_layer(true);
-        canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
+        canvas.set_text_style(self.text_style.0, self.text_style.1);
         let ink = Ink {
             text: Colour(0x0026_2d3f),
             quiet: Colour(0x0066_6f88),
@@ -933,6 +968,11 @@ fn write_text(directory: Handle, name: &str, text: &str) -> Result<(), String> {
 static FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Say what happened and stop. Never returns.
+/// Read a little-endian `u32` out of a message.
+fn read_u32(buffer: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([buffer[offset], buffer[offset + 1], buffer[offset + 2], buffer[offset + 3]])
+}
+
 fn finish() -> ! {
     if FAILED.load(core::sync::atomic::Ordering::Relaxed) {
         nexus_user::exit_with(1)

@@ -1555,6 +1555,46 @@ extern "C" fn main() -> ! {
         }
     };
 
+    // Start the browser at boot so it is always available -- no hunt through
+    // the dock or the command bar needed. It starts minimised: present in the
+    // strip, but not in the way until somebody clicks its tab.
+    let Ok(theirs) = nexus_user::duplicate(
+        NETWORK,
+        nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER,
+    ) else {
+        failed("compositor: FAILED: could not lend the network to the browser");
+        finish();
+    };
+    let roots = open_roots();
+    let downloads = open_downloads().ok();
+    let mut lent = alloc::vec::Vec::with_capacity(3);
+    lent.push(theirs);
+    if let Some(roots) = roots {
+        lent.push(roots);
+    }
+    if let Some(downloads) = downloads {
+        lent.push(downloads);
+    }
+    let carrying = u32::from(roots.is_some()) | (u32::from(downloads.is_some()) << 1);
+
+    let browser_slot = tiles.iter().position(Option::is_none).unwrap_or(CLIENTS);
+    if let Some(mut browser) = start_program(
+        BROWSER,
+        Placement {
+            index: browser_slot,
+            x: screen.x,
+            y: screen.taskbar_y(),
+            width: screen.width,
+            height: TASKBAR,
+        },
+        carrying,
+        &lent,
+    ) {
+        browser.minimised = true;
+        tiles[browser_slot] = Some(browser);
+        nexus_user::log("compositor: started the browser at boot, minimised").ok();
+    }
+
     serve(&screen, &mut tiles, &mut shell, &mut wallpaper);
     finish()
 }
@@ -1832,7 +1872,12 @@ fn draw_lock_scene(
         }
     }
     canvas.set_layer(true);
-    canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
+    let face = if FONT_FACE.load(core::sync::atomic::Ordering::Relaxed) == 1 {
+        nexus_ui::font::Face::Smooth
+    } else {
+        nexus_ui::font::Face::Crisp
+    };
+    canvas.set_text_style(face, true);
     if wallpaper.is_none() {
         // Two soft discs of light for depth, in the accent's direction.
         canvas.fill_circle_aa(
@@ -6124,7 +6169,12 @@ fn title_contents(
         let mut pixels = alloc::vec![colour; width as usize * 16];
         let mut canvas =
             unsafe { nexus_ui::Canvas::packed(pixels.as_mut_ptr() as usize, width, 16) };
-        canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
+        let face = if FONT_FACE.load(core::sync::atomic::Ordering::Relaxed) == 1 {
+            nexus_ui::font::Face::Smooth
+        } else {
+            nexus_ui::font::Face::Crisp
+        };
+        canvas.set_text_style(face, true);
         canvas.text(
             0,
             0,

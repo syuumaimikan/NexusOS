@@ -156,9 +156,9 @@ pub const FULL_WIDTH: u32 = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Face {
     /// Hinted, sharp, every pixel on or off.
-    #[default]
     Crisp,
     /// Anti-aliased, softer, sixteen levels of coverage a pixel.
+    #[default]
     Smooth,
 }
 
