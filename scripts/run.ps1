@@ -71,6 +71,7 @@ param(
     [ValidateRange(0, 65535)][int]$HostHttpPort = 18080,
     [ValidateRange(0, 65535)][int]$MonitorPort = 0,
     [switch]$FullScreen,
+    [ValidateRange(1, 256)][int]$Processors = 0,
     [switch]$Release,
     [switch]$Gdb,
     # Give the guest the GPU's 3D path (virgl through the host's OpenGL).
@@ -162,6 +163,11 @@ foreach ($firmware in @($FirmwareCode, $FirmwareVarsTemplate)) {
 
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 
+# Pick the accelerator: WHPX runs guest code at near-native speed on Windows;
+# TCG is the portable fallback. Probed once per boot (about a second and a half),
+# and remembered for this run.
+$qemuAccel = Get-NexusQemuAccel -Executable $QemuExe.Source
+
 # Keep a writable variable store per machine. Windows argument quoting in
 # Start-NexusQemu also permits build/firmware directories containing spaces.
 $FirmwareCodeLocal = Join-Path $BuildDir 'edk2-x86_64-code.fd'
@@ -236,9 +242,15 @@ try {
         }
     }
     Write-Host "==> Guest HTTP service: http://127.0.0.1:$HostHttpPort" -ForegroundColor DarkGray
-    $QemuArgs = Get-NexusQemuArgs -BuildDir $BuildDir -EspDir $EspDir `
-    -FirmwareCode $FirmwareCodeLocal -FirmwareVars $FirmwareVars -SerialLog $SerialLog `
-    -Memory $Memory -MonitorPort $MonitorPort -HostHttpPort $HostHttpPort -Resolution $Resolution -Gpu3D:$Gpu3D
+    $qemuArgs = @{
+        BuildDir = $BuildDir; EspDir = $EspDir
+        FirmwareCode = $FirmwareCodeLocal; FirmwareVars = $FirmwareVars; SerialLog = $SerialLog
+        Memory = $Memory; MonitorPort = $MonitorPort; HostHttpPort = $HostHttpPort
+        Resolution = $Resolution; Gpu3D = $Gpu3D
+        Accel = $qemuAccel.Accel; Cpu = $qemuAccel.Cpu
+    }
+    if ($PSBoundParameters.ContainsKey('Processors')) { $qemuArgs.Processors = $Processors }
+    $QemuArgs = Get-NexusQemuArgs @qemuArgs
 $QemuArgs += @('-d', 'guest_errors')
 
 if ($Headless) {

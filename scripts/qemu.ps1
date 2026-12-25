@@ -33,6 +33,38 @@ function Start-NexusQemu {
     return $process
 }
 
+# Probe whether the host can run QEMU with the Windows Hypervisor Platform
+# accelerator. WHPX runs guest code at near-native speed on Windows; TCG is the
+# portable but slow fallback. The probe starts QEMU frozen (`-S`) and checks it
+# stays alive long enough to have passed accelerator initialization.
+function Get-NexusQemuAccel {
+    param([string]$Executable)
+
+    $errorLog = Join-Path $env:TEMP 'nexus-whpx-probe.err'
+    $process = $null
+    try {
+        $process = Start-Process $Executable -ArgumentList @(
+            '-accel', 'whpx', '-machine', 'q35', '-cpu', 'qemu64,+pdpe1gb,+rdrand,+rdseed',
+            '-smp', '1', '-m', '64M', '-display', 'none',
+            '-serial', 'null', '-parallel', 'null', '-vga', 'none',
+            '-no-reboot', '-S'
+        ) -PassThru -WindowStyle Hidden -RedirectStandardError $errorLog
+        Start-Sleep -Milliseconds 1500
+        if ($process.HasExited) {
+            Write-Host '==> WHPX acceleration unavailable; falling back to TCG' -ForegroundColor DarkGray
+            return @{ Accel = 'tcg,thread=multi'; Cpu = 'qemu64,+pdpe1gb,+rdrand,+rdseed' }
+        }
+        Write-Host '==> WHPX acceleration: guest code runs on the host hypervisor' -ForegroundColor Cyan
+        return @{ Accel = 'whpx'; Cpu = 'qemu64,+pdpe1gb,+rdrand,+rdseed' }
+    } finally {
+        if ($null -ne $process -and -not $process.HasExited) {
+            try { $process.Kill() } catch { }
+            $process.WaitForExit(5000) | Out-Null
+        }
+        if (Test-Path $errorLog) { Remove-Item -LiteralPath $errorLog -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 # Stop a `run.ps1` that was started as a process of its own, and its machine.
 #
 # Killing only the script leaves its QEMU running: it holds the disk, and the
@@ -282,6 +314,10 @@ function Get-NexusQemuArgs {
         [Parameter(Mandatory = $true)][string]$SerialLog,
         [int]$Processors = 4,
         [string]$Memory = '1G',
+        # Accelerator and CPU model, as detected by Get-NexusQemuAccel. WHPX runs
+        # guest code at near-native speed on Windows; TCG is the portable fallback.
+        [string]$Accel = 'tcg,thread=multi',
+        [string]$Cpu = 'qemu64,+pdpe1gb,+rdrand,+rdseed',
         [int]$MonitorPort = 0,
         # Which host port reaches the guest's TCP service. Different per run, so
         # that two tests in flight at once do not fight over one socket -- and
@@ -304,13 +340,20 @@ function Get-NexusQemuArgs {
         if ($path.Contains(',')) { throw "QEMU option paths containing commas are unsupported: $path" }
     }
 
+    if (-not $PSBoundParameters.ContainsKey('Processors')) {
+        # WHPX keeps each emulated processor cheap; give the guest more of them.
+        # TCG translates every instruction, so more processors help little there.
+        $Processors = if ($Accel -eq 'whpx') { 8 } else { 4 }
+    }
+
     $arguments = @(
-        '-accel', 'tcg,thread=multi',
+        '-accel', $Accel,
         '-machine', 'q35',
         # `+pdpe1gb` because the bootloader maps physical memory with gigabyte
         # pages when the processor has them, and a machine without the feature
-        # exercises a different path.
-        '-cpu', 'qemu64,+pdpe1gb,+rdrand,+rdseed',
+        # exercises a different path. With `-cpu host` the feature is already on
+        # when the host has it, so it is only spelled out for TCG's qemu64.
+        '-cpu', $Cpu,
         '-smp', "$Processors",
         '-m', $Memory,
 
