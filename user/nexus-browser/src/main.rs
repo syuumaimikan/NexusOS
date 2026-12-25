@@ -10,9 +10,13 @@
 //! # What it can show
 //!
 //! Text. Headings, paragraphs, lists, quotations, preformatted blocks, and
-//! links you can follow. No pictures, no styling, no scripts. That is a real
-//! ceiling and it is stated rather than worked around: what this is for is
-//! reading, and a great deal of the web is readable.
+//! links you can follow. Pictures, too: each image on a page is fetched
+//! like any other URL, decoded with `shared/nexus-image`, and drawn scaled to
+//! fit the window, with its alt text standing in until it arrives -- or in
+//! its place if it never does. No styling and no scripts beyond what the
+//! parser understands on its own; that remaining ceiling is stated rather
+//! than worked around: what this is for is reading, and a great deal of the
+//! web is readable.
 //!
 //! # HTTPS
 //!
@@ -33,7 +37,9 @@
 //!
 //! # What it cannot do, and will not pretend to
 //!
-//! Pictures, styling, scripts.
+//! Styling beyond an inline attribute, and scripts beyond the small set the
+//! parser understands on its own. A page designed for another engine will
+//! still be readable here; it will not look the same everywhere.
 //!
 //! # Keys
 //!
@@ -56,6 +62,7 @@ use core::panic::PanicInfo;
 
 use fetch::{Fetch, Stage};
 use nexus_html::{Block, Document};
+use nexus_image::{decode, Picture};
 use nexus_netclient as net;
 use nexus_ui::{Canvas, Colour, Rect};
 use nexus_user::Handle;
@@ -72,6 +79,11 @@ const SURFACE_AT: usize = 0x0000_0000_2000_0000;
 
 /// How much heap: a page, the document it becomes, and the lines it lays out.
 const HEAP: usize = 8 * 1024 * 1024;
+
+/// The most pixels one decoded picture may have.
+const MOST_IMAGE_PIXELS: usize = 8 * 1024 * 1024;
+/// The most decoded pixels all of a page's pictures may hold at once.
+const MOST_PAGE_PICTURES: usize = 1 * 1024 * 1024;
 
 /// The largest root store this will read into memory.
 ///
@@ -108,6 +120,16 @@ mod wire {
     pub const DAMAGED: &[u8] = b"damaged";
 }
 
+/// What the fetch in progress is for: the page itself, or one of its pictures.
+///
+/// One connection at a time is all this window needs; pictures queue behind the
+/// page and wait their turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FetchKind {
+    Page,
+    Image,
+}
+
 /// What a key is, as the kernel sends it.
 /// F2 saves what is on screen.
 ///
@@ -125,7 +147,8 @@ mod key {
     /// A function key, by its number: `FUNCTION` with value 2 is F2.
     pub const FUNCTION: u8 = 6;
     pub const LANGUAGE: u8 = 7;
-    pub const MOVE: u8 = 8;
+    pub const FONT: u8 = 8;
+    pub const MOVE: u8 = 9;
     pub const SIZE: usize = 5;
 
     /// Which way a movement key goes, in the order the kernel numbers them.
@@ -151,19 +174,33 @@ const PAD: u32 = 8;
 /// by number anyway.
 const MAX_NUMBERED: usize = 99;
 
-/// One line, ready to be drawn.
-///
-/// There is no link on it, deliberately. A line can hold several links and
-/// half of another, so a line-wide "this is a link" would be a lie on most of
-/// them; what marks a link is the `[7]` in front of it, which is in the text
-/// and therefore wraps with it.
+/// One piece of a line: a run of text, or a picture flowing alongside it.
+enum LinePart {
+    /// A run of text, drawn at `scale`, underlined when `underline`.
+    Text {
+        text: String,
+        scale: u32,
+        colour: Colour,
+        underline: bool,
+    },
+    /// A decoded picture, index into `Browser::images`, drawn at its box size.
+    Picture {
+        index: usize,
+        width: u32,
+        height: u32,
+    },
+}
+
+/// One line of the page. Several inline parts sit side by side; a block-level
+/// block starts a new line. There is no link on a line, deliberately -- what
+/// marks a link is the `[7]` in front of it, which is in the text and wraps
+/// with it.
 struct Line {
-    text: String,
+    parts: Vec<LinePart>,
     x: u32,
-    scale: u32,
-    colour: Colour,
     bg_colour: Option<Colour>,
-    underline: bool,
+    /// The tallest part, so the next line starts below it.
+    height: u32,
 }
 
 /// Everything the window knows.
@@ -202,8 +239,13 @@ struct Browser {
 
     /// The fetch in progress, if any.
     fetch: Option<Fetch>,
+    /// What the fetch in progress is for.
+    fetch_kind: FetchKind,
     /// What to say along the bottom.
     status: String,
+    /// The text face the compositor last announced: applied to the canvas each
+    /// frame so the browser draws in the face the machine is set to.
+    text_style: (nexus_ui::font::Face, bool),
 
     /// The folder this window may save into, if it was lent one.
     ///
@@ -224,6 +266,25 @@ struct Browser {
     scroll: usize,
     /// How many lines the last draw laid out, so scrolling can be bounded.
     laid_out: usize,
+
+    /// Pictures this page has fetched, by the address they came from.
+    ///
+    /// A failed decode still occupies a slot, so the page does not ask for the
+    /// same unreadable picture again and again.
+    images: Vec<Image>,
+    /// Picture addresses still waiting to be fetched, in document order.
+    image_queue: Vec<String>,
+    /// How many decoded pixels the page is holding, so one big picture cannot
+    /// eat the whole heap.
+    decoded_pixels: usize,
+}
+
+/// One picture, fetched or failed.
+struct Image {
+    /// Where it came from, absolute.
+    src: String,
+    /// Its pixels, or `None` when the fetch or the decode failed.
+    picture: Option<Picture>,
 }
 
 #[unsafe(naked)]
@@ -555,9 +616,14 @@ impl Browser {
             forward: Vec::new(),
             trust: None,
             fetch: None,
+            fetch_kind: FetchKind::Page,
             status: nexus_i18n::text("browse.ready").to_string(),
+            text_style: (nexus_ui::font::Face::Smooth, true),
             scroll: 0,
             laid_out: 0,
+            images: Vec::new(),
+            image_queue: Vec::new(),
+            decoded_pixels: 0,
         }
     }
 
@@ -652,6 +718,33 @@ impl Browser {
                 continue;
             }
 
+            // The compositor announcing the interface language: switch at once
+            // so the page and its chrome redraw in the language that is in
+            // force, whether it was chosen with F1 or in the settings window.
+            if bytes.len() >= 7 && bytes.starts_with(b"lng") {
+                let index = read_u32(bytes, 3) as usize;
+                if let Some(locale) = nexus_i18n::LOCALES.get(index) {
+                    nexus_i18n::set_locale(locale.tag);
+                    nexus_user::log(&format!("browse: interface language is now {}", locale.tag)).ok();
+                }
+                stale = true;
+                continue;
+            }
+
+            // The compositor announcing the text face: switch at once so the
+            // page and its chrome redraw in the face that is in force.
+            if bytes.len() >= 8 && bytes.starts_with(b"fnt ") {
+                let face = read_u32(bytes, 4);
+                self.text_style = if face == 1 {
+                    (nexus_ui::font::Face::Smooth, true)
+                } else {
+                    (nexus_ui::font::Face::Crisp, true)
+                };
+                nexus_user::log("browse: text face changed").ok();
+                stale = true;
+                continue;
+            }
+
             if received.bytes >= key::SIZE && self.key(bytes) {
                 stale = true;
             }
@@ -684,7 +777,7 @@ impl Browser {
         match fetch.stage.clone() {
             Stage::Done => {
                 // Taken out of the fetch before anything is done with it. What
-                // follows either shows the page or starts another fetch, and
+                // follows either shows the page or files a picture away, and
                 // both of those want the whole of `self`.
                 let Some(mut fetch) = self.fetch.take() else {
                     return false;
@@ -693,49 +786,132 @@ impl Browser {
                 let redirects = fetch.redirects;
                 let response = core::mem::take(&mut fetch.response);
 
-                // Somewhere else to go. Followed rather than shown, bounded so
-                // that a server pointing at itself ends in a message instead of
-                // a loop.
-                if let Some(location) = response.redirect() {
-                    let location = location.to_string();
-                    if redirects >= fetch::MAX_REDIRECTS {
-                        self.status = nexus_i18n::text("browse.toomany").to_string();
-                        return true;
+                match self.fetch_kind {
+                    FetchKind::Page => {
+                        // Somewhere else to go. Followed rather than shown,
+                        // bounded so that a server pointing at itself ends in a
+                        // message instead of a loop.
+                        if let Some(location) = response.redirect() {
+                            let location = location.to_string();
+                            if redirects >= fetch::MAX_REDIRECTS {
+                                self.status = nexus_i18n::text("browse.toomany").to_string();
+                                return true;
+                            }
+                            match nexus_http::resolve(&url, &location) {
+                                Ok(next) => {
+                                    self.status =
+                                        nexus_i18n::format("browse.moved", &[("url", &next.to_text())]);
+                                    self.typing = next.to_text();
+                                    self.fetch = Some(Fetch::start(
+                                        self.service,
+                                        self.resolver,
+                                        next,
+                                        redirects + 1,
+                                        self.trust.clone(),
+                                    ));
+                                    self.fetch_kind = FetchKind::Page;
+                                    return true;
+                                }
+                                Err(error) => {
+                                    self.status = format!("{error}");
+                                    return true;
+                                }
+                            }
+                        }
+
+                        // Kept before it is shown, because showing it turns it
+                        // into laid-out text and the bytes are what a save has
+                        // to write.
+                        self.fetched = response.body.clone();
+                        self.fetched_from = Some(url.clone());
+                        self.show(&url, response.status, response.is_html(), &response.body);
                     }
-                    match nexus_http::resolve(&url, &location) {
-                        Ok(next) => {
-                            self.status =
-                                nexus_i18n::format("browse.moved", &[("url", &next.to_text())]);
-                            self.typing = next.to_text();
-                            self.fetch = Some(Fetch::start(
-                                self.service,
-                                self.resolver,
-                                next,
-                                redirects + 1,
-                                self.trust.clone(),
-                            ));
-                            return true;
-                        }
-                        Err(error) => {
-                            self.status = format!("{error}");
-                            return true;
-                        }
+                    FetchKind::Image => {
+                        self.receive_image(&url, &response.body);
                     }
                 }
-
-                // Kept before it is shown, because showing it turns it into
-                // laid-out text and the bytes are what a save has to write.
-                self.fetched = response.body.clone();
-                self.fetched_from = Some(url.clone());
-                self.show(&url, response.status, response.is_html(), &response.body);
-                true
             }
             Stage::Failed(why) => {
-                self.status = why;
+                match self.fetch_kind {
+                    FetchKind::Page => self.status = why,
+                    FetchKind::Image => {
+                        let src = fetch.url.to_text();
+                        self.receive_failed_image(&src);
+                    }
+                }
                 self.fetch = None;
-                true
             }
-            _ => true,
+            _ => {}
+        }
+
+        // A finished fetch leaves pictures to collect: start the next one, one
+        // at a time, so several pictures do not need several open connections
+        // at once. When the queue drains the page fetch is what comes next --
+        // or nothing at all, until someone types another address.
+        if self.fetch.is_none() {
+            if let Some(src) = self.image_queue.first().cloned() {
+                self.image_queue.remove(0);
+                match nexus_http::parse(&src) {
+                    Ok(url) => {
+                        self.fetch = Some(Fetch::start(
+                            self.service,
+                            self.resolver,
+                            url,
+                            0,
+                            self.trust.clone(),
+                        ));
+                        self.fetch_kind = FetchKind::Image;
+                        return true;
+                    }
+                    Err(error) => {
+                        self.status = format!("{error}");
+                    }
+                }
+            } else if matches!(self.fetch_kind, FetchKind::Image) {
+                self.fetch_kind = FetchKind::Page;
+            }
+        }
+
+        true
+    }
+
+    /// File a fetched picture away, decoding it if it looks like one.
+    ///
+    /// The address is remembered either way, so a picture that will not decode
+    /// is not asked for again and again.
+    fn receive_image(&mut self, url: &nexus_http::Url, body: &[u8]) {
+        let src = url.to_text();
+        let picture = match decode(body, 0, MOST_IMAGE_PIXELS) {
+            Ok(picture) => {
+                let pixels = picture.width as usize * picture.height as usize;
+                if self.decoded_pixels + pixels > MOST_PAGE_PICTURES {
+                    nexus_user::log(&format!(
+                        "browse: picture {src} would exceed the pixel budget"
+                    ))
+                    .ok();
+                    None
+                } else {
+                    self.decoded_pixels += pixels;
+                    Some(picture)
+                }
+            }
+            Err(why) => {
+                nexus_user::log(&format!("browse: could not decode {src}: {why}")).ok();
+                None
+            }
+        };
+        if !self.images.iter().any(|image| image.src == src) {
+            self.images.push(Image { src, picture });
+        }
+    }
+
+    /// Remember that a picture will not arrive, so it is not requested again.
+    fn receive_failed_image(&mut self, src: &str) {
+        if !self.images.iter().any(|image| image.src == src) {
+            self.images.push(Image {
+                src: String::from(src),
+                picture: None,
+            });
         }
     }
 
@@ -795,11 +971,34 @@ impl Browser {
                 self.status
             );
         }
+
+        // Pictures the page wants: collected now, fetched one at a time once
+        // this fetch is done. The same address is never fetched twice.
+        for block in &self.document.blocks {
+            if let Block::Image { src, .. } = block {
+                match nexus_http::resolve(&url, src) {
+                    Ok(absolute) => {
+                        let text = absolute.to_text();
+                        if !self.images.iter().any(|image| image.src == text)
+                            && !self.image_queue.contains(&text)
+                        {
+                            self.image_queue.push(text);
+                        }
+                    }
+                    Err(error) => {
+                        nexus_user::log(&format!("browse: bad picture address {src}: {error}"))
+                            .ok();
+                    }
+                }
+            }
+        }
+
         nexus_user::log(&format!(
-            "browse: showed {} ({status}), {} blocks, {} links",
+            "browse: showed {} ({status}), {} blocks, {} links, {} pictures",
             url.to_text(),
             self.document.blocks.len(),
-            self.links.len()
+            self.links.len(),
+            self.image_queue.len()
         ))
         .ok();
     }
@@ -828,6 +1027,9 @@ impl Browser {
             <p>Press TAB to focus address bar. Type a URL or query and press Enter.</p>\
             <p>While viewing a page: Up/Down or PageUp/PageDown to scroll, digits + Enter to follow a numbered link.</p>\
             </body></html>";
+        self.images.clear();
+        self.image_queue.clear();
+        self.decoded_pixels = 0;
         self.document = nexus_html::parse(home_html);
         self.links = self.document.links();
         self.scroll = 0;
@@ -835,6 +1037,7 @@ impl Browser {
         self.status = "Ready - Nexus Browser".to_string();
         self.editing = false;
         self.fetch = None;
+        self.fetch_kind = FetchKind::Page;
     }
 
     /// Start fetching what is in the address bar.
@@ -842,6 +1045,10 @@ impl Browser {
         if let Some(fetch) = &mut self.fetch {
             fetch.abandon();
         }
+        // A new page: its pictures start from nothing.
+        self.images.clear();
+        self.image_queue.clear();
+        self.decoded_pixels = 0;
         let trimmed = address.trim();
         if trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case("about:home")
@@ -896,6 +1103,7 @@ impl Browser {
                     0,
                     self.trust.clone(),
                 ));
+                self.fetch_kind = FetchKind::Page;
                 self.editing = false;
             }
             Err(error) => {
@@ -932,6 +1140,15 @@ impl Browser {
             if let Some(locale) = nexus_i18n::LOCALES.get(value as usize) {
                 nexus_i18n::set_locale(locale.tag);
             }
+            return true;
+        }
+
+        if kind == key::FONT {
+            self.text_style = if value == 1 {
+                (nexus_ui::font::Face::Smooth, true)
+            } else {
+                (nexus_ui::font::Face::Crisp, true)
+            };
             return true;
         }
 
@@ -1251,7 +1468,7 @@ impl Browser {
             let lines = self.lay_out(area_w);
             let line_idx = self.scroll + line_offset as usize;
             if let Some(line) = lines.get(line_idx) {
-                let links_found = find_links_in_line(&line.text, PAD + line.x);
+                let links_found = find_links_in_line(&line.parts, PAD + line.x + 4);
                 if !links_found.is_empty() {
                     let mut best_target = links_found[0].0;
                     let mut min_dist = u32::MAX;
@@ -1294,6 +1511,7 @@ impl Browser {
         // `width * height * 4` bytes -- checked when it was taken and again
         // after every replacement.
         let mut canvas = unsafe { Canvas::packed(SURFACE_AT, self.width, self.height) };
+        canvas.set_text_style(self.text_style.0, self.text_style.1);
 
         let ground = Colour::rgb(0x0A, 0x0F, 0x18);
         let ink = Colour::rgb(0xDC, 0xE4, 0xF0);
@@ -1411,28 +1629,71 @@ impl Browser {
         let rows = (area.height / nexus_ui::LINE_HEIGHT) as usize;
         let mut y = area.y;
         for line in lines.iter().skip(self.scroll).take(rows) {
-            let colour = line.colour;
             let x = area.x + line.x;
-            if let Some(bg) = line.bg_colour {
-                let text_w = nexus_ui::measure(&line.text) * line.scale;
-                let text_h = nexus_ui::LINE_HEIGHT * line.scale;
-                canvas.fill_rounded(Rect::new(x, y, text_w + 12, text_h), 4, bg);
-            }
-            if line.scale > 1 {
-                canvas.text_scaled(x + 4, y, &line.text, colour, line.scale);
-                y += nexus_ui::LINE_HEIGHT * line.scale;
-            } else {
-                canvas.text(x + 4, y, &line.text, colour);
-                if line.underline {
-                    let w = nexus_ui::measure(&line.text);
-                    canvas.fill(
-                        Rect::new(x + 4, y + nexus_ui::LINE_HEIGHT - 2, w, 1),
+            let mut cx = x;
+            let mut line_height = line.height;
+            for part in &line.parts {
+                match part {
+                    LinePart::Text {
+                        text,
+                        scale,
                         colour,
-                    );
+                        underline,
+                    } => {
+                        let text_x = cx;
+                        let text_w = nexus_ui::measure(text) * scale;
+                        if let Some(bg) = line.bg_colour {
+                            let text_h = nexus_ui::LINE_HEIGHT * scale;
+                            canvas.fill_rounded(
+                                Rect::new(text_x, y, text_w + 12, text_h),
+                                4,
+                                bg,
+                            );
+                        }
+                        if *scale > 1 {
+                            canvas.text_scaled(cx + 4, y, text, *colour, *scale);
+                        } else {
+                            canvas.text(cx + 4, y, text, *colour);
+                            if *underline {
+                                canvas.fill(
+                                    Rect::new(
+                                        cx + 4,
+                                        y + line_height - 2,
+                                        text_w,
+                                        1,
+                                    ),
+                                    *colour,
+                                );
+                            }
+                        }
+                        cx += text_w;
+                    }
+                    LinePart::Picture {
+                        index,
+                        width,
+                        height,
+                    } => {
+                        if let Some(picture) = self
+                            .images
+                            .get(*index)
+                            .and_then(|image| image.picture.as_ref())
+                        {
+                            self.draw_picture(&mut canvas, cx + 4, y, *width, *height, picture);
+                        } else {
+                            // The picture failed or has not arrived yet: draw a
+                            // placeholder box the size it would have been.
+                            canvas.fill(
+                                Rect::new(cx + 4, y, *width, *height),
+                                dim,
+                            );
+                        }
+                        cx += *width;
+                        line_height = line_height.max(*height);
+                    }
                 }
-                y += nexus_ui::LINE_HEIGHT;
             }
-            if y + nexus_ui::LINE_HEIGHT > area.y + area.height {
+            y += line_height;
+            if y + line_height > area.y + area.height {
                 break;
             }
         }
@@ -1473,6 +1734,38 @@ impl Browser {
         canvas.text(dn_rect.x + 7, dn_rect.y + 1, "v", ink);
     }
 
+    /// Draw one decoded picture, resampled to fit `width` by `height`.
+    ///
+    /// Each output pixel samples the source at its centre with bilinear
+    /// filtering, so a picture larger than the window shrinks neatly and a
+    /// small one grows without turning into blocks.
+    fn draw_picture(
+        &self,
+        canvas: &mut Canvas,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        picture: &Picture,
+    ) {
+        let source_width = picture.width.max(1);
+        let source_height = picture.height.max(1);
+        for row in 0..height {
+            for column in 0..width {
+                let pixel = nexus_ui::resample_pixel(
+                    source_width,
+                    source_height,
+                    width,
+                    height,
+                    column,
+                    row,
+                    |sx, sy| picture.at(sx, sy).map_or(0, |pixel| pixel | 0xff00_0000),
+                );
+                canvas.set(x + column, y + row, Colour(pixel));
+            }
+        }
+    }
+
     /// Turn the document into lines that fit `width`.
     ///
     /// Done on every frame rather than kept, because the width changes when the
@@ -1494,14 +1787,15 @@ impl Browser {
         for block in &self.document.blocks {
             match block {
                 Block::Rule => {
-                    lines.push(Line {
-                        text: "─".repeat((width / 8).clamp(8, 80) as usize),
-                        x: 0,
-                        scale: 1,
-                        colour: dim,
-                        bg_colour: None,
-                        underline: false,
-                    });
+                    lines.push(text_line(
+                        "─".repeat((width / 8).clamp(8, 80) as usize),
+                        0,
+                        1,
+                        dim,
+                        None,
+                        false,
+                        nexus_ui::LINE_HEIGHT,
+                    ));
                 }
                 Block::Button {
                     text,
@@ -1513,14 +1807,15 @@ impl Browser {
                     let bg = bg_color
                         .map(Colour)
                         .unwrap_or(Colour::rgb(0x25, 0x63, 0xeb));
-                    lines.push(Line {
-                        text: format!(" [ {text} ] "),
-                        x: 8,
-                        scale: 1,
-                        colour: btn_col,
-                        bg_colour: Some(bg),
-                        underline: false,
-                    });
+                    lines.push(text_line(
+                        format!(" [ {text} ] "),
+                        8,
+                        1,
+                        btn_col,
+                        Some(bg),
+                        false,
+                        nexus_ui::LINE_HEIGHT,
+                    ));
                     lines.push(blank());
                 }
                 Block::Input { placeholder, value } => {
@@ -1533,26 +1828,28 @@ impl Browser {
                     } else {
                         value.as_str()
                     };
-                    lines.push(Line {
-                        text: format!(" 🔲 {display_val} "),
-                        x: 8,
-                        scale: 1,
-                        colour: Colour::rgb(0x94, 0xa3, 0xb8),
-                        bg_colour: Some(Colour::rgb(0x16, 0x20, 0x32)),
-                        underline: false,
-                    });
+                    lines.push(text_line(
+                        format!(" 🔲 {display_val} "),
+                        8,
+                        1,
+                        Colour::rgb(0x94, 0xa3, 0xb8),
+                        Some(Colour::rgb(0x16, 0x20, 0x32)),
+                        false,
+                        nexus_ui::LINE_HEIGHT,
+                    ));
                     lines.push(blank());
                 }
                 Block::Preformatted(text) => {
                     for row in text.split('\n') {
-                        lines.push(Line {
-                            text: row.to_string(),
-                            x: 16,
-                            scale: 1,
-                            colour: dim.blend(ink, 160),
-                            bg_colour: None,
-                            underline: false,
-                        });
+                        lines.push(text_line(
+                            row.to_string(),
+                            16,
+                            1,
+                            dim.blend(ink, 160),
+                            None,
+                            false,
+                            nexus_ui::LINE_HEIGHT,
+                        ));
                     }
                     lines.push(blank());
                 }
@@ -1567,14 +1864,15 @@ impl Browser {
                         }
                     }
                     for piece in nexus_ui::wrap(&text, width / scale) {
-                        lines.push(Line {
-                            text: piece.to_string(),
-                            x: 0,
+                        lines.push(text_line(
+                            piece.to_string(),
+                            0,
                             scale,
-                            colour: col,
-                            bg_colour: None,
-                            underline: false,
-                        });
+                            col,
+                            None,
+                            false,
+                            nexus_ui::LINE_HEIGHT * scale,
+                        ));
                     }
                     lines.push(blank());
                 }
@@ -1589,28 +1887,30 @@ impl Browser {
                         .iter()
                         .enumerate()
                     {
-                        lines.push(Line {
-                            text: (*piece).to_string(),
-                            x: if index == 0 { indent } else { indent + 16 },
-                            scale: 1,
-                            colour: ink,
-                            bg_colour: None,
-                            underline: false,
-                        });
+                        lines.push(text_line(
+                            (*piece).to_string(),
+                            if index == 0 { indent } else { indent + 16 },
+                            1,
+                            ink,
+                            None,
+                            false,
+                            nexus_ui::LINE_HEIGHT,
+                        ));
                     }
                 }
                 Block::Quote(depth, spans) => {
                     let indent = 16 + (*depth as u32).min(4) * 16;
                     let text = self.number(spans, &mut link_number);
                     for piece in nexus_ui::wrap(&text, width.saturating_sub(indent)) {
-                        lines.push(Line {
-                            text: format!("│ {piece}"),
-                            x: indent,
-                            scale: 1,
-                            colour: dim.blend(ink, 120),
-                            bg_colour: None,
-                            underline: false,
-                        });
+                        lines.push(text_line(
+                            format!("│ {piece}"),
+                            indent,
+                            1,
+                            dim.blend(ink, 120),
+                            None,
+                            false,
+                            nexus_ui::LINE_HEIGHT,
+                        ));
                     }
                     lines.push(blank());
                 }
@@ -1631,38 +1931,85 @@ impl Browser {
                         ul = span.style.underline;
                     }
                     for piece in nexus_ui::wrap(&text, width) {
-                        lines.push(Line {
-                            text: piece.to_string(),
-                            x: 0,
-                            scale: 1,
-                            colour: col,
-                            bg_colour: bg,
-                            underline: ul,
-                        });
+                        lines.push(text_line(
+                            piece.to_string(),
+                            0,
+                            1,
+                            col,
+                            bg,
+                            ul,
+                            nexus_ui::LINE_HEIGHT,
+                        ));
                     }
+                    lines.push(blank());
+                }
+                Block::Image { src, alt, style } => {
+                    let index = self.images.iter().position(|image| image.src == *src);
+                    let Some(index) = index else {
+                        // Not fetched yet, or it failed: the alt text stands in.
+                        let text = if alt.is_empty() {
+                            String::from("[image]")
+                        } else {
+                            alt.clone()
+                        };
+                        lines.push(text_line(
+                            text,
+                            0,
+                            1,
+                            dim,
+                            None,
+                            false,
+                            nexus_ui::LINE_HEIGHT,
+                        ));
+                        lines.push(blank());
+                        continue;
+                    };
+                    let picture = &self.images[index];
+                    let (display_w, display_h) = match (&picture.picture, style) {
+                        (Some(p), style) => {
+                            // The author's box, if given, otherwise fit to the
+                            // line width while keeping the aspect ratio.
+                            let max_w = style.width.unwrap_or(width);
+                            let max_h = style.height.unwrap_or(width);
+                            let mut w = p.width.min(max_w);
+                            let mut h = p.height * w / p.width.max(1);
+                            if h == 0 {
+                                h = 1;
+                            }
+                            if h > max_h {
+                                h = max_h;
+                                w = p.width * h / p.height.max(1);
+                            }
+                            (w.max(1), h.max(1))
+                        }
+                        _ => (width, nexus_ui::LINE_HEIGHT),
+                    };
+                    lines.push(picture_line(index, display_w, display_h));
                     lines.push(blank());
                 }
             }
         }
         if !self.document.script_output.is_empty() {
             lines.push(blank());
-            lines.push(Line {
-                text: "─── JavaScript Console & Script Output ───".to_string(),
-                x: 0,
-                scale: 1,
-                colour: Colour::rgb(0x38, 0xbd, 0xf8),
-                bg_colour: None,
-                underline: false,
-            });
+            lines.push(text_line(
+                "─── JavaScript Console & Script Output ───".to_string(),
+                0,
+                1,
+                Colour::rgb(0x38, 0xbd, 0xf8),
+                None,
+                false,
+                nexus_ui::LINE_HEIGHT,
+            ));
             for log in &self.document.script_output {
-                lines.push(Line {
-                    text: log.clone(),
-                    x: 8,
-                    scale: 1,
-                    colour: Colour::rgb(0xa5, 0xb4, 0xfc),
-                    bg_colour: Some(Colour::rgb(0x1e, 0x1b, 0x4b)),
-                    underline: false,
-                });
+                lines.push(text_line(
+                    log.clone(),
+                    8,
+                    1,
+                    Colour::rgb(0xa5, 0xb4, 0xfc),
+                    Some(Colour::rgb(0x1e, 0x1b, 0x4b)),
+                    false,
+                    nexus_ui::LINE_HEIGHT,
+                ));
             }
         }
         lines
@@ -1699,12 +2046,47 @@ impl Browser {
 /// An empty line, which is how blocks are kept apart.
 fn blank() -> Line {
     Line {
-        text: String::new(),
+        parts: Vec::new(),
         x: 0,
-        scale: 1,
-        colour: Colour::rgb(0, 0, 0),
         bg_colour: None,
-        underline: false,
+        height: nexus_ui::LINE_HEIGHT,
+    }
+}
+
+/// One line holding a single run of text.
+fn text_line(
+    text: String,
+    x: u32,
+    scale: u32,
+    colour: Colour,
+    bg_colour: Option<Colour>,
+    underline: bool,
+    height: u32,
+) -> Line {
+    Line {
+        parts: alloc::vec![LinePart::Text {
+            text,
+            scale,
+            colour,
+            underline,
+        }],
+        x,
+        bg_colour,
+        height,
+    }
+}
+
+/// One line holding a single picture.
+fn picture_line(index: usize, width: u32, height: u32) -> Line {
+    Line {
+        parts: alloc::vec![LinePart::Picture {
+            index,
+            width,
+            height,
+        }],
+        x: 0,
+        bg_colour: None,
+        height,
     }
 }
 
@@ -1731,32 +2113,53 @@ fn trim_to_width(text: &str, width: u32) -> &str {
     &text[start..]
 }
 
-/// Locate link index markers like `[1]` in a rendered line.
-fn find_links_in_line(line_text: &str, line_x: u32) -> Vec<(usize, u32, u32)> {
+/// Locate link index markers like `[1]` in a rendered line, walking each part
+/// so that link markers sit at the screen coordinates they are drawn at.
+fn find_links_in_line(parts: &[LinePart], origin_x: u32) -> Vec<(usize, u32, u32)> {
     let mut results = Vec::new();
-    let bytes = line_text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            let start = i;
-            let mut num = 0usize;
-            let mut has_digit = false;
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                num = num * 10 + (bytes[j] - b'0') as usize;
-                has_digit = true;
-                j += 1;
+    let mut cursor = origin_x;
+    for part in parts {
+        match part {
+            LinePart::Text {
+                text,
+                scale,
+                ..
+            } => {
+                let bytes = text.as_bytes();
+                let mut i = 0;
+                let part_start = cursor;
+                while i < bytes.len() {
+                    if bytes[i] == b'[' {
+                        let start = i;
+                        let mut num = 0usize;
+                        let mut has_digit = false;
+                        let mut j = i + 1;
+                        while j < bytes.len() && bytes[j].is_ascii_digit() {
+                            num = num * 10 + (bytes[j] - b'0') as usize;
+                            has_digit = true;
+                            j += 1;
+                        }
+                        if has_digit && j < bytes.len() && bytes[j] == b']' {
+                            let end = j + 1;
+                            let prefix_w = nexus_ui::measure(&text[..start]) * scale;
+                            let marker_w = nexus_ui::measure(&text[start..end]) * scale;
+                            results.push((
+                                num,
+                                part_start + prefix_w,
+                                part_start + prefix_w + marker_w + 120,
+                            ));
+                            i = end;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                cursor += nexus_ui::measure(text) * scale;
             }
-            if has_digit && j < bytes.len() && bytes[j] == b']' {
-                let end = j + 1;
-                let prefix_w = nexus_ui::measure(&line_text[..start]);
-                let marker_w = nexus_ui::measure(&line_text[start..end]);
-                results.push((num, line_x + prefix_w, line_x + prefix_w + marker_w + 120));
-                i = end;
-                continue;
+            LinePart::Picture { width, .. } => {
+                cursor += width;
             }
         }
-        i += 1;
     }
     results
 }

@@ -2728,7 +2728,7 @@ unsafe fn system_v_stack(
 /// file, an unreadable one, a machine with no disk. Guessing the other way would
 /// skip setup on a machine that has never had any, which means no account and no
 /// password on something that then carries on as though it were configured.
-fn settings_text() -> Option<alloc::string::String> {
+pub(crate) fn settings_text() -> Option<alloc::string::String> {
     let root = fs::store::root().ok()?;
     let folder = fs::store::open_child(&root, "system").ok()?;
     let file = fs::store::open_child(&folder, "settings.txt").ok()?;

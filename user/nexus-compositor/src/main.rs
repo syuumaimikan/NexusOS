@@ -384,6 +384,12 @@ mod key {
     pub const LANGUAGE: u8 = 7;
     pub const MOVE: u8 = 8;
     pub const SUPER: u8 = 9;
+    /// Not a key: the text face the machine is set to, as a number.
+    ///
+    /// Mirrored here so the kernel can announce a face change the same way it
+    /// announces a language one; until it does, the compositor reads the
+    /// settings file itself and broadcasts the face to every client.
+    pub const FONT: u8 = 10;
     pub const SIZE: usize = 5;
 }
 
@@ -410,6 +416,13 @@ mod desk {
     pub const CLICK: &[u8] = b"clk";
     /// The interface language is now this.
     pub const LANGUAGE: &[u8] = b"lng";
+    /// The text face is now this: `crisp` or `smooth`, as one byte.
+    pub const FONT: &[u8] = b"fnt ";
+    /// The input script is now this: `Direct` (0), `Hiragana` (1), `Katakana` (2).
+    ///
+    /// One value for the whole machine, announced by the compositor whenever it
+    /// changes -- so the strip's indicator and every typing window agree.
+    pub const IME: &[u8] = b"ime ";
     /// Cycle active workspace.
     pub const CYCLE_WORKSPACE: &[u8] = b"wksp";
     /// Go to the desk numbered by the little-endian `u32` that follows.
@@ -577,11 +590,59 @@ static LANGUAGE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::
 /// What [`LANGUAGE`] holds before anything has been announced.
 const NO_LANGUAGE: u32 = u32::MAX;
 
+/// The text face the machine is set to: `crisp` (0) or `smooth` (1).
+///
+/// Remembered so that every client started this boot draws with the same
+/// face, and so that a settings change can be broadcast to all of them.
+static FONT_FACE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
 /// Note what the kernel said the interface language is now.
 fn remember_language(message: &[u8]) {
     if message.len() >= 5 && message[0] == key::LANGUAGE {
         LANGUAGE.store(read_u32(message, 1), core::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Note the font face from a `fnt ` announcement.
+fn remember_font(message: &[u8]) {
+    if message.len() >= 5 && message[0] == key::FONT {
+        FONT_FACE.store(read_u32(message, 1), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Tell a client the interface language, if one has been announced.
+fn tell_language(channel: Handle) {
+    let index = LANGUAGE.load(core::sync::atomic::Ordering::Relaxed);
+    if index == NO_LANGUAGE {
+        return;
+    }
+    let mut forward = [0u8; desk::LANGUAGE.len() + 4];
+    forward[..desk::LANGUAGE.len()].copy_from_slice(desk::LANGUAGE);
+    forward[desk::LANGUAGE.len()..].copy_from_slice(&index.to_le_bytes());
+    nexus_user::send(channel, &forward, &[]).ok();
+}
+
+/// Tell a client the text face, if one has been set.
+fn tell_font(channel: Handle) {
+    let face = FONT_FACE.load(core::sync::atomic::Ordering::Relaxed);
+    let mut forward = [0u8; desk::FONT.len() + 4];
+    forward[..desk::FONT.len()].copy_from_slice(desk::FONT);
+    forward[desk::FONT.len()..].copy_from_slice(&face.to_le_bytes());
+    nexus_user::send(channel, &forward, &[]).ok();
+}
+
+/// The input script the machine is on now: `Direct` (0), `Hiragana` (1),
+/// `Katakana` (2). One value for every window, remembered so that a client
+/// started mid-session draws its prompt and its indicator in the same script.
+static IME_SCRIPT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Tell a client the input script, so its typing and its indicator agree.
+fn tell_ime(channel: Handle) {
+    let script = IME_SCRIPT.load(core::sync::atomic::Ordering::Relaxed);
+    let mut forward = [0u8; desk::IME.len() + 4];
+    forward[..desk::IME.len()].copy_from_slice(desk::IME);
+    forward[desk::IME.len()..].copy_from_slice(&script.to_le_bytes());
+    nexus_user::send(channel, &forward, &[]).ok();
 }
 
 static LAST_SETTINGS_HASH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -591,7 +652,15 @@ static BRIGHTNESS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32
 static NIGHT_SHIFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static KEYBOARD_JP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
-fn poll_compositor_settings() -> bool {
+/// Check whether the settings file changed, and tell every client about it
+/// if something they draw depends on it did.
+///
+/// Returns whether the screen as a whole needs repainting (a colour or
+/// brightness the background reads), whether or not anything was told.
+fn poll_compositor_settings(
+    tiles: &[Option<Tile>; CLIENTS],
+    shell: &Option<Tile>,
+) -> bool {
     let Ok(file) = nexus_user::open(SETTINGS, "settings.txt") else {
         return false;
     };
@@ -650,24 +719,69 @@ fn poll_compositor_settings() -> bool {
         changed = true;
     }
 
-    if let Some(kb) = settings.get("system.keyboard") {
+    if let Some(kb) = settings.get(nexus_config::key::KEYBOARD) {
         let is_jp = kb.starts_with("ja");
         KEYBOARD_JP.store(is_jp, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    if let Some(face) = settings.get(nexus_config::key::FONT_FACE) {
+        let want_smooth = face == "smooth";
+        let want = if want_smooth { 1 } else { 0 };
+        if FONT_FACE.swap(want, core::sync::atomic::Ordering::Relaxed) != want {
+            changed = true;
+            // Broadcast the new face to every client so the whole screen
+            // switches at once instead of half in the old face.
+            let face_bytes = want.to_le_bytes();
+            let mut forward = [0u8; desk::FONT.len() + 4];
+            forward[..desk::FONT.len()].copy_from_slice(desk::FONT);
+            forward[desk::FONT.len()..].copy_from_slice(&face_bytes);
+            for tile in tiles.iter().flatten() {
+                nexus_user::send(tile.channel, &forward, &[]).ok();
+            }
+            if let Some(shell) = shell {
+                nexus_user::send(shell.channel, &forward, &[]).ok();
+            }
+        }
     }
 
     changed
 }
 
-/// Tell a client the interface language, if one has been announced.
-fn tell_language(channel: Handle) {
-    let index = LANGUAGE.load(core::sync::atomic::Ordering::Relaxed);
-    if index == NO_LANGUAGE {
+/// Apply the language the machine was set up with, taken from the persisted
+/// settings, so the compositor and every client it starts draw in the chosen
+/// language from the first frame -- instead of waiting for the kernel's
+/// `lng` announcement, which a client started before it arrives would miss.
+///
+/// Both this program's own lookups (`nexus_i18n::set_locale`) and the index
+/// broadcast to clients (`LANGUAGE`) are set, so a client announced to before
+/// the announcement arrives is not left in en-US.
+fn apply_persisted_language() {
+    let Some(settings) = read_settings() else {
         return;
+    };
+    let Some(tag) = settings.get(nexus_config::key::LANGUAGE) else {
+        return;
+    };
+    if nexus_i18n::set_locale(tag) {
+        LANGUAGE.store(
+            nexus_i18n::current_index() as u32,
+            core::sync::atomic::Ordering::Relaxed,
+        );
     }
-    let mut forward = [0u8; desk::LANGUAGE.len() + 4];
-    forward[..desk::LANGUAGE.len()].copy_from_slice(desk::LANGUAGE);
-    forward[desk::LANGUAGE.len()..].copy_from_slice(&index.to_le_bytes());
-    nexus_user::send(channel, &forward, &[]).ok();
+}
+
+/// Apply the text face the machine was set up with, taken from the persisted
+/// settings, so the compositor and every client it starts draw in the chosen
+/// face from the first frame.
+fn apply_persisted_font() {
+    let Some(settings) = read_settings() else {
+        return;
+    };
+    let Some(face) = settings.get(nexus_config::key::FONT_FACE) else {
+        return;
+    };
+    let want = if face == "smooth" { 1u32 } else { 0u32 };
+    FONT_FACE.store(want, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Which function key ends the session.
@@ -1353,6 +1467,14 @@ extern "C" fn main() -> ! {
         screen.height,
         BACKGROUND,
     );
+
+    // The persisted language, if any, so the strip, the wallpaper and every
+    // client started this boot draw in it from the first frame -- before the
+    // kernel's `lng` announcement could reach them.
+    apply_persisted_language();
+    // The persisted text face, if any, so every client started this boot draws
+    // in it from the first frame.
+    apply_persisted_font();
 
     // A machine nobody has set up gets one window and one program, filling the
     // rectangle this owns. Nothing else is started until it has finished: there
@@ -2577,6 +2699,17 @@ fn start_program(
         failed("compositor: FAILED: could not give a client its surface");
         return None;
     }
+    // Tell the client which interface language is in force, so a translated
+    // program draws in the right language from its first frame instead of
+    // always starting in en-US. A client that does not translate ignores it.
+    tell_language(channel);
+    // Tell the client which text face to draw with, so every window uses the
+    // same face instead of the build default. A client that does not translate
+    // ignores it.
+    tell_font(channel);
+    // Tell the client which input script is in force, so its typing and the
+    // strip's indicator agree from its first frame.
+    tell_ime(channel);
 
     Some(Tile {
         channel,
@@ -2821,7 +2954,7 @@ fn serve(
             pending = pending.union(everything(screen));
         }
 
-        if poll_compositor_settings() {
+        if poll_compositor_settings(&tiles, &shell) {
             pending = pending.union(everything(screen));
         }
 
@@ -3904,6 +4037,37 @@ fn read_shell(
         return Some(Asked::Drew);
     }
 
+    // The desktop clicked the input-script indicator: cycle the machine-wide
+    // script and broadcast it to every client, including the strip itself.
+    if message.starts_with(desk::IME) {
+        let script = IME_SCRIPT
+            .try_update(
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+                |script| Some((script + 1) % 3),
+            )
+            .unwrap();
+        let next = (script + 1) % 3;
+        let mut forward = [0u8; desk::IME.len() + 4];
+        forward[..desk::IME.len()].copy_from_slice(desk::IME);
+        forward[desk::IME.len()..].copy_from_slice(&next.to_le_bytes());
+        for tile in tiles.iter().flatten() {
+            nexus_user::send(tile.channel, &forward, &[]).ok();
+        }
+        nexus_user::send(desktop.channel, &forward, &[]).ok();
+        nexus_user::log(&alloc::format!(
+            "compositor: input script is now {}",
+            match next {
+                0 => "A",
+                1 => "あ",
+                2 => "ア",
+                _ => "?",
+            }
+        ))
+        .ok();
+        return Some(Asked::Nothing);
+    }
+
     if message == desk::OPEN {
         return open_window(screen, set, tiles, focus, order, What::Client);
     }
@@ -4906,17 +5070,74 @@ fn read_key(
         }
     }
     // Not a key: the kernel saying which interface language is now selected.
-    // It goes to the desktop, which draws words, and to nobody else -- a client
-    // drawing a gradient has nothing to do with it, and forwarding it as though
-    // it were a keystroke would put a byte nobody expects into every window.
+    // Every client that draws translated text switches with it, so a language
+    // chosen in settings or with F1 changes the whole screen at once instead of
+    // leaving half of it in the old language.
     if message[0] == key::LANGUAGE {
         remember_language(&message[..key::SIZE]);
+        let index = u32::from_le_bytes([message[1], message[2], message[3], message[4]]);
+        let mut forward = [0u8; desk::LANGUAGE.len() + 4];
+        forward[..desk::LANGUAGE.len()].copy_from_slice(desk::LANGUAGE);
+        forward[desk::LANGUAGE.len()..].copy_from_slice(&index.to_le_bytes());
+        for tile in tiles.iter().flatten() {
+            nexus_user::send(tile.channel, &forward, &[]).ok();
+        }
         if let Some(shell) = shell {
-            let mut forward = [0u8; desk::LANGUAGE.len() + 4];
-            forward[..desk::LANGUAGE.len()].copy_from_slice(desk::LANGUAGE);
-            forward[desk::LANGUAGE.len()..].copy_from_slice(&message[1..5]);
             nexus_user::send(shell.channel, &forward, &[]).ok();
         }
+        return Some(Typed::Nothing);
+    }
+
+    // Not a key: the text face is now this. Every client that draws text
+    // switches with it, so a face chosen in settings changes the whole screen
+    // at once instead of leaving half of it in the old face.
+    if message[0] == key::FONT {
+        remember_font(&message[..key::SIZE]);
+        let face = u32::from_le_bytes([message[1], message[2], message[3], message[4]]);
+        let mut forward = [0u8; desk::FONT.len() + 4];
+        forward[..desk::FONT.len()].copy_from_slice(desk::FONT);
+        forward[desk::FONT.len()..].copy_from_slice(&face.to_le_bytes());
+        for tile in tiles.iter().flatten() {
+            nexus_user::send(tile.channel, &forward, &[]).ok();
+        }
+        if let Some(shell) = shell {
+            nexus_user::send(shell.channel, &forward, &[]).ok();
+        }
+        return Some(Typed::Nothing);
+    }
+
+    // F2 toggles the input script: Direct → Hiragana → Katakana → Direct.
+    // The compositor owns the one machine-wide script: cycling it here means
+    // every typing window and the strip's indicator agree, and no client
+    // cycles its own copy behind the others' backs.
+    if message[0] == key::FUNCTION && read_u32(&message, 1) == 2 {
+        let script = IME_SCRIPT
+            .try_update(
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+                |script| Some((script + 1) % 3),
+            )
+            .unwrap();
+        let next = (script + 1) % 3;
+        let mut forward = [0u8; desk::IME.len() + 4];
+        forward[..desk::IME.len()].copy_from_slice(desk::IME);
+        forward[desk::IME.len()..].copy_from_slice(&next.to_le_bytes());
+        for tile in tiles.iter().flatten() {
+            nexus_user::send(tile.channel, &forward, &[]).ok();
+        }
+        if let Some(shell) = shell {
+            nexus_user::send(shell.channel, &forward, &[]).ok();
+        }
+        nexus_user::log(&alloc::format!(
+            "compositor: input script is now {}",
+            match next {
+                0 => "A",
+                1 => "あ",
+                2 => "ア",
+                _ => "?",
+            }
+        ))
+        .ok();
         return Some(Typed::Nothing);
     }
 

@@ -16,9 +16,9 @@
 
 use alloc::string::String;
 
-use crate::drivers::keyboard::{self, Key};
+use crate::drivers::keyboard::{self, Key, Layout};
 use crate::sync::IrqSpinLock;
-use crate::{i18n, kprintln, sched};
+use crate::{i18n, kprintln, sched, user};
 
 /// Longest line kept, in characters.
 ///
@@ -164,12 +164,11 @@ fn handle(key: Key) {
             announce_language();
         }
         Key::Function(2) => {
-            let locale = i18n::next_locale();
-            kprintln!(
-                "[input] Hankaku/Zenkaku IME toggle: language is now {}",
-                locale.tag
-            );
-            announce_language();
+            // The input script -- Direct, Hiragana, Katakana -- is kept by
+            // whoever is being typed into. The terminal cycles it on this key
+            // and shows it in its prompt. `route` above already handed the key
+            // to whatever is routing, and the kernel does not touch the
+            // interface language here: that is what F1 is for.
         }
         Key::Function(number) => {
             kprintln!("[input] F{number} is not bound to anything yet");
@@ -203,8 +202,34 @@ fn input_thread(_argument: usize) {
     }
 }
 
+/// What the settings file says the keyboard layout is, or the default.
+///
+/// The store is up by the time the input thread starts. A machine with no
+/// settings file yet -- or with no layout recorded -- gets the United States
+/// layout unless its persisted language is Japanese, in which case it gets the
+/// Japanese 106/109 layout: a machine that speaks Japanese types on one.
+fn initial_keyboard_layout() -> Layout {
+    let japanese = |tag: &str| tag.starts_with("ja");
+    let mut layout = Layout::Us;
+    if let Some(text) = user::settings_text() {
+        let settings = nexus_config::Settings::parse(&text);
+        let tag = settings
+            .get(nexus_config::key::KEYBOARD)
+            .or_else(|| settings.get(nexus_config::key::LANGUAGE))
+            .unwrap_or("en-US");
+        if japanese(tag) {
+            layout = Layout::Jis;
+        }
+    }
+    layout
+}
+
 /// Start the input thread.
 pub fn start_thread() {
+    // The keyboard layout is read before anything can type, so that the very
+    // first keystroke is decoded with the layout the machine was given.
+    keyboard::set_layout(initial_keyboard_layout());
+
     match sched::spawn(
         "input",
         // Interactive: someone is waiting on every key this thread handles.

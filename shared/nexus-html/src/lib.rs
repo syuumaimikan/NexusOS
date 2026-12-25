@@ -50,7 +50,7 @@ pub const MAX_RUN: usize = 8 * 1024;
 /// How deeply lists may nest before the indent stops growing.
 pub const MAX_DEPTH: usize = 6;
 
-/// How a run of text is drawn.
+/// How a run of text is drawn, and how much room it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Style {
     pub bold: bool,
@@ -60,6 +60,21 @@ pub struct Style {
     pub underline: bool,
     pub color: Option<u32>,
     pub bg_color: Option<u32>,
+    /// How the box is laid out: `block` takes its own line, `inline` flows
+    /// alongside its neighbours.
+    pub display: Option<Display>,
+    /// A width in pixels, when the author set one.
+    pub width: Option<u32>,
+    /// A height in pixels, when the author set one.
+    pub height: Option<u32>,
+}
+
+/// Whether a box takes its own line or flows inline with its neighbours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Display {
+    #[default]
+    Block,
+    Inline,
 }
 
 /// One run of text, with how it is drawn and where it leads.
@@ -99,6 +114,9 @@ pub enum Block {
     },
     /// An input field.
     Input { placeholder: String, value: String },
+    /// A picture: where to fetch it from, the words that stand for it until
+    /// the picture arrives (or if it never does), and how the author sized it.
+    Image { src: String, alt: String, style: Style },
 }
 
 impl Block {
@@ -108,7 +126,8 @@ impl Block {
         match self {
             Self::Heading(_, spans) | Self::Paragraph(spans) => spans,
             Self::Item { spans, .. } | Self::Quote(_, spans) => spans,
-            Self::Preformatted(_) | Self::Rule | Self::Button { .. } | Self::Input { .. } => &[],
+            Self::Preformatted(_) | Self::Rule | Self::Button { .. } | Self::Input { .. }
+            | Self::Image { .. } => &[],
         }
     }
 
@@ -126,6 +145,7 @@ impl Block {
                     value.clone()
                 }
             }
+            Self::Image { alt, .. } => alt.clone(),
             other => other
                 .spans()
                 .iter()
@@ -500,7 +520,13 @@ struct Builder {
     spans: Vec<Span>,
     /// How that block should come out.
     kind: Pending,
+    /// The running style: inline `style=` attributes and matching stylesheet
+    /// rules are merged in here, scoped by the style stack.
     style: Style,
+    /// Styles saved when entering an element, restored when it closes.
+    style_stack: Vec<Style>,
+    /// Stylesheet rules parsed from `<style>` blocks, each with its selector.
+    stylesheets: Vec<(String, Style)>,
     /// The stack of links, so that nesting closes in order.
     links: Vec<String>,
     /// The stack of lists, each with whether it is numbered and its count.
@@ -526,6 +552,8 @@ impl Builder {
             spans: Vec::new(),
             kind: Pending::Paragraph,
             style: Style::default(),
+            style_stack: Vec::new(),
+            stylesheets: Vec::new(),
             links: Vec::new(),
             lists: Vec::new(),
             quote: 0,
@@ -704,7 +732,7 @@ pub fn parse(html: &str) -> Document {
                 }
             } else if tag.name == "style" {
                 if let Ok(style_str) = core::str::from_utf8(raw_content) {
-                    parse_stylesheet(style_str, &mut builder.style);
+                    parse_stylesheet(style_str, &mut builder.stylesheets);
                 }
             }
             at = if close >= bytes.len() {
@@ -775,17 +803,71 @@ fn collapse(text: &str) -> String {
     out
 }
 
+/// Whether a tag never has a closing tag or content, so scoping its style
+/// would push a stack entry that is never popped.
+fn is_void(name: &str) -> bool {
+    matches!(name, "br" | "hr" | "img" | "input")
+}
+
+/// Merge a stylesheet rule's declarations into `style`, overwriting only the
+/// fields the rule actually sets. `Option` fields copy when `Some`; bool
+/// fields copy only when `true`, so an unset rule field never resets one.
+fn apply_rule_style(style: &mut Style, rule: &Style) {
+    if let Some(c) = rule.color {
+        style.color = Some(c);
+    }
+    if let Some(b) = rule.bg_color {
+        style.bg_color = Some(b);
+    }
+    if rule.bold {
+        style.bold = true;
+    }
+    if rule.italic {
+        style.italic = true;
+    }
+    if rule.fixed {
+        style.fixed = true;
+    }
+    if rule.underline {
+        style.underline = true;
+    }
+    if let Some(d) = rule.display {
+        style.display = Some(d);
+    }
+    if let Some(w) = rule.width {
+        style.width = Some(w);
+    }
+    if let Some(h) = rule.height {
+        style.height = Some(h);
+    }
+}
+
 /// Act on one tag.
 fn apply(builder: &mut Builder, tag: &Tag) {
     let name = tag.name.as_str();
 
-    if let Some(style_attr) = tag.attribute("style") {
-        if !tag.closing {
+    if is_void(name) {
+        // Void elements have no closing tag: apply inline style directly
+        // without scoping, matching existing inline-style behaviour.
+        if let Some(style_attr) = tag.attribute("style") {
             parse_css_style(style_attr, &mut builder.style);
-        } else {
-            builder.style.color = None;
-            builder.style.bg_color = None;
-            builder.style.underline = false;
+        }
+    } else if tag.closing {
+        // Restore the style that was in force before this element opened.
+        if !builder.style_stack.is_empty() {
+            builder.style = builder.style_stack.pop().unwrap();
+        }
+    } else {
+        // Save the enclosing style, then apply matching stylesheet rules
+        // before the inline attribute (the attribute always wins).
+        builder.style_stack.push(builder.style);
+        for (selector, rule) in &builder.stylesheets {
+            if selector == name {
+                apply_rule_style(&mut builder.style, rule);
+            }
+        }
+        if let Some(style_attr) = tag.attribute("style") {
+            parse_css_style(style_attr, &mut builder.style);
         }
     }
 
@@ -863,11 +945,22 @@ fn apply(builder: &mut Builder, tag: &Tag) {
             }
         }
         "img" => {
-            // No pictures, but the words that stand in for one. A page whose
-            // navigation is images would otherwise have no navigation at all.
-            if let Some(alt) = tag.attribute("alt") {
-                if !alt.trim().is_empty() {
-                    builder.text(alt);
+            builder.flush();
+            if !tag.closing {
+                let src = tag.attribute("src").unwrap_or("").to_string();
+                let alt = tag.attribute("alt").unwrap_or("").to_string();
+                if src.trim().is_empty() {
+                    // No source: nothing to fetch. The alt text still stands in,
+                    // as before there were pictures at all.
+                    if !alt.trim().is_empty() {
+                        builder.text(&alt);
+                    }
+                } else {
+                    builder.document.blocks.push(Block::Image {
+                        src,
+                        alt,
+                        style: builder.style,
+                    });
                 }
             }
         }
@@ -971,16 +1064,33 @@ pub fn parse_css_style(style_attr: &str, style: &mut Style) {
                 "font-style" => style.italic = val == "italic" || val == "oblique",
                 "text-decoration" => style.underline = val.contains("underline"),
                 "font-family" => style.fixed = val.contains("mono") || val.contains("courier"),
+                "width" => style.width = parse_length(&val),
+                "height" => style.height = parse_length(&val),
+                "display" => {
+                    style.display = if val == "inline" {
+                        Some(Display::Inline)
+                    } else {
+                        Some(Display::Block)
+                    };
+                }
                 _ => {}
             }
         }
     }
 }
 
-pub fn parse_stylesheet(css: &str, style: &mut Style) {
+/// A length in pixels, parsed from a value such as `200px` or `200`.
+fn parse_length(val: &str) -> Option<u32> {
+    let digits = val.strip_suffix("px").unwrap_or(val);
+    digits.trim().parse::<u32>().ok()
+}
+
+pub fn parse_stylesheet(css: &str, stylesheets: &mut Vec<(String, Style)>) {
     for block in css.split('}') {
-        if let Some((_selector, rules)) = block.split_once('{') {
-            parse_css_style(rules, style);
+        if let Some((selector, rules)) = block.split_once('{') {
+            let mut style = Style::default();
+            parse_css_style(rules, &mut style);
+            stylesheets.push((selector.trim().to_string(), style));
         }
     }
 }
@@ -995,6 +1105,16 @@ pub fn execute_simple_js(document: &mut Document, script: &str) {
             if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
                 let msg = arg.trim_matches(|c| c == '"' || c == '\'');
                 document.script_output.push(alloc::format!("JS: {msg}"));
+            }
+        } else if let Some(inner) = line.strip_prefix("console.error(") {
+            if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
+                let msg = arg.trim_matches(|c| c == '"' || c == '\'');
+                document.script_output.push(alloc::format!("JS ERROR: {msg}"));
+            }
+        } else if let Some(inner) = line.strip_prefix("console.warn(") {
+            if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
+                let msg = arg.trim_matches(|c| c == '"' || c == '\'');
+                document.script_output.push(alloc::format!("JS WARN: {msg}"));
             }
         } else if let Some(inner) = line.strip_prefix("alert(") {
             if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
@@ -1012,6 +1132,15 @@ pub fn execute_simple_js(document: &mut Document, script: &str) {
                 let val = arg.trim_matches(|c| c == '"' || c == '\'');
                 document.blocks.push(Block::Paragraph(alloc::vec![Span {
                     text: val.to_string(),
+                    style: Style::default(),
+                    link: None,
+                }]));
+            }
+        } else if let Some(inner) = line.strip_prefix("document.writeln(") {
+            if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
+                let val = arg.trim_matches(|c| c == '"' || c == '\'');
+                document.blocks.push(Block::Paragraph(alloc::vec![Span {
+                    text: alloc::format!("{val}\n"),
                     style: Style::default(),
                     link: None,
                 }]));
@@ -1261,6 +1390,28 @@ mod tests {
     }
 
     #[test]
+    fn stylesheet_selectors_scope_to_matching_tags() {
+        // `h1 { color: red }` colours only h1 elements; the following `p`
+        // keeps the default style, and nothing leaks past `</h1>`.
+        let document = parse(
+            "<style>h1 { color: red }</style>\
+             <h1>heading</h1>\
+             <p>paragraph</p>",
+        );
+        assert!(document.blocks[0].spans().iter().any(|s| s.text == "heading" && s.style.color.is_some()));
+        assert!(!document.blocks[1].spans().iter().any(|s| s.text == "paragraph" && s.style.color.is_some()));
+    }
+
+    #[test]
+    fn inline_style_attribute_overrides_stylesheet() {
+        let document = parse(
+            "<style>p { color: red }</style>\
+             <p style=\"color: blue\">blue paragraph</p>",
+        );
+        assert!(document.blocks[0].spans().iter().any(|s| s.text == "blue paragraph" && s.style.color == Some(0x3b82f6)));
+    }
+
+    #[test]
     fn comments_are_skipped_and_an_unclosed_one_takes_the_rest() {
         assert_eq!(
             texts(&parse("<p>a</p><!-- hidden --><p>b</p>")),
@@ -1305,6 +1456,27 @@ mod tests {
     }
 
     #[test]
+    fn js_reports_errors_warnings_and_writeln() {
+        let html = "<html><body>\
+            <script>console.error(\"something broke\");</script>\
+            <script>console.warn(\"maybe be careful\");</script>\
+            <script>document.writeln(\"added line\");</script>\
+        </body></html>";
+        let doc = parse(html);
+        assert_eq!(
+            doc.script_output,
+            vec![
+                "JS ERROR: something broke",
+                "JS WARN: maybe be careful"
+            ]
+        );
+        assert!(doc
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Paragraph(spans) if spans.iter().any(|s| s.text == "added line\n"))));
+    }
+
+    #[test]
     fn a_less_than_in_running_text_is_text() {
         let document = parse("<p>a < b and c &lt; d</p>");
         assert_eq!(texts(&document), vec!["a < b and c < d"]);
@@ -1342,8 +1514,62 @@ mod tests {
 
     #[test]
     fn an_image_shows_the_words_that_stand_in_for_it() {
+        // A picture is its own block, like a rule: what follows starts a new
+        // paragraph, because this engine has no inline layout.
         let document = parse(r#"<p><img src="x.png" alt="a diagram"> follows</p>"#);
-        assert_eq!(texts(&document), vec!["a diagram follows"]);
+        assert_eq!(texts(&document), vec!["a diagram", "follows"]);
+        assert_eq!(
+            document.blocks[0],
+            Block::Image {
+                src: String::from("x.png"),
+                alt: String::from("a diagram"),
+                style: Style::default()
+            }
+        );
+    }
+
+    #[test]
+    fn an_image_without_a_source_loses_nothing_its_alt_had() {
+        let document = parse(r#"<img alt="logo">"#);
+        assert_eq!(texts(&document), vec!["logo"]);
+    }
+
+    #[test]
+    fn an_image_keeps_its_source_so_the_browser_can_fetch_it() {
+        let document = parse(r#"<img src="/icons/flag.png" alt="the flag of somewhere">"#);
+        assert_eq!(
+            document.blocks,
+            vec![Block::Image {
+                src: String::from("/icons/flag.png"),
+                alt: String::from("the flag of somewhere"),
+                style: Style::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn an_image_picks_up_css_width_height_and_display() {
+        let document = parse(r#"<img src="x.png" alt="a diagram" style="width: 200px; height: 100px; display: inline">"#);
+        assert_eq!(
+            document.blocks[0],
+            Block::Image {
+                src: String::from("x.png"),
+                alt: String::from("a diagram"),
+                style: Style {
+                    width: Some(200),
+                    height: Some(100),
+                    display: Some(Display::Inline),
+                    ..Style::default()
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn a_bare_number_is_a_length_without_px() {
+        assert_eq!(parse_length("250"), Some(250));
+        assert_eq!(parse_length("250px"), Some(250));
+        assert_eq!(parse_length("abc"), None);
     }
 
     #[test]

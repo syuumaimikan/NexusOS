@@ -80,15 +80,9 @@ mod key {
     pub const ENTER: u8 = 3;
     pub const ESCAPE: u8 = 4;
     pub const TAB: u8 = 5;
-    pub const FUNCTION: u8 = 6;
     pub const LANGUAGE: u8 = 7;
     pub const MOVE: u8 = 8;
 
-    /// The function key that changes what typing produces.
-    ///
-    /// F2, because F1 is the kernel's own language switch and a key that two
-    /// things listen to is a key that does two things nobody asked for.
-    pub const SCRIPT: u32 = 2;
     pub const SIZE: usize = 5;
 
     pub const UP: u32 = 0;
@@ -481,6 +475,53 @@ impl Terminal {
                 nexus_user::log("term: accepted decoration close").ok();
                 break;
             }
+
+            // The compositor announcing the interface language: switch at once
+            // so the terminal redraws in the language that is in force.
+            if bytes.len() >= 7 && bytes.starts_with(b"lng") {
+                let index = read_u32(bytes, 3) as usize;
+                if let Some(locale) = nexus_i18n::LOCALES.get(index) {
+                    nexus_i18n::set_locale(locale.tag);
+                    nexus_user::log(&format!("term: interface language is now {}", locale.tag)).ok();
+                }
+                stale = true;
+                continue;
+            }
+
+            // The compositor announcing the text face: switch at once so the
+            // terminal redraws in the face that is in force.
+            if bytes.len() >= 8 && bytes.starts_with(b"fnt ") {
+                let face = read_u32(bytes, 4);
+                self.style = if face == 1 {
+                    (nexus_ui::font::Face::Smooth, true)
+                } else {
+                    (nexus_ui::font::Face::Crisp, true)
+                };
+                nexus_user::log(&format!("term: text face is now {:?}", self.style.0.name())).ok();
+                stale = true;
+                continue;
+            }
+
+            // The compositor announcing the input script: switch at once so
+            // typing and the strip's indicator agree. Whatever was half-typed
+            // goes into the line rather than being thrown away.
+            if bytes.len() >= 8 && bytes.starts_with(b"ime ") {
+                let script = read_u32(bytes, 4);
+                let left = self.ime.set_script(match script {
+                    1 => nexus_ime::Script::Hiragana,
+                    2 => nexus_ime::Script::Katakana,
+                    _ => nexus_ime::Script::Direct,
+                });
+                self.insert(&left);
+                nexus_user::log(&format!(
+                    "term: input script is now {}",
+                    self.ime.script().name()
+                ))
+                .ok();
+                stale = true;
+                continue;
+            }
+
             if received.bytes >= key::SIZE && self.key(bytes) {
                 stale = true;
             }
@@ -549,27 +590,6 @@ impl Terminal {
                 if let Some(locale) = nexus_i18n::LOCALES.get(value as usize) {
                     nexus_i18n::set_locale(locale.tag);
                 }
-                true
-            }
-            key::FUNCTION if value == key::SCRIPT => {
-                // Whatever was half-typed goes into the line rather than being
-                // thrown away: the letters were typed, and a mode change that
-                // ate them would be a mode change that loses work.
-                let left = self.ime.cycle();
-                self.insert(&left);
-                let said =
-                    nexus_i18n::format("term.script", &[("script", &self.ime.script().name())]);
-                self.note(&said);
-                // Said on the log as well as in the window. What the window
-                // shows is for the person typing; this is the only way anything
-                // outside the machine can tell that the key arrived and did
-                // something -- and "did the keyboard reach the program" is
-                // exactly the question a test about typing has to answer.
-                nexus_user::log(&format!(
-                    "term: typing now makes {}",
-                    self.ime.script().name()
-                ))
-                .ok();
                 true
             }
             key::CHARACTER => {
