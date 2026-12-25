@@ -670,6 +670,29 @@ fn tell_language(channel: Handle) {
     nexus_user::send(channel, &forward, &[]).ok();
 }
 
+/// Apply the language the machine was set up with, taken from the persisted
+/// settings, so the compositor and every client it starts draw in the chosen
+/// language from the first frame -- instead of waiting for the kernel's
+/// `lng` announcement, which a client started before it arrives would miss.
+///
+/// Both this program's own lookups (`nexus_i18n::set_locale`) and the index
+/// broadcast to clients (`LANGUAGE`) are set, so a client announced to before
+/// the announcement arrives is not left in en-US.
+fn apply_persisted_language() {
+    let Some(settings) = read_settings() else {
+        return;
+    };
+    let Some(tag) = settings.get(nexus_config::key::LANGUAGE) else {
+        return;
+    };
+    if nexus_i18n::set_locale(tag) {
+        LANGUAGE.store(
+            nexus_i18n::current_index() as u32,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
 /// Which function key ends the session.
 ///
 /// F10, because F1 is already the language. There is no modifier here to hang
@@ -1353,6 +1376,11 @@ extern "C" fn main() -> ! {
         screen.height,
         BACKGROUND,
     );
+
+    // The persisted language, if any, so the strip, the wallpaper and every
+    // client started this boot draw in it from the first frame -- before the
+    // kernel's `lng` announcement could reach them.
+    apply_persisted_language();
 
     // A machine nobody has set up gets one window and one program, filling the
     // rectangle this owns. Nothing else is started until it has finished: there
