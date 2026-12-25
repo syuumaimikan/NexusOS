@@ -384,6 +384,12 @@ mod key {
     pub const LANGUAGE: u8 = 7;
     pub const MOVE: u8 = 8;
     pub const SUPER: u8 = 9;
+    /// Not a key: the text face the machine is set to, as a number.
+    ///
+    /// Mirrored here so the kernel can announce a face change the same way it
+    /// announces a language one; until it does, the compositor reads the
+    /// settings file itself and broadcasts the face to every client.
+    pub const FONT: u8 = 10;
     pub const SIZE: usize = 5;
 }
 
@@ -410,6 +416,8 @@ mod desk {
     pub const CLICK: &[u8] = b"clk";
     /// The interface language is now this.
     pub const LANGUAGE: &[u8] = b"lng";
+    /// The text face is now this: `crisp` or `smooth`, as one byte.
+    pub const FONT: &[u8] = b"fnt ";
     /// Cycle active workspace.
     pub const CYCLE_WORKSPACE: &[u8] = b"wksp";
     /// Go to the desk numbered by the little-endian `u32` that follows.
@@ -577,11 +585,45 @@ static LANGUAGE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::
 /// What [`LANGUAGE`] holds before anything has been announced.
 const NO_LANGUAGE: u32 = u32::MAX;
 
+/// The text face the machine is set to: `crisp` (0) or `smooth` (1).
+///
+/// Remembered so that every client started this boot draws with the same
+/// face, and so that a settings change can be broadcast to all of them.
+static FONT_FACE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
 /// Note what the kernel said the interface language is now.
 fn remember_language(message: &[u8]) {
     if message.len() >= 5 && message[0] == key::LANGUAGE {
         LANGUAGE.store(read_u32(message, 1), core::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Note the font face from a `fnt ` announcement.
+fn remember_font(message: &[u8]) {
+    if message.len() >= 5 && message[0] == key::FONT {
+        FONT_FACE.store(read_u32(message, 1), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Tell a client the interface language, if one has been announced.
+fn tell_language(channel: Handle) {
+    let index = LANGUAGE.load(core::sync::atomic::Ordering::Relaxed);
+    if index == NO_LANGUAGE {
+        return;
+    }
+    let mut forward = [0u8; desk::LANGUAGE.len() + 4];
+    forward[..desk::LANGUAGE.len()].copy_from_slice(desk::LANGUAGE);
+    forward[desk::LANGUAGE.len()..].copy_from_slice(&index.to_le_bytes());
+    nexus_user::send(channel, &forward, &[]).ok();
+}
+
+/// Tell a client the text face, if one has been set.
+fn tell_font(channel: Handle) {
+    let face = FONT_FACE.load(core::sync::atomic::Ordering::Relaxed);
+    let mut forward = [0u8; desk::FONT.len() + 4];
+    forward[..desk::FONT.len()].copy_from_slice(desk::FONT);
+    forward[desk::FONT.len()..].copy_from_slice(&face.to_le_bytes());
+    nexus_user::send(channel, &forward, &[]).ok();
 }
 
 static LAST_SETTINGS_HASH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -591,7 +633,15 @@ static BRIGHTNESS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32
 static NIGHT_SHIFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static KEYBOARD_JP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
-fn poll_compositor_settings() -> bool {
+/// Check whether the settings file changed, and tell every client about it
+/// if something they draw depends on it did.
+///
+/// Returns whether the screen as a whole needs repainting (a colour or
+/// brightness the background reads), whether or not anything was told.
+fn poll_compositor_settings(
+    tiles: &[Option<Tile>; CLIENTS],
+    shell: &Option<Tile>,
+) -> bool {
     let Ok(file) = nexus_user::open(SETTINGS, "settings.txt") else {
         return false;
     };
@@ -655,19 +705,27 @@ fn poll_compositor_settings() -> bool {
         KEYBOARD_JP.store(is_jp, core::sync::atomic::Ordering::Relaxed);
     }
 
-    changed
-}
-
-/// Tell a client the interface language, if one has been announced.
-fn tell_language(channel: Handle) {
-    let index = LANGUAGE.load(core::sync::atomic::Ordering::Relaxed);
-    if index == NO_LANGUAGE {
-        return;
+    if let Some(face) = settings.get(nexus_config::key::FONT_FACE) {
+        let want_smooth = face == "smooth";
+        let want = if want_smooth { 1 } else { 0 };
+        if FONT_FACE.swap(want, core::sync::atomic::Ordering::Relaxed) != want {
+            changed = true;
+            // Broadcast the new face to every client so the whole screen
+            // switches at once instead of half in the old face.
+            let face_bytes = want.to_le_bytes();
+            let mut forward = [0u8; desk::FONT.len() + 4];
+            forward[..desk::FONT.len()].copy_from_slice(desk::FONT);
+            forward[desk::FONT.len()..].copy_from_slice(&face_bytes);
+            for tile in tiles.iter().flatten() {
+                nexus_user::send(tile.channel, &forward, &[]).ok();
+            }
+            if let Some(shell) = shell {
+                nexus_user::send(shell.channel, &forward, &[]).ok();
+            }
+        }
     }
-    let mut forward = [0u8; desk::LANGUAGE.len() + 4];
-    forward[..desk::LANGUAGE.len()].copy_from_slice(desk::LANGUAGE);
-    forward[desk::LANGUAGE.len()..].copy_from_slice(&index.to_le_bytes());
-    nexus_user::send(channel, &forward, &[]).ok();
+
+    changed
 }
 
 /// Apply the language the machine was set up with, taken from the persisted
@@ -691,6 +749,20 @@ fn apply_persisted_language() {
             core::sync::atomic::Ordering::Relaxed,
         );
     }
+}
+
+/// Apply the text face the machine was set up with, taken from the persisted
+/// settings, so the compositor and every client it starts draw in the chosen
+/// face from the first frame.
+fn apply_persisted_font() {
+    let Some(settings) = read_settings() else {
+        return;
+    };
+    let Some(face) = settings.get(nexus_config::key::FONT_FACE) else {
+        return;
+    };
+    let want = if face == "smooth" { 1u32 } else { 0u32 };
+    FONT_FACE.store(want, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Which function key ends the session.
@@ -1381,6 +1453,9 @@ extern "C" fn main() -> ! {
     // client started this boot draw in it from the first frame -- before the
     // kernel's `lng` announcement could reach them.
     apply_persisted_language();
+    // The persisted text face, if any, so every client started this boot draws
+    // in it from the first frame.
+    apply_persisted_font();
 
     // A machine nobody has set up gets one window and one program, filling the
     // rectangle this owns. Nothing else is started until it has finished: there
@@ -2609,6 +2684,10 @@ fn start_program(
     // program draws in the right language from its first frame instead of
     // always starting in en-US. A client that does not translate ignores it.
     tell_language(channel);
+    // Tell the client which text face to draw with, so every window uses the
+    // same face instead of the build default. A client that does not translate
+    // ignores it.
+    tell_font(channel);
 
     Some(Tile {
         channel,
@@ -2853,7 +2932,7 @@ fn serve(
             pending = pending.union(everything(screen));
         }
 
-        if poll_compositor_settings() {
+        if poll_compositor_settings(&tiles, &shell) {
             pending = pending.union(everything(screen));
         }
 
@@ -4947,6 +5026,24 @@ fn read_key(
         let mut forward = [0u8; desk::LANGUAGE.len() + 4];
         forward[..desk::LANGUAGE.len()].copy_from_slice(desk::LANGUAGE);
         forward[desk::LANGUAGE.len()..].copy_from_slice(&index.to_le_bytes());
+        for tile in tiles.iter().flatten() {
+            nexus_user::send(tile.channel, &forward, &[]).ok();
+        }
+        if let Some(shell) = shell {
+            nexus_user::send(shell.channel, &forward, &[]).ok();
+        }
+        return Some(Typed::Nothing);
+    }
+
+    // Not a key: the text face is now this. Every client that draws text
+    // switches with it, so a face chosen in settings changes the whole screen
+    // at once instead of leaving half of it in the old face.
+    if message[0] == key::FONT {
+        remember_font(&message[..key::SIZE]);
+        let face = u32::from_le_bytes([message[1], message[2], message[3], message[4]]);
+        let mut forward = [0u8; desk::FONT.len() + 4];
+        forward[..desk::FONT.len()].copy_from_slice(desk::FONT);
+        forward[desk::FONT.len()..].copy_from_slice(&face.to_le_bytes());
         for tile in tiles.iter().flatten() {
             nexus_user::send(tile.channel, &forward, &[]).ok();
         }

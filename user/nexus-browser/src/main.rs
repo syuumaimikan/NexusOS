@@ -147,7 +147,8 @@ mod key {
     /// A function key, by its number: `FUNCTION` with value 2 is F2.
     pub const FUNCTION: u8 = 6;
     pub const LANGUAGE: u8 = 7;
-    pub const MOVE: u8 = 8;
+    pub const FONT: u8 = 8;
+    pub const MOVE: u8 = 9;
     pub const SIZE: usize = 5;
 
     /// Which way a movement key goes, in the order the kernel numbers them.
@@ -242,6 +243,9 @@ struct Browser {
     fetch_kind: FetchKind,
     /// What to say along the bottom.
     status: String,
+    /// The text face the compositor last announced: applied to the canvas each
+    /// frame so the browser draws in the face the machine is set to.
+    text_style: (nexus_ui::font::Face, bool),
 
     /// The folder this window may save into, if it was lent one.
     ///
@@ -614,6 +618,7 @@ impl Browser {
             fetch: None,
             fetch_kind: FetchKind::Page,
             status: nexus_i18n::text("browse.ready").to_string(),
+            text_style: (nexus_ui::font::Face::Smooth, true),
             scroll: 0,
             laid_out: 0,
             images: Vec::new(),
@@ -722,6 +727,20 @@ impl Browser {
                     nexus_i18n::set_locale(locale.tag);
                     nexus_user::log(&format!("browse: interface language is now {}", locale.tag)).ok();
                 }
+                stale = true;
+                continue;
+            }
+
+            // The compositor announcing the text face: switch at once so the
+            // page and its chrome redraw in the face that is in force.
+            if bytes.len() >= 8 && bytes.starts_with(b"fnt ") {
+                let face = read_u32(bytes, 4);
+                self.text_style = if face == 1 {
+                    (nexus_ui::font::Face::Smooth, true)
+                } else {
+                    (nexus_ui::font::Face::Crisp, true)
+                };
+                nexus_user::log("browse: text face changed").ok();
                 stale = true;
                 continue;
             }
@@ -1124,6 +1143,15 @@ impl Browser {
             return true;
         }
 
+        if kind == key::FONT {
+            self.text_style = if value == 1 {
+                (nexus_ui::font::Face::Smooth, true)
+            } else {
+                (nexus_ui::font::Face::Crisp, true)
+            };
+            return true;
+        }
+
         if kind == key::TAB {
             self.editing = !self.editing;
             self.picking.clear();
@@ -1483,6 +1511,7 @@ impl Browser {
         // `width * height * 4` bytes -- checked when it was taken and again
         // after every replacement.
         let mut canvas = unsafe { Canvas::packed(SURFACE_AT, self.width, self.height) };
+        canvas.set_text_style(self.text_style.0, self.text_style.1);
 
         let ground = Colour::rgb(0x0A, 0x0F, 0x18);
         let ink = Colour::rgb(0xDC, 0xE4, 0xF0);

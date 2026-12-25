@@ -50,7 +50,7 @@ use alloc::string::{String, ToString as _};
 use core::panic::PanicInfo;
 
 use nexus_config::{key, Settings};
-use nexus_look::Look;
+use nexus_look::{Font, Look};
 use nexus_time::Zone;
 use nexus_ui::{Canvas, Colour, Rect};
 use nexus_user::Handle;
@@ -105,6 +105,8 @@ mod wire {
     pub const CLICK: &[u8] = b"clk";
     /// The interface language is now this.
     pub const LANGUAGE: &[u8] = b"lng";
+    /// The text face is now this: `crisp` (0) or `smooth` (1), four bytes.
+    pub const FONT_FACE: &[u8] = b"fnt ";
 
     /// This program has drawn.
     pub const DAMAGED: &[u8] = b"damaged";
@@ -198,6 +200,12 @@ struct Desktop {
     /// minute tick as the clock -- because somebody changing the accent expects
     /// the strip to follow the windows, and the windows follow it already.
     look: Look,
+    /// The face text is drawn in, and whether its edges are soft.
+    ///
+    /// What the settings said at startup, until the compositor announces
+    /// another -- then the strip redraws in the face the machine is set to,
+    /// not the one that happened to be saved when it started.
+    text_style: (nexus_ui::font::Face, bool),
     /// The directory the settings and the update record live in, if this
     /// program was given one.
     settings: Option<Handle>,
@@ -582,6 +590,17 @@ extern "C" fn main() -> ! {
         nexus_i18n::set_locale(tag);
     }
 
+    // The defaults only when there is genuinely nothing to read, which on
+    // a machine nobody has configured is the truth.
+    let look = read_look(settings).unwrap_or_default();
+    let text_style = (
+        match look.font {
+            Font::Smooth => nexus_ui::font::Face::Smooth,
+            Font::Crisp => nexus_ui::font::Face::Crisp,
+        },
+        look.smooth,
+    );
+
     let mut desktop = Desktop {
         slots: (read_u32(&buffer, 8) as usize).min(MAX_WINDOWS),
         windows: [state::GONE; MAX_WINDOWS],
@@ -589,9 +608,7 @@ extern "C" fn main() -> ! {
         height: read_u32(&buffer, 4),
         owner,
         zone,
-        // The defaults only when there is genuinely nothing to read, which on
-        // a machine nobody has configured is the truth.
-        look: read_look(settings).unwrap_or_default(),
+        look,
         settings,
         stopping: None,
         pending: 0,
@@ -602,6 +619,7 @@ extern "C" fn main() -> ! {
         occupied: 0,
         date: String::new(),
         volume,
+        text_style,
     };
     let surface = handles[0];
 
@@ -893,6 +911,20 @@ fn run(desktop: &mut Desktop) {
             continue;
         }
 
+        // The compositor announcing the text face: switch at once so the
+        // strip redraws in the face the machine is set to.
+        if message.starts_with(wire::FONT_FACE) && message.len() >= 8 {
+            let face = read_u32(message, 4);
+            desktop.text_style = if face == 1 {
+                (nexus_ui::font::Face::Smooth, true)
+            } else {
+                (nexus_ui::font::Face::Crisp, true)
+            };
+            nexus_user::log("shell: text face changed").ok();
+            stale = true;
+            continue;
+        }
+
         if message.starts_with(wire::CLICK) && message.len() >= 11 {
             let x = read_u32(message, 3);
             let y = read_u32(message, 7);
@@ -1110,7 +1142,7 @@ fn clicked(desktop: &mut Desktop, x: u32, y: u32) -> Option<bool> {
 fn draw(desktop: &Desktop) {
     let mut canvas = unsafe { Canvas::packed(SURFACE_AT, desktop.width, desktop.height) };
     canvas.set_layer(true);
-    canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
+    canvas.set_text_style(desktop.text_style.0, desktop.text_style.1);
     // Zero is transparent only for the desktop overlay. All app surfaces
     // retain their original opaque pixel format.
     canvas.fill(canvas.bounds(), Colour(0));

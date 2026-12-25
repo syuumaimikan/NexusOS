@@ -494,6 +494,20 @@ impl Terminal {
                 continue;
             }
 
+            // The compositor announcing the text face: switch at once so the
+            // terminal redraws in the face that is in force.
+            if bytes.len() >= 8 && bytes.starts_with(b"fnt ") {
+                let face = read_u32(bytes, 4);
+                self.style = if face == 1 {
+                    (nexus_ui::font::Face::Smooth, true)
+                } else {
+                    (nexus_ui::font::Face::Crisp, true)
+                };
+                nexus_user::log(&format!("term: text face is now {:?}", self.style.0.name())).ok();
+                stale = true;
+                continue;
+            }
+
             if received.bytes >= key::SIZE && self.key(bytes) {
                 stale = true;
             }

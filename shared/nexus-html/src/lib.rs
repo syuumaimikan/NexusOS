@@ -520,7 +520,13 @@ struct Builder {
     spans: Vec<Span>,
     /// How that block should come out.
     kind: Pending,
+    /// The running style: inline `style=` attributes and matching stylesheet
+    /// rules are merged in here, scoped by the style stack.
     style: Style,
+    /// Styles saved when entering an element, restored when it closes.
+    style_stack: Vec<Style>,
+    /// Stylesheet rules parsed from `<style>` blocks, each with its selector.
+    stylesheets: Vec<(String, Style)>,
     /// The stack of links, so that nesting closes in order.
     links: Vec<String>,
     /// The stack of lists, each with whether it is numbered and its count.
@@ -546,6 +552,8 @@ impl Builder {
             spans: Vec::new(),
             kind: Pending::Paragraph,
             style: Style::default(),
+            style_stack: Vec::new(),
+            stylesheets: Vec::new(),
             links: Vec::new(),
             lists: Vec::new(),
             quote: 0,
@@ -724,7 +732,7 @@ pub fn parse(html: &str) -> Document {
                 }
             } else if tag.name == "style" {
                 if let Ok(style_str) = core::str::from_utf8(raw_content) {
-                    parse_stylesheet(style_str, &mut builder.style);
+                    parse_stylesheet(style_str, &mut builder.stylesheets);
                 }
             }
             at = if close >= bytes.len() {
@@ -795,17 +803,71 @@ fn collapse(text: &str) -> String {
     out
 }
 
+/// Whether a tag never has a closing tag or content, so scoping its style
+/// would push a stack entry that is never popped.
+fn is_void(name: &str) -> bool {
+    matches!(name, "br" | "hr" | "img" | "input")
+}
+
+/// Merge a stylesheet rule's declarations into `style`, overwriting only the
+/// fields the rule actually sets. `Option` fields copy when `Some`; bool
+/// fields copy only when `true`, so an unset rule field never resets one.
+fn apply_rule_style(style: &mut Style, rule: &Style) {
+    if let Some(c) = rule.color {
+        style.color = Some(c);
+    }
+    if let Some(b) = rule.bg_color {
+        style.bg_color = Some(b);
+    }
+    if rule.bold {
+        style.bold = true;
+    }
+    if rule.italic {
+        style.italic = true;
+    }
+    if rule.fixed {
+        style.fixed = true;
+    }
+    if rule.underline {
+        style.underline = true;
+    }
+    if let Some(d) = rule.display {
+        style.display = Some(d);
+    }
+    if let Some(w) = rule.width {
+        style.width = Some(w);
+    }
+    if let Some(h) = rule.height {
+        style.height = Some(h);
+    }
+}
+
 /// Act on one tag.
 fn apply(builder: &mut Builder, tag: &Tag) {
     let name = tag.name.as_str();
 
-    if let Some(style_attr) = tag.attribute("style") {
-        if !tag.closing {
+    if is_void(name) {
+        // Void elements have no closing tag: apply inline style directly
+        // without scoping, matching existing inline-style behaviour.
+        if let Some(style_attr) = tag.attribute("style") {
             parse_css_style(style_attr, &mut builder.style);
-        } else {
-            builder.style.color = None;
-            builder.style.bg_color = None;
-            builder.style.underline = false;
+        }
+    } else if tag.closing {
+        // Restore the style that was in force before this element opened.
+        if !builder.style_stack.is_empty() {
+            builder.style = builder.style_stack.pop().unwrap();
+        }
+    } else {
+        // Save the enclosing style, then apply matching stylesheet rules
+        // before the inline attribute (the attribute always wins).
+        builder.style_stack.push(builder.style);
+        for (selector, rule) in &builder.stylesheets {
+            if selector == name {
+                apply_rule_style(&mut builder.style, rule);
+            }
+        }
+        if let Some(style_attr) = tag.attribute("style") {
+            parse_css_style(style_attr, &mut builder.style);
         }
     }
 
@@ -1023,10 +1085,12 @@ fn parse_length(val: &str) -> Option<u32> {
     digits.trim().parse::<u32>().ok()
 }
 
-pub fn parse_stylesheet(css: &str, style: &mut Style) {
+pub fn parse_stylesheet(css: &str, stylesheets: &mut Vec<(String, Style)>) {
     for block in css.split('}') {
-        if let Some((_selector, rules)) = block.split_once('{') {
-            parse_css_style(rules, style);
+        if let Some((selector, rules)) = block.split_once('{') {
+            let mut style = Style::default();
+            parse_css_style(rules, &mut style);
+            stylesheets.push((selector.trim().to_string(), style));
         }
     }
 }
@@ -1323,6 +1387,28 @@ mod tests {
     fn a_style_block_is_not_shown() {
         let document = parse("<style>p { color: red }</style><p>text</p>");
         assert_eq!(texts(&document), vec!["text"]);
+    }
+
+    #[test]
+    fn stylesheet_selectors_scope_to_matching_tags() {
+        // `h1 { color: red }` colours only h1 elements; the following `p`
+        // keeps the default style, and nothing leaks past `</h1>`.
+        let document = parse(
+            "<style>h1 { color: red }</style>\
+             <h1>heading</h1>\
+             <p>paragraph</p>",
+        );
+        assert!(document.blocks[0].spans().iter().any(|s| s.text == "heading" && s.style.color.is_some()));
+        assert!(!document.blocks[1].spans().iter().any(|s| s.text == "paragraph" && s.style.color.is_some()));
+    }
+
+    #[test]
+    fn inline_style_attribute_overrides_stylesheet() {
+        let document = parse(
+            "<style>p { color: red }</style>\
+             <p style=\"color: blue\">blue paragraph</p>",
+        );
+        assert!(document.blocks[0].spans().iter().any(|s| s.text == "blue paragraph" && s.style.color == Some(0x3b82f6)));
     }
 
     #[test]
