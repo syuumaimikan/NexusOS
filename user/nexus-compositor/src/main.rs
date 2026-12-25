@@ -2577,6 +2577,10 @@ fn start_program(
         failed("compositor: FAILED: could not give a client its surface");
         return None;
     }
+    // Tell the client which interface language is in force, so a translated
+    // program draws in the right language from its first frame instead of
+    // always starting in en-US. A client that does not translate ignores it.
+    tell_language(channel);
 
     Some(Tile {
         channel,
@@ -4906,15 +4910,19 @@ fn read_key(
         }
     }
     // Not a key: the kernel saying which interface language is now selected.
-    // It goes to the desktop, which draws words, and to nobody else -- a client
-    // drawing a gradient has nothing to do with it, and forwarding it as though
-    // it were a keystroke would put a byte nobody expects into every window.
+    // Every client that draws translated text switches with it, so a language
+    // chosen in settings or with F1 changes the whole screen at once instead of
+    // leaving half of it in the old language.
     if message[0] == key::LANGUAGE {
         remember_language(&message[..key::SIZE]);
+        let index = u32::from_le_bytes([message[1], message[2], message[3], message[4]]);
+        let mut forward = [0u8; desk::LANGUAGE.len() + 4];
+        forward[..desk::LANGUAGE.len()].copy_from_slice(desk::LANGUAGE);
+        forward[desk::LANGUAGE.len()..].copy_from_slice(&index.to_le_bytes());
+        for tile in tiles.iter().flatten() {
+            nexus_user::send(tile.channel, &forward, &[]).ok();
+        }
         if let Some(shell) = shell {
-            let mut forward = [0u8; desk::LANGUAGE.len() + 4];
-            forward[..desk::LANGUAGE.len()].copy_from_slice(desk::LANGUAGE);
-            forward[desk::LANGUAGE.len()..].copy_from_slice(&message[1..5]);
             nexus_user::send(shell.channel, &forward, &[]).ok();
         }
         return Some(Typed::Nothing);

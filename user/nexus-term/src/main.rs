@@ -481,6 +481,19 @@ impl Terminal {
                 nexus_user::log("term: accepted decoration close").ok();
                 break;
             }
+
+            // The compositor announcing the interface language: switch at once
+            // so the terminal redraws in the language that is in force.
+            if bytes.len() >= 7 && bytes.starts_with(b"lng") {
+                let index = read_u32(bytes, 3) as usize;
+                if let Some(locale) = nexus_i18n::LOCALES.get(index) {
+                    nexus_i18n::set_locale(locale.tag);
+                    nexus_user::log(&format!("term: interface language is now {}", locale.tag)).ok();
+                }
+                stale = true;
+                continue;
+            }
+
             if received.bytes >= key::SIZE && self.key(bytes) {
                 stale = true;
             }
