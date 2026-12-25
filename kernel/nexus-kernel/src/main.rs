@@ -368,6 +368,17 @@ fn kernel_main(boot_info: &BootInfo) -> ! {
     display::progress(1, BOOT_STEPS);
 
     self_test();
+    // The store is now mounted, so the persisted settings are readable. Apply
+    // the interface language the machine was set up with so the kernel panel
+    // boots in the chosen language instead of the build-default en-US.
+    if let Some(text) = user::settings_text() {
+        let settings = nexus_config::Settings::parse(&text);
+        if let Some(tag) = settings.get(nexus_config::key::LANGUAGE) {
+            if tag != DEFAULT_LANGUAGE && i18n::set_locale(tag) {
+                kprintln!("[i18n] persisted language {} is now in force", tag);
+            }
+        }
+    }
     fs::cache::reset_statistics();
     publish_hardware_inventory(&devices);
     display::progress(2, BOOT_STEPS);
