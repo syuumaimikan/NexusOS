@@ -93,7 +93,7 @@ function Publish-PosixRuntime {
         }
         $SteamEntries = @(
             @('steam', 'steam32.lx', '/usr/lib/steam/ubuntu12_32/steam'),
-            @('bootstrap.tar.xz', 'steamboot.lx', '/usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz'),
+            @('bootstrap.tar.xz', 'stmboot.lx', '/usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz'),
             @('steam.sh', 'steamsh.txt', '/usr/lib/steam/steam.sh'),
             @('crashhandler.so', 'smcrash.lx', '/usr/lib/steam/ubuntu12_32/crashhandler.so'),
             @('libgcc_s.so.1', 'smgcc.lx', '/usr/lib/steam/ubuntu12_32/steam-runtime/lib/i386-linux-gnu/libgcc_s.so.1'),
