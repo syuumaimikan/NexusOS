@@ -319,6 +319,12 @@ impl Settings {
             Err(why) => (String::new(), Some(why)),
         };
         let values = nexus_config::Settings::parse(&text);
+        // The language the machine was last told to speak is the language this
+        // window speaks from its first frame. Opening settings in Japanese and
+        // seeing English is exactly the complaint this fixes.
+        if let Some(tag) = values.get(key::LANGUAGE) {
+            nexus_i18n::set_locale(tag);
+        }
         let look = nexus_look::Look::parse(&text);
 
         let styles: Vec<String> = nexus_look::Style::ALL
@@ -1043,6 +1049,11 @@ impl Settings {
         let next = ((at as isize + by).rem_euclid(count)) as usize;
         let (key, value) = (row.key, row.choices[next].clone());
         self.save(key, &value);
+        if key == nexus_config::key::LANGUAGE {
+            // Changing the language changes this window at once, not the next
+            // time it is opened.
+            nexus_i18n::set_locale(&value);
+        }
         true
     }
 }
