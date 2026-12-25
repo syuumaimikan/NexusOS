@@ -99,6 +99,9 @@ pub enum Block {
     },
     /// An input field.
     Input { placeholder: String, value: String },
+    /// A picture: where to fetch it from, and the words that stand for it
+    /// until the picture arrives (or if it never does).
+    Image { src: String, alt: String },
 }
 
 impl Block {
@@ -108,7 +111,8 @@ impl Block {
         match self {
             Self::Heading(_, spans) | Self::Paragraph(spans) => spans,
             Self::Item { spans, .. } | Self::Quote(_, spans) => spans,
-            Self::Preformatted(_) | Self::Rule | Self::Button { .. } | Self::Input { .. } => &[],
+            Self::Preformatted(_) | Self::Rule | Self::Button { .. } | Self::Input { .. }
+            | Self::Image { .. } => &[],
         }
     }
 
@@ -126,6 +130,7 @@ impl Block {
                     value.clone()
                 }
             }
+            Self::Image { alt, .. } => alt.clone(),
             other => other
                 .spans()
                 .iter()
@@ -863,11 +868,18 @@ fn apply(builder: &mut Builder, tag: &Tag) {
             }
         }
         "img" => {
-            // No pictures, but the words that stand in for one. A page whose
-            // navigation is images would otherwise have no navigation at all.
-            if let Some(alt) = tag.attribute("alt") {
-                if !alt.trim().is_empty() {
-                    builder.text(alt);
+            builder.flush();
+            if !tag.closing {
+                let src = tag.attribute("src").unwrap_or("").to_string();
+                let alt = tag.attribute("alt").unwrap_or("").to_string();
+                if src.trim().is_empty() {
+                    // No source: nothing to fetch. The alt text still stands in,
+                    // as before there were pictures at all.
+                    if !alt.trim().is_empty() {
+                        builder.text(&alt);
+                    }
+                } else {
+                    builder.document.blocks.push(Block::Image { src, alt });
                 }
             }
         }
@@ -1342,8 +1354,35 @@ mod tests {
 
     #[test]
     fn an_image_shows_the_words_that_stand_in_for_it() {
+        // A picture is its own block, like a rule: what follows starts a new
+        // paragraph, because this engine has no inline layout.
         let document = parse(r#"<p><img src="x.png" alt="a diagram"> follows</p>"#);
-        assert_eq!(texts(&document), vec!["a diagram follows"]);
+        assert_eq!(texts(&document), vec!["a diagram", "follows"]);
+        assert_eq!(
+            document.blocks[0],
+            Block::Image {
+                src: String::from("x.png"),
+                alt: String::from("a diagram")
+            }
+        );
+    }
+
+    #[test]
+    fn an_image_without_a_source_loses_nothing_its_alt_had() {
+        let document = parse(r#"<img alt="logo">"#);
+        assert_eq!(texts(&document), vec!["logo"]);
+    }
+
+    #[test]
+    fn an_image_keeps_its_source_so_the_browser_can_fetch_it() {
+        let document = parse(r#"<img src="/icons/flag.png" alt="the flag of somewhere">"#);
+        assert_eq!(
+            document.blocks,
+            vec![Block::Image {
+                src: String::from("/icons/flag.png"),
+                alt: String::from("the flag of somewhere")
+            }]
+        );
     }
 
     #[test]
