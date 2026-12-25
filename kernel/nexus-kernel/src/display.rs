@@ -324,7 +324,7 @@ fn paint_glow_node(fb: &mut Framebuffer, centre_x: u32, centre_y: u32, radius: u
             if alpha < 24 {
                 continue;
             }
-            let x = centre_x + dx;
+            let x = centre_x + dx as i32;
             if x < 0 || x >= width as i32 {
                 continue;
             }
