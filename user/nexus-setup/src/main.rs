@@ -423,6 +423,7 @@ fn save(answers: &Answers, directory: Handle) -> Result<(), String> {
     let mut settings = Settings::new();
     settings.set(key::CONFIGURED, "yes");
     settings.set(key::LANGUAGE, nexus_i18n::LOCALES[answers.language].tag);
+    settings.set(key::KEYBOARD, nexus_i18n::LOCALES[answers.language].tag);
     settings.set(key::TIMEZONE, nexus_time::ZONES[answers.zone].name);
     settings.set(key::USER_NAME, &answers.name);
     settings.set(key::VERSION, env!("CARGO_PKG_VERSION"));

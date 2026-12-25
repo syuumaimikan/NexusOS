@@ -650,7 +650,7 @@ fn poll_compositor_settings() -> bool {
         changed = true;
     }
 
-    if let Some(kb) = settings.get("system.keyboard") {
+    if let Some(kb) = settings.get(nexus_config::key::KEYBOARD) {
         let is_jp = kb.starts_with("ja");
         KEYBOARD_JP.store(is_jp, core::sync::atomic::Ordering::Relaxed);
     }
