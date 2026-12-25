@@ -146,6 +146,10 @@ struct Answers {
     complaint: Option<String>,
     /// What the kernel says the network is doing.
     network: Vec<String>,
+    /// Whether the machine uses DHCP or is offline. Defaults to dhcp; flipping
+    /// it off is the one network choice a first-run wizard can make without
+    /// knowing any SSIDs or passwords.
+    network_dhcp: bool,
     /// Set once the answers are on the disk.
     saved: bool,
 }
@@ -206,6 +210,7 @@ extern "C" fn main() -> ! {
         confirmation: String::new(),
         complaint: None,
         network: read_network(directory),
+        network_dhcp: true,
         saved: false,
     };
 
@@ -325,6 +330,10 @@ fn typed(answers: &mut Answers, message: &[u8], directory: Handle) -> bool {
                     answers.zone = (answers.zone + 1) % nexus_time::ZONES.len();
                     true
                 }
+                Page::Network => {
+                    answers.network_dhcp = !answers.network_dhcp;
+                    true
+                }
                 _ => false,
             }
         }
@@ -395,7 +404,13 @@ fn forward(answers: &mut Answers, directory: Handle) -> bool {
                 return true;
             }
         }
-        Page::Done => return false,
+        Page::Done => {
+            // The answers are already on the disk (saved on the Network page).
+            // Finishing means telling the loop to show this page one last time
+            // and stop, rather than waiting out the 4096-iteration bound.
+            answers.saved = true;
+            return true;
+        }
         _ => {}
     }
 
@@ -424,6 +439,7 @@ fn save(answers: &Answers, directory: Handle) -> Result<(), String> {
     settings.set(key::CONFIGURED, "yes");
     settings.set(key::LANGUAGE, nexus_i18n::LOCALES[answers.language].tag);
     settings.set(key::KEYBOARD, nexus_i18n::LOCALES[answers.language].tag);
+    settings.set(key::NETWORK, if answers.network_dhcp { "dhcp" } else { "off" });
     settings.set(key::TIMEZONE, nexus_time::ZONES[answers.zone].name);
     settings.set(key::USER_NAME, &answers.name);
     settings.set(key::VERSION, env!("CARGO_PKG_VERSION"));
@@ -644,19 +660,26 @@ fn page_text(answers: &Answers) -> (String, Vec<String>) {
             alloc::vec![masked(&answers.confirmation)],
         ),
         Page::Network => {
-            let lines: Vec<String> = if answers.network.is_empty() {
-                alloc::vec![nexus_i18n::text("setup.network_none").to_string()]
+            let mode = if answers.network_dhcp {
+                nexus_i18n::text("setup.network_dhcp")
             } else {
-                answers
-                    .network
-                    .iter()
-                    .filter_map(|line| line.split_once('='))
-                    .map(|(name, value)| {
-                        format!("{}: {}", name.trim().replace("network.", ""), value.trim())
-                    })
-                    .collect()
+                nexus_i18n::text("setup.network_off")
             };
-            (nexus_i18n::text("setup.network").to_string(), lines)
+            let mut lines: Vec<String> = alloc::vec![format!("{}: {}", nexus_i18n::text("setup.network"), mode)];
+            if answers.network.is_empty() {
+                lines.push(nexus_i18n::text("setup.network_none").to_string());
+            } else {
+                lines.extend(
+                    answers
+                        .network
+                        .iter()
+                        .filter_map(|line| line.split_once('='))
+                        .map(|(name, value)| {
+                            format!("{}: {}", name.trim().replace("network.", ""), value.trim())
+                        }),
+                );
+            }
+            (String::new(), lines)
         }
         Page::Done => (
             nexus_i18n::text("setup.done").to_string(),
@@ -694,7 +717,9 @@ fn masked(password: &str) -> String {
 /// Which keys do something on this page.
 fn keys_for(page: Page) -> String {
     match page {
-        Page::Language | Page::Timezone => nexus_i18n::text("setup.keys_choose").to_string(),
+        Page::Language | Page::Timezone | Page::Network => {
+            nexus_i18n::text("setup.keys_choose").to_string()
+        }
         Page::Done => nexus_i18n::text("setup.keys_done").to_string(),
         _ => nexus_i18n::text("setup.keys_type").to_string(),
     }
