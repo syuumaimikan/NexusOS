@@ -173,26 +173,33 @@ const PAD: u32 = 8;
 /// by number anyway.
 const MAX_NUMBERED: usize = 99;
 
-/// One line, ready to be drawn.
-///
-/// There is no link on it, deliberately. A line can hold several links and
-/// half of another, so a line-wide "this is a link" would be a lie on most of
-/// them; what marks a link is the `[7]` in front of it, which is in the text
-/// and therefore wraps with it.
+/// One piece of a line: a run of text, or a picture flowing alongside it.
+enum LinePart {
+    /// A run of text, drawn at `scale`, underlined when `underline`.
+    Text {
+        text: String,
+        scale: u32,
+        colour: Colour,
+        underline: bool,
+    },
+    /// A decoded picture, index into `Browser::images`, drawn at its box size.
+    Picture {
+        index: usize,
+        width: u32,
+        height: u32,
+    },
+}
+
+/// One line of the page. Several inline parts sit side by side; a block-level
+/// block starts a new line. There is no link on a line, deliberately -- what
+/// marks a link is the `[7]` in front of it, which is in the text and wraps
+/// with it.
 struct Line {
-    text: String,
+    parts: Vec<LinePart>,
     x: u32,
-    scale: u32,
-    colour: Colour,
     bg_colour: Option<Colour>,
-    underline: bool,
-    /// How tall this line is on screen: one text line for text, the picture's
-    /// display height for a picture.
+    /// The tallest part, so the next line starts below it.
     height: u32,
-    /// A picture to draw here, index into `self.images`, or none.
-    picture: Option<usize>,
-    /// The display width of the picture, when `picture` is some.
-    picture_w: u32,
 }
 
 /// Everything the window knows.
@@ -1433,7 +1440,7 @@ impl Browser {
             let lines = self.lay_out(area_w);
             let line_idx = self.scroll + line_offset as usize;
             if let Some(line) = lines.get(line_idx) {
-                let links_found = find_links_in_line(&line.text, PAD + line.x);
+                let links_found = find_links_in_line(&line.parts, PAD + line.x + 4);
                 if !links_found.is_empty() {
                     let mut best_target = links_found[0].0;
                     let mut min_dist = u32::MAX;
@@ -1593,45 +1600,71 @@ impl Browser {
         let rows = (area.height / nexus_ui::LINE_HEIGHT) as usize;
         let mut y = area.y;
         for line in lines.iter().skip(self.scroll).take(rows) {
-            let colour = line.colour;
             let x = area.x + line.x;
-            if let Some(index) = line.picture {
-                if let Some(picture) = self
-                    .images
-                    .get(index)
-                    .and_then(|image| image.picture.as_ref())
-                {
-                    self.draw_picture(&mut canvas, x + 4, y, line.picture_w, line.height, picture);
-                } else if !line.text.is_empty() {
-                    // The picture failed or has not arrived yet: its words instead.
-                    canvas.text(x + 4, y, &line.text, dim);
-                }
-                y += line.height;
-                if y + line.height > area.y + area.height {
-                    break;
-                }
-                continue;
-            }
-            if let Some(bg) = line.bg_colour {
-                let text_w = nexus_ui::measure(&line.text) * line.scale;
-                let text_h = nexus_ui::LINE_HEIGHT * line.scale;
-                canvas.fill_rounded(Rect::new(x, y, text_w + 12, text_h), 4, bg);
-            }
-            if line.scale > 1 {
-                canvas.text_scaled(x + 4, y, &line.text, colour, line.scale);
-                y += line.height;
-            } else {
-                canvas.text(x + 4, y, &line.text, colour);
-                if line.underline {
-                    let w = nexus_ui::measure(&line.text);
-                    canvas.fill(
-                        Rect::new(x + 4, y + line.height - 2, w, 1),
+            let mut cx = x;
+            let mut line_height = line.height;
+            for part in &line.parts {
+                match part {
+                    LinePart::Text {
+                        text,
+                        scale,
                         colour,
-                    );
+                        underline,
+                    } => {
+                        let text_x = cx;
+                        let text_w = nexus_ui::measure(text) * scale;
+                        if let Some(bg) = line.bg_colour {
+                            let text_h = nexus_ui::LINE_HEIGHT * scale;
+                            canvas.fill_rounded(
+                                Rect::new(text_x, y, text_w + 12, text_h),
+                                4,
+                                bg,
+                            );
+                        }
+                        if *scale > 1 {
+                            canvas.text_scaled(cx + 4, y, text, *colour, *scale);
+                        } else {
+                            canvas.text(cx + 4, y, text, *colour);
+                            if *underline {
+                                canvas.fill(
+                                    Rect::new(
+                                        cx + 4,
+                                        y + line_height - 2,
+                                        text_w,
+                                        1,
+                                    ),
+                                    *colour,
+                                );
+                            }
+                        }
+                        cx += text_w;
+                    }
+                    LinePart::Picture {
+                        index,
+                        width,
+                        height,
+                    } => {
+                        if let Some(picture) = self
+                            .images
+                            .get(*index)
+                            .and_then(|image| image.picture.as_ref())
+                        {
+                            self.draw_picture(&mut canvas, cx + 4, y, *width, *height, picture);
+                        } else {
+                            // The picture failed or has not arrived yet: draw a
+                            // placeholder box the size it would have been.
+                            canvas.fill(
+                                Rect::new(cx + 4, y, *width, *height),
+                                dim,
+                            );
+                        }
+                        cx += *width;
+                        line_height = line_height.max(*height);
+                    }
                 }
-                y += line.height;
             }
-            if y + line.height > area.y + area.height {
+            y += line_height;
+            if y + line_height > area.y + area.height {
                 break;
             }
         }
@@ -1725,17 +1758,15 @@ impl Browser {
         for block in &self.document.blocks {
             match block {
                 Block::Rule => {
-                    lines.push(Line {
-                        text: "─".repeat((width / 8).clamp(8, 80) as usize),
-                        x: 0,
-                        scale: 1,
-                        colour: dim,
-                        bg_colour: None,
-                        underline: false,
-                        height: nexus_ui::LINE_HEIGHT,
-                        picture: None,
-                        picture_w: 0,
-                    });
+                    lines.push(text_line(
+                        "─".repeat((width / 8).clamp(8, 80) as usize),
+                        0,
+                        1,
+                        dim,
+                        None,
+                        false,
+                        nexus_ui::LINE_HEIGHT,
+                    ));
                 }
                 Block::Button {
                     text,
@@ -1747,17 +1778,15 @@ impl Browser {
                     let bg = bg_color
                         .map(Colour)
                         .unwrap_or(Colour::rgb(0x25, 0x63, 0xeb));
-                    lines.push(Line {
-                        text: format!(" [ {text} ] "),
-                        x: 8,
-                        scale: 1,
-                        colour: btn_col,
-                        bg_colour: Some(bg),
-                        underline: false,
-                        height: nexus_ui::LINE_HEIGHT,
-                        picture: None,
-                        picture_w: 0,
-                    });
+                    lines.push(text_line(
+                        format!(" [ {text} ] "),
+                        8,
+                        1,
+                        btn_col,
+                        Some(bg),
+                        false,
+                        nexus_ui::LINE_HEIGHT,
+                    ));
                     lines.push(blank());
                 }
                 Block::Input { placeholder, value } => {
@@ -1770,32 +1799,28 @@ impl Browser {
                     } else {
                         value.as_str()
                     };
-                    lines.push(Line {
-                        text: format!(" 🔲 {display_val} "),
-                        x: 8,
-                        scale: 1,
-                        colour: Colour::rgb(0x94, 0xa3, 0xb8),
-                        bg_colour: Some(Colour::rgb(0x16, 0x20, 0x32)),
-                        underline: false,
-                        height: nexus_ui::LINE_HEIGHT,
-                        picture: None,
-                        picture_w: 0,
-                    });
+                    lines.push(text_line(
+                        format!(" 🔲 {display_val} "),
+                        8,
+                        1,
+                        Colour::rgb(0x94, 0xa3, 0xb8),
+                        Some(Colour::rgb(0x16, 0x20, 0x32)),
+                        false,
+                        nexus_ui::LINE_HEIGHT,
+                    ));
                     lines.push(blank());
                 }
                 Block::Preformatted(text) => {
                     for row in text.split('\n') {
-                        lines.push(Line {
-                            text: row.to_string(),
-                            x: 16,
-                            scale: 1,
-                            colour: dim.blend(ink, 160),
-                            bg_colour: None,
-                            underline: false,
-                            height: nexus_ui::LINE_HEIGHT,
-                            picture: None,
-                            picture_w: 0,
-                        });
+                        lines.push(text_line(
+                            row.to_string(),
+                            16,
+                            1,
+                            dim.blend(ink, 160),
+                            None,
+                            false,
+                            nexus_ui::LINE_HEIGHT,
+                        ));
                     }
                     lines.push(blank());
                 }
@@ -1810,17 +1835,15 @@ impl Browser {
                         }
                     }
                     for piece in nexus_ui::wrap(&text, width / scale) {
-                        lines.push(Line {
-                            text: piece.to_string(),
-                            x: 0,
+                        lines.push(text_line(
+                            piece.to_string(),
+                            0,
                             scale,
-                            colour: col,
-                            bg_colour: None,
-                            underline: false,
-                            height: nexus_ui::LINE_HEIGHT * scale,
-                            picture: None,
-                            picture_w: 0,
-                        });
+                            col,
+                            None,
+                            false,
+                            nexus_ui::LINE_HEIGHT * scale,
+                        ));
                     }
                     lines.push(blank());
                 }
@@ -1835,34 +1858,30 @@ impl Browser {
                         .iter()
                         .enumerate()
                     {
-                        lines.push(Line {
-                            text: (*piece).to_string(),
-                            x: if index == 0 { indent } else { indent + 16 },
-                            scale: 1,
-                            colour: ink,
-                            bg_colour: None,
-                            underline: false,
-                            height: nexus_ui::LINE_HEIGHT,
-                            picture: None,
-                            picture_w: 0,
-                        });
+                        lines.push(text_line(
+                            (*piece).to_string(),
+                            if index == 0 { indent } else { indent + 16 },
+                            1,
+                            ink,
+                            None,
+                            false,
+                            nexus_ui::LINE_HEIGHT,
+                        ));
                     }
                 }
                 Block::Quote(depth, spans) => {
                     let indent = 16 + (*depth as u32).min(4) * 16;
                     let text = self.number(spans, &mut link_number);
                     for piece in nexus_ui::wrap(&text, width.saturating_sub(indent)) {
-                        lines.push(Line {
-                            text: format!("│ {piece}"),
-                            x: indent,
-                            scale: 1,
-                            colour: dim.blend(ink, 120),
-                            bg_colour: None,
-                            underline: false,
-                            height: nexus_ui::LINE_HEIGHT,
-                            picture: None,
-                            picture_w: 0,
-                        });
+                        lines.push(text_line(
+                            format!("│ {piece}"),
+                            indent,
+                            1,
+                            dim.blend(ink, 120),
+                            None,
+                            false,
+                            nexus_ui::LINE_HEIGHT,
+                        ));
                     }
                     lines.push(blank());
                 }
@@ -1883,21 +1902,19 @@ impl Browser {
                         ul = span.style.underline;
                     }
                     for piece in nexus_ui::wrap(&text, width) {
-                        lines.push(Line {
-                            text: piece.to_string(),
-                            x: 0,
-                            scale: 1,
-                            colour: col,
-                            bg_colour: bg,
-                            underline: ul,
-                            height: nexus_ui::LINE_HEIGHT,
-                            picture: None,
-                            picture_w: 0,
-                        });
+                        lines.push(text_line(
+                            piece.to_string(),
+                            0,
+                            1,
+                            col,
+                            bg,
+                            ul,
+                            nexus_ui::LINE_HEIGHT,
+                        ));
                     }
                     lines.push(blank());
                 }
-                Block::Image { src, alt } => {
+                Block::Image { src, alt, style } => {
                     let index = self.images.iter().position(|image| image.src == *src);
                     let Some(index) = index else {
                         // Not fetched yet, or it failed: the alt text stands in.
@@ -1906,78 +1923,64 @@ impl Browser {
                         } else {
                             alt.clone()
                         };
-                        lines.push(Line {
+                        lines.push(text_line(
                             text,
-                            x: 0,
-                            scale: 1,
-                            colour: dim,
-                            bg_colour: None,
-                            underline: false,
-                            height: nexus_ui::LINE_HEIGHT,
-                            picture: None,
-                            picture_w: 0,
-                        });
+                            0,
+                            1,
+                            dim,
+                            None,
+                            false,
+                            nexus_ui::LINE_HEIGHT,
+                        ));
                         lines.push(blank());
                         continue;
                     };
                     let picture = &self.images[index];
-                    let (display_w, display_h) = match picture.picture.as_ref() {
-                        Some(p) => {
-                            // Fit the width, keep the aspect, cap the height.
-                            let max_w = width;
+                    let (display_w, display_h) = match (&picture.picture, style) {
+                        (Some(p), style) => {
+                            // The author's box, if given, otherwise fit to the
+                            // line width while keeping the aspect ratio.
+                            let max_w = style.width.unwrap_or(width);
+                            let max_h = style.height.unwrap_or(width);
                             let mut w = p.width.min(max_w);
                             let mut h = p.height * w / p.width.max(1);
                             if h == 0 {
                                 h = 1;
                             }
-                            if h > max_w {
-                                h = max_w;
+                            if h > max_h {
+                                h = max_h;
                                 w = p.width * h / p.height.max(1);
                             }
                             (w.max(1), h.max(1))
                         }
-                        None => (width, nexus_ui::LINE_HEIGHT),
+                        _ => (width, nexus_ui::LINE_HEIGHT),
                     };
-                    lines.push(Line {
-                        text: alt.clone(),
-                        x: 0,
-                        scale: 1,
-                        colour: ink,
-                        bg_colour: None,
-                        underline: false,
-                        height: display_h,
-                        picture: Some(index),
-                        picture_w: display_w,
-                    });
+                    lines.push(picture_line(index, display_w, display_h));
                     lines.push(blank());
                 }
             }
         }
         if !self.document.script_output.is_empty() {
             lines.push(blank());
-            lines.push(Line {
-                text: "─── JavaScript Console & Script Output ───".to_string(),
-                x: 0,
-                scale: 1,
-                colour: Colour::rgb(0x38, 0xbd, 0xf8),
-                bg_colour: None,
-                underline: false,
-                height: nexus_ui::LINE_HEIGHT,
-                picture: None,
-                picture_w: 0,
-            });
+            lines.push(text_line(
+                "─── JavaScript Console & Script Output ───".to_string(),
+                0,
+                1,
+                Colour::rgb(0x38, 0xbd, 0xf8),
+                None,
+                false,
+                nexus_ui::LINE_HEIGHT,
+            ));
             for log in &self.document.script_output {
-                lines.push(Line {
-                    text: log.clone(),
-                    x: 8,
-                    scale: 1,
-                    colour: Colour::rgb(0xa5, 0xb4, 0xfc),
-                    bg_colour: Some(Colour::rgb(0x1e, 0x1b, 0x4b)),
-                    underline: false,
-                    height: nexus_ui::LINE_HEIGHT,
-                    picture: None,
-                    picture_w: 0,
-                });
+                lines.push(text_line(
+                    log.clone(),
+                    8,
+                    1,
+                    Colour::rgb(0xa5, 0xb4, 0xfc),
+                    Some(Colour::rgb(0x1e, 0x1b, 0x4b)),
+                    false,
+                    nexus_ui::LINE_HEIGHT,
+                ));
             }
         }
         lines
@@ -2014,15 +2017,47 @@ impl Browser {
 /// An empty line, which is how blocks are kept apart.
 fn blank() -> Line {
     Line {
-        text: String::new(),
+        parts: Vec::new(),
         x: 0,
-        scale: 1,
-        colour: Colour::rgb(0, 0, 0),
         bg_colour: None,
-        underline: false,
         height: nexus_ui::LINE_HEIGHT,
-        picture: None,
-        picture_w: 0,
+    }
+}
+
+/// One line holding a single run of text.
+fn text_line(
+    text: String,
+    x: u32,
+    scale: u32,
+    colour: Colour,
+    bg_colour: Option<Colour>,
+    underline: bool,
+    height: u32,
+) -> Line {
+    Line {
+        parts: alloc::vec![LinePart::Text {
+            text,
+            scale,
+            colour,
+            underline,
+        }],
+        x,
+        bg_colour,
+        height,
+    }
+}
+
+/// One line holding a single picture.
+fn picture_line(index: usize, width: u32, height: u32) -> Line {
+    Line {
+        parts: alloc::vec![LinePart::Picture {
+            index,
+            width,
+            height,
+        }],
+        x: 0,
+        bg_colour: None,
+        height,
     }
 }
 
@@ -2049,32 +2084,53 @@ fn trim_to_width(text: &str, width: u32) -> &str {
     &text[start..]
 }
 
-/// Locate link index markers like `[1]` in a rendered line.
-fn find_links_in_line(line_text: &str, line_x: u32) -> Vec<(usize, u32, u32)> {
+/// Locate link index markers like `[1]` in a rendered line, walking each part
+/// so that link markers sit at the screen coordinates they are drawn at.
+fn find_links_in_line(parts: &[LinePart], origin_x: u32) -> Vec<(usize, u32, u32)> {
     let mut results = Vec::new();
-    let bytes = line_text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            let start = i;
-            let mut num = 0usize;
-            let mut has_digit = false;
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                num = num * 10 + (bytes[j] - b'0') as usize;
-                has_digit = true;
-                j += 1;
+    let mut cursor = origin_x;
+    for part in parts {
+        match part {
+            LinePart::Text {
+                text,
+                scale,
+                ..
+            } => {
+                let bytes = text.as_bytes();
+                let mut i = 0;
+                let part_start = cursor;
+                while i < bytes.len() {
+                    if bytes[i] == b'[' {
+                        let start = i;
+                        let mut num = 0usize;
+                        let mut has_digit = false;
+                        let mut j = i + 1;
+                        while j < bytes.len() && bytes[j].is_ascii_digit() {
+                            num = num * 10 + (bytes[j] - b'0') as usize;
+                            has_digit = true;
+                            j += 1;
+                        }
+                        if has_digit && j < bytes.len() && bytes[j] == b']' {
+                            let end = j + 1;
+                            let prefix_w = nexus_ui::measure(&text[..start]) * scale;
+                            let marker_w = nexus_ui::measure(&text[start..end]) * scale;
+                            results.push((
+                                num,
+                                part_start + prefix_w,
+                                part_start + prefix_w + marker_w + 120,
+                            ));
+                            i = end;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                cursor += nexus_ui::measure(text) * scale;
             }
-            if has_digit && j < bytes.len() && bytes[j] == b']' {
-                let end = j + 1;
-                let prefix_w = nexus_ui::measure(&line_text[..start]);
-                let marker_w = nexus_ui::measure(&line_text[start..end]);
-                results.push((num, line_x + prefix_w, line_x + prefix_w + marker_w + 120));
-                i = end;
-                continue;
+            LinePart::Picture { width, .. } => {
+                cursor += width;
             }
         }
-        i += 1;
     }
     results
 }

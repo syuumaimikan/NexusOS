@@ -50,7 +50,7 @@ pub const MAX_RUN: usize = 8 * 1024;
 /// How deeply lists may nest before the indent stops growing.
 pub const MAX_DEPTH: usize = 6;
 
-/// How a run of text is drawn.
+/// How a run of text is drawn, and how much room it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Style {
     pub bold: bool,
@@ -60,6 +60,21 @@ pub struct Style {
     pub underline: bool,
     pub color: Option<u32>,
     pub bg_color: Option<u32>,
+    /// How the box is laid out: `block` takes its own line, `inline` flows
+    /// alongside its neighbours.
+    pub display: Option<Display>,
+    /// A width in pixels, when the author set one.
+    pub width: Option<u32>,
+    /// A height in pixels, when the author set one.
+    pub height: Option<u32>,
+}
+
+/// Whether a box takes its own line or flows inline with its neighbours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Display {
+    #[default]
+    Block,
+    Inline,
 }
 
 /// One run of text, with how it is drawn and where it leads.
@@ -99,9 +114,9 @@ pub enum Block {
     },
     /// An input field.
     Input { placeholder: String, value: String },
-    /// A picture: where to fetch it from, and the words that stand for it
-    /// until the picture arrives (or if it never does).
-    Image { src: String, alt: String },
+    /// A picture: where to fetch it from, the words that stand for it until
+    /// the picture arrives (or if it never does), and how the author sized it.
+    Image { src: String, alt: String, style: Style },
 }
 
 impl Block {
@@ -879,7 +894,11 @@ fn apply(builder: &mut Builder, tag: &Tag) {
                         builder.text(&alt);
                     }
                 } else {
-                    builder.document.blocks.push(Block::Image { src, alt });
+                    builder.document.blocks.push(Block::Image {
+                        src,
+                        alt,
+                        style: builder.style,
+                    });
                 }
             }
         }
@@ -983,10 +1002,25 @@ pub fn parse_css_style(style_attr: &str, style: &mut Style) {
                 "font-style" => style.italic = val == "italic" || val == "oblique",
                 "text-decoration" => style.underline = val.contains("underline"),
                 "font-family" => style.fixed = val.contains("mono") || val.contains("courier"),
+                "width" => style.width = parse_length(&val),
+                "height" => style.height = parse_length(&val),
+                "display" => {
+                    style.display = if val == "inline" {
+                        Some(Display::Inline)
+                    } else {
+                        Some(Display::Block)
+                    };
+                }
                 _ => {}
             }
         }
     }
+}
+
+/// A length in pixels, parsed from a value such as `200px` or `200`.
+fn parse_length(val: &str) -> Option<u32> {
+    let digits = val.strip_suffix("px").unwrap_or(val);
+    digits.trim().parse::<u32>().ok()
 }
 
 pub fn parse_stylesheet(css: &str, style: &mut Style) {
@@ -1008,6 +1042,16 @@ pub fn execute_simple_js(document: &mut Document, script: &str) {
                 let msg = arg.trim_matches(|c| c == '"' || c == '\'');
                 document.script_output.push(alloc::format!("JS: {msg}"));
             }
+        } else if let Some(inner) = line.strip_prefix("console.error(") {
+            if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
+                let msg = arg.trim_matches(|c| c == '"' || c == '\'');
+                document.script_output.push(alloc::format!("JS ERROR: {msg}"));
+            }
+        } else if let Some(inner) = line.strip_prefix("console.warn(") {
+            if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
+                let msg = arg.trim_matches(|c| c == '"' || c == '\'');
+                document.script_output.push(alloc::format!("JS WARN: {msg}"));
+            }
         } else if let Some(inner) = line.strip_prefix("alert(") {
             if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
                 let msg = arg.trim_matches(|c| c == '"' || c == '\'');
@@ -1024,6 +1068,15 @@ pub fn execute_simple_js(document: &mut Document, script: &str) {
                 let val = arg.trim_matches(|c| c == '"' || c == '\'');
                 document.blocks.push(Block::Paragraph(alloc::vec![Span {
                     text: val.to_string(),
+                    style: Style::default(),
+                    link: None,
+                }]));
+            }
+        } else if let Some(inner) = line.strip_prefix("document.writeln(") {
+            if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
+                let val = arg.trim_matches(|c| c == '"' || c == '\'');
+                document.blocks.push(Block::Paragraph(alloc::vec![Span {
+                    text: alloc::format!("{val}\n"),
                     style: Style::default(),
                     link: None,
                 }]));
@@ -1317,6 +1370,27 @@ mod tests {
     }
 
     #[test]
+    fn js_reports_errors_warnings_and_writeln() {
+        let html = "<html><body>\
+            <script>console.error(\"something broke\");</script>\
+            <script>console.warn(\"maybe be careful\");</script>\
+            <script>document.writeln(\"added line\");</script>\
+        </body></html>";
+        let doc = parse(html);
+        assert_eq!(
+            doc.script_output,
+            vec![
+                "JS ERROR: something broke",
+                "JS WARN: maybe be careful"
+            ]
+        );
+        assert!(doc
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Paragraph(spans) if spans.iter().any(|s| s.text == "added line\n"))));
+    }
+
+    #[test]
     fn a_less_than_in_running_text_is_text() {
         let document = parse("<p>a < b and c &lt; d</p>");
         assert_eq!(texts(&document), vec!["a < b and c < d"]);
@@ -1362,7 +1436,8 @@ mod tests {
             document.blocks[0],
             Block::Image {
                 src: String::from("x.png"),
-                alt: String::from("a diagram")
+                alt: String::from("a diagram"),
+                style: Style::default()
             }
         );
     }
@@ -1380,9 +1455,35 @@ mod tests {
             document.blocks,
             vec![Block::Image {
                 src: String::from("/icons/flag.png"),
-                alt: String::from("the flag of somewhere")
+                alt: String::from("the flag of somewhere"),
+                style: Style::default()
             }]
         );
+    }
+
+    #[test]
+    fn an_image_picks_up_css_width_height_and_display() {
+        let document = parse(r#"<img src="x.png" alt="a diagram" style="width: 200px; height: 100px; display: inline">"#);
+        assert_eq!(
+            document.blocks[0],
+            Block::Image {
+                src: String::from("x.png"),
+                alt: String::from("a diagram"),
+                style: Style {
+                    width: Some(200),
+                    height: Some(100),
+                    display: Some(Display::Inline),
+                    ..Style::default()
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn a_bare_number_is_a_length_without_px() {
+        assert_eq!(parse_length("250"), Some(250));
+        assert_eq!(parse_length("250px"), Some(250));
+        assert_eq!(parse_length("abc"), None);
     }
 
     #[test]
