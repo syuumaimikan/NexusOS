@@ -418,6 +418,11 @@ mod desk {
     pub const LANGUAGE: &[u8] = b"lng";
     /// The text face is now this: `crisp` or `smooth`, as one byte.
     pub const FONT: &[u8] = b"fnt ";
+    /// The input script is now this: `Direct` (0), `Hiragana` (1), `Katakana` (2).
+    ///
+    /// One value for the whole machine, announced by the compositor whenever it
+    /// changes -- so the strip's indicator and every typing window agree.
+    pub const IME: &[u8] = b"ime ";
     /// Cycle active workspace.
     pub const CYCLE_WORKSPACE: &[u8] = b"wksp";
     /// Go to the desk numbered by the little-endian `u32` that follows.
@@ -623,6 +628,20 @@ fn tell_font(channel: Handle) {
     let mut forward = [0u8; desk::FONT.len() + 4];
     forward[..desk::FONT.len()].copy_from_slice(desk::FONT);
     forward[desk::FONT.len()..].copy_from_slice(&face.to_le_bytes());
+    nexus_user::send(channel, &forward, &[]).ok();
+}
+
+/// The input script the machine is on now: `Direct` (0), `Hiragana` (1),
+/// `Katakana` (2). One value for every window, remembered so that a client
+/// started mid-session draws its prompt and its indicator in the same script.
+static IME_SCRIPT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Tell a client the input script, so its typing and its indicator agree.
+fn tell_ime(channel: Handle) {
+    let script = IME_SCRIPT.load(core::sync::atomic::Ordering::Relaxed);
+    let mut forward = [0u8; desk::IME.len() + 4];
+    forward[..desk::IME.len()].copy_from_slice(desk::IME);
+    forward[desk::IME.len()..].copy_from_slice(&script.to_le_bytes());
     nexus_user::send(channel, &forward, &[]).ok();
 }
 
@@ -2688,6 +2707,9 @@ fn start_program(
     // same face instead of the build default. A client that does not translate
     // ignores it.
     tell_font(channel);
+    // Tell the client which input script is in force, so its typing and the
+    // strip's indicator agree from its first frame.
+    tell_ime(channel);
 
     Some(Tile {
         channel,
@@ -4015,6 +4037,37 @@ fn read_shell(
         return Some(Asked::Drew);
     }
 
+    // The desktop clicked the input-script indicator: cycle the machine-wide
+    // script and broadcast it to every client, including the strip itself.
+    if message.starts_with(desk::IME) {
+        let script = IME_SCRIPT
+            .try_update(
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+                |script| Some((script + 1) % 3),
+            )
+            .unwrap();
+        let next = (script + 1) % 3;
+        let mut forward = [0u8; desk::IME.len() + 4];
+        forward[..desk::IME.len()].copy_from_slice(desk::IME);
+        forward[desk::IME.len()..].copy_from_slice(&next.to_le_bytes());
+        for tile in tiles.iter().flatten() {
+            nexus_user::send(tile.channel, &forward, &[]).ok();
+        }
+        nexus_user::send(desktop.channel, &forward, &[]).ok();
+        nexus_user::log(&alloc::format!(
+            "compositor: input script is now {}",
+            match next {
+                0 => "A",
+                1 => "あ",
+                2 => "ア",
+                _ => "?",
+            }
+        ))
+        .ok();
+        return Some(Asked::Nothing);
+    }
+
     if message == desk::OPEN {
         return open_window(screen, set, tiles, focus, order, What::Client);
     }
@@ -5050,6 +5103,41 @@ fn read_key(
         if let Some(shell) = shell {
             nexus_user::send(shell.channel, &forward, &[]).ok();
         }
+        return Some(Typed::Nothing);
+    }
+
+    // F2 toggles the input script: Direct → Hiragana → Katakana → Direct.
+    // The compositor owns the one machine-wide script: cycling it here means
+    // every typing window and the strip's indicator agree, and no client
+    // cycles its own copy behind the others' backs.
+    if message[0] == key::FUNCTION && read_u32(&message, 1) == 2 {
+        let script = IME_SCRIPT
+            .try_update(
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+                |script| Some((script + 1) % 3),
+            )
+            .unwrap();
+        let next = (script + 1) % 3;
+        let mut forward = [0u8; desk::IME.len() + 4];
+        forward[..desk::IME.len()].copy_from_slice(desk::IME);
+        forward[desk::IME.len()..].copy_from_slice(&next.to_le_bytes());
+        for tile in tiles.iter().flatten() {
+            nexus_user::send(tile.channel, &forward, &[]).ok();
+        }
+        if let Some(shell) = shell {
+            nexus_user::send(shell.channel, &forward, &[]).ok();
+        }
+        nexus_user::log(&alloc::format!(
+            "compositor: input script is now {}",
+            match next {
+                0 => "A",
+                1 => "あ",
+                2 => "ア",
+                _ => "?",
+            }
+        ))
+        .ok();
         return Some(Typed::Nothing);
     }
 

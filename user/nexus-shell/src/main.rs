@@ -50,6 +50,7 @@ use alloc::string::{String, ToString as _};
 use core::panic::PanicInfo;
 
 use nexus_config::{key, Settings};
+use nexus_ime::Script;
 use nexus_look::{Font, Look};
 use nexus_time::Zone;
 use nexus_ui::{Canvas, Colour, Rect};
@@ -107,6 +108,8 @@ mod wire {
     pub const LANGUAGE: &[u8] = b"lng";
     /// The text face is now this: `crisp` (0) or `smooth` (1), four bytes.
     pub const FONT_FACE: &[u8] = b"fnt ";
+    /// The input script is now this: `Direct` (0), `Hiragana` (1), `Katakana` (2).
+    pub const IME_SCRIPT: &[u8] = b"ime ";
 
     /// This program has drawn.
     pub const DAMAGED: &[u8] = b"damaged";
@@ -206,6 +209,11 @@ struct Desktop {
     /// another -- then the strip redraws in the face the machine is set to,
     /// not the one that happened to be saved when it started.
     text_style: (nexus_ui::font::Face, bool),
+    /// What script typing goes through: `Direct`, `Hiragana`, `Katakana`.
+    ///
+    /// The compositor owns the one machine-wide script and announces it on
+    /// `ime `; this is what the bottom-right indicator shows.
+    ime_script: Script,
     /// The directory the settings and the update record live in, if this
     /// program was given one.
     settings: Option<Handle>,
@@ -329,6 +337,22 @@ impl Desktop {
             right.y,
             width,
             right.height,
+        )
+    }
+
+    /// Where the input-script indicator lives: bottom-right of the strip,
+    /// like a language bar on a taskbar.
+    ///
+    /// Small, always visible, and clear of the session controls at the top
+    /// right and of the dock buttons.
+    fn ime_rect(&self) -> Rect {
+        let width = 28;
+        let height = 20;
+        Rect::new(
+            self.width.saturating_sub(width + GAP * 2),
+            self.height.saturating_sub(height + GAP * 2),
+            width,
+            height,
         )
     }
 
@@ -620,6 +644,7 @@ extern "C" fn main() -> ! {
         date: String::new(),
         volume,
         text_style,
+        ime_script: Script::Direct,
     };
     let surface = handles[0];
 
@@ -925,6 +950,24 @@ fn run(desktop: &mut Desktop) {
             continue;
         }
 
+        // The compositor announcing the input script: switch at once so the
+        // strip's indicator agrees with what typing produces.
+        if message.starts_with(wire::IME_SCRIPT) && message.len() >= 8 {
+            let script = read_u32(message, 4);
+            desktop.ime_script = match script {
+                1 => Script::Hiragana,
+                2 => Script::Katakana,
+                _ => Script::Direct,
+            };
+            nexus_user::log(&alloc::format!(
+                "shell: input script is now {}",
+                desktop.ime_script.name()
+            ))
+            .ok();
+            stale = true;
+            continue;
+        }
+
         if message.starts_with(wire::CLICK) && message.len() >= 11 {
             let x = read_u32(message, 3);
             let y = read_u32(message, 7);
@@ -1068,6 +1111,16 @@ fn clicked(desktop: &mut Desktop, x: u32, y: u32) -> Option<bool> {
         return nexus_user::send(COMPOSITOR, wire::BROWSE, &[])
             .ok()
             .map(|_| true);
+    }
+
+    if desktop.ime_rect().contains(x, y) {
+        // Click the indicator to cycle the input script, like clicking the
+        // language bar on a Windows taskbar. The compositor owns the script
+        // and broadcasts the result on `ime `, so this just asks.
+        nexus_user::log("shell: clicked the input-script indicator").ok();
+        return nexus_user::send(COMPOSITOR, wire::IME_SCRIPT, &[])
+            .ok()
+            .map(|_| false);
     }
 
     if desktop.leave().contains(x, y) {
@@ -1274,6 +1327,17 @@ fn draw(desktop: &Desktop) {
     if let Some(text) = desktop.update_line() {
         canvas.text(dock.x + 250, TOP + 52, &text, muted);
     }
+
+    // The input-script indicator: bottom-right, like a language bar.
+    // Pill-shaped, glass-filled, with the current script's name inside.
+    let ime = desktop.ime_rect();
+    canvas.fill_rounded(ime, ime.height / 2, Colour(0x78ff_ffff));
+    canvas.fill_rounded(
+        ime.inset(1),
+        (ime.height / 2).saturating_sub(1),
+        Colour(0xbcf4_f5fb),
+    );
+    canvas.text_centred(ime, desktop.ime_script.name(), ink);
 }
 
 /// The floating top bar: a glass island in the middle of the screen.
