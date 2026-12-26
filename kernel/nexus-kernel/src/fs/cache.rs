@@ -50,6 +50,15 @@ pub const BLOCK_SIZE: usize = 4096;
 /// Sectors in a block.
 const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR_SIZE) as u64;
 
+// A block has to fit in one request, because that is what the two functions
+// below now assume. If the block size ever grew past what the driver carries,
+// every read and write would come back `BadLength` -- at run time, on a machine
+// that had already been built. Said here instead, at build time.
+const _: () = assert!(
+    SECTORS_PER_BLOCK <= virtio_blk::MAX_TRANSFER_SECTORS as u64,
+    "a filesystem block no longer fits in one virtio request"
+);
+
 /// How many blocks are kept.
 ///
 /// Two hundred and fifty-six of them, which is a megabyte. Enough to hold the
@@ -166,10 +175,9 @@ pub fn read(lba: u64, buffer: &mut [u8; BLOCK_SIZE]) -> Result<(), BlockError> {
     // whatever the evicted block left there, and a second reader arriving in
     // between -- which cannot happen while this lock is held, but would the day
     // someone made the miss path concurrent -- would be handed it.
-    for index in 0..SECTORS_PER_BLOCK {
-        let offset = index as usize * SECTOR_SIZE;
-        virtio_blk::read_sector(lba + index, &mut buffer[offset..offset + SECTOR_SIZE])?;
-    }
+    // One request for the whole block, not eight. The driver carries up to a
+    // block at a time, and a block is what this cache deals in.
+    virtio_blk::read_sectors(lba, &mut buffer[..])?;
     MISSES.fetch_add(1, Ordering::Relaxed);
 
     let slot = cache.place(lba);
@@ -183,13 +191,25 @@ pub fn read(lba: u64, buffer: &mut [u8; BLOCK_SIZE]) -> Result<(), BlockError> {
 /// serve the new contents from memory while the disk still held the old ones,
 /// which is the one way a cache can turn a reported error into silent
 /// corruption.
+/// Everything written through this cache is on the medium when this returns.
+///
+/// The cache holds no writes -- `write` goes to the device and to the cached
+/// copy together -- so there is nothing here to push out first. What this does
+/// is ask the *device* to stop holding them, which is a different question and
+/// the one a journal needs answered.
+///
+/// # Errors
+///
+/// Whatever the device says, unchanged. A failed barrier is not something to
+/// paper over: the caller was about to rely on an ordering that did not happen.
+pub fn barrier() -> Result<(), BlockError> {
+    virtio_blk::flush()
+}
+
 pub fn write(lba: u64, buffer: &[u8; BLOCK_SIZE]) -> Result<(), BlockError> {
     let mut cache = CACHE.lock();
 
-    for index in 0..SECTORS_PER_BLOCK {
-        let offset = index as usize * SECTOR_SIZE;
-        virtio_blk::write_sector(lba + index, &buffer[offset..offset + SECTOR_SIZE])?;
-    }
+    virtio_blk::write_sectors(lba, &buffer[..])?;
     WRITES.fetch_add(1, Ordering::Relaxed);
 
     let slot = match cache.find(lba) {
@@ -231,4 +251,13 @@ pub fn hit_rate() -> u64 {
         0 => 0,
         total => hits * 100 / total,
     }
+}
+
+/// Reset hit, miss, write and eviction counters, so runtime reporting
+/// measures post-boot workload rather than destructive self-test streaming.
+pub fn reset_statistics() {
+    HITS.store(0, Ordering::Relaxed);
+    MISSES.store(0, Ordering::Relaxed);
+    WRITES.store(0, Ordering::Relaxed);
+    EVICTIONS.store(0, Ordering::Relaxed);
 }

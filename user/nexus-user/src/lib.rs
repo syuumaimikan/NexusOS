@@ -173,6 +173,14 @@ enum Call {
     NodeWriteAt = 30,
     Now = 31,
     Random = 32,
+    DisplayFlush = 33,
+    NodeSymlink = 35,
+    NodeReadLink = 36,
+    Gpu3dOpen = 37,
+    Gpu3dResource = 38,
+    Gpu3dSubmit = 39,
+    Gpu3dTransfer = 40,
+    Gpu3dFree = 41,
 }
 
 /// Make a system call.
@@ -241,6 +249,106 @@ pub fn log(text: &str) -> Result<usize, Error> {
     check(result).map(|written| written as usize)
 }
 
+// ---------------------------------------------------------------------------
+// Somewhere to write, and somewhere to read from
+// ---------------------------------------------------------------------------
+
+/// The channel back to whoever started this program.
+///
+/// Every program on this machine has it, at this number, because the spawn
+/// service puts it there before anything else. The program's arguments are the
+/// first message on it.
+pub const PARENT: Handle = Handle(1);
+
+/// Standard output, when the program was given one.
+///
+/// Not a special kind of object and not a kernel concept: it is whatever the
+/// caller attached to the spawn request first, which for a program a person
+/// runs is one end of a channel the terminal holds the other end of. A program
+/// started with nothing attached has no handle here, and [`print`] says so
+/// rather than pretending to have written.
+pub const OUTPUT: Handle = Handle(2);
+
+/// Standard input, when the program was given one.
+///
+/// The second thing the caller attached. A pipe is exactly this and nothing
+/// else: one program's [`OUTPUT`] and the next one's `INPUT` are two ends of
+/// the same channel, and neither program knows which.
+pub const INPUT: Handle = Handle(3);
+
+/// The most one `print` sends in a single message.
+///
+/// A message is [`MAX_MESSAGE`] bytes, and `print` splits anything longer
+/// rather than refusing it or truncating it -- a caller that has to know the
+/// limit to use the function is a caller that will one day not know it.
+const PRINT_CHUNK: usize = MAX_MESSAGE;
+
+/// Write text to standard output.
+///
+/// # Errors
+///
+/// [`Error::NotFound`] when this program was given no output, which is the
+/// ordinary case for something `init` starts rather than a person; and
+/// [`Error::Closed`] when whoever was reading has gone, which is the same fact
+/// a closed pipe reports on any other system. Neither is a reason to stop, and
+/// both are reasons not to claim to have written.
+pub fn print(text: &str) -> Result<(), Error> {
+    for chunk in text.as_bytes().chunks(PRINT_CHUNK) {
+        send(OUTPUT, chunk, &[])?;
+    }
+    Ok(())
+}
+
+/// Write text and a line ending.
+///
+/// # Errors
+///
+/// As [`print`].
+pub fn println(text: &str) -> Result<(), Error> {
+    // One message rather than two, so a line cannot be split across a pipe by
+    // this function's own doing. Anything past the limit is split by `print`,
+    // which is the caller's line being longer than a message and not an
+    // artifact of adding one byte to it.
+    if text.len() < PRINT_CHUNK {
+        let mut line = [0u8; PRINT_CHUNK];
+        line[..text.len()].copy_from_slice(text.as_bytes());
+        line[text.len()] = b'\n';
+        return send(OUTPUT, &line[..text.len() + 1], &[]).map(|_| ());
+    }
+    print(text)?;
+    print("\n")
+}
+
+/// Whether this program was given somewhere to write.
+///
+/// For a program that does something different when nobody is reading -- a
+/// long listing is worth building only if it is going somewhere.
+#[must_use]
+pub fn has_output() -> bool {
+    // Asking what may be done with it, which fails for a number nothing is at.
+    // There is no "does this exist" call and there should not be: every
+    // question about a handle is a question about what it authorises.
+    rights(OUTPUT).is_ok()
+}
+
+/// Read the next thing from standard input, as text.
+///
+/// Blocks until something arrives. Returns `Ok(None)` at the end of the input,
+/// which is when whoever was writing has closed their end -- the same thing a
+/// zero-length read means everywhere else.
+///
+/// # Errors
+///
+/// [`Error::NotFound`] when this program was given no input.
+pub fn read_input(buffer: &mut [u8]) -> Result<Option<usize>, Error> {
+    let mut none = [Handle(0); 1];
+    match receive(INPUT, buffer, &mut none) {
+        Ok(received) => Ok(Some(received.bytes)),
+        Err(Error::Closed) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Milliseconds since the system started.
 #[must_use]
 pub fn uptime() -> u64 {
@@ -302,6 +410,55 @@ pub fn now() -> Result<u64, Error> {
 ///
 /// # Errors
 ///
+/// Send part of the display to the screen.
+///
+/// On a machine whose framebuffer came from the firmware this does nothing, and
+/// there is nothing for it to do: those pixels *are* the screen. On a machine
+/// whose display is a device the kernel drives, the memory a program draws into
+/// is the guest's copy and this is what makes the host's match it.
+///
+/// So it has to be called either way. A compositor that called it only when it
+/// believed it was on a GPU would be a compositor that has to know, and that
+/// gets it wrong on the machine nobody tested.
+///
+/// `framebuffer` is the memory handle the display was lent as -- the same
+/// object [`memory_map`] takes. Saying "I have finished drawing" needs the same
+/// authority as drawing, which is having the display.
+///
+/// A rectangle with no area is accepted and does nothing; "I drew nothing" is a
+/// thing a compositor legitimately has to say.
+///
+/// # Errors
+///
+/// [`Error::BadHandle`] if the handle is not a memory object this process may
+/// write.
+pub fn display_flush(
+    framebuffer: Handle,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<(), Error> {
+    // Two coordinates to a word, low half first: a system call takes four
+    // arguments and a rectangle is five things counting the handle.
+    let origin = u64::from(x) | (u64::from(y) << 32);
+    let size = u64::from(width) | (u64::from(height) << 32);
+    // SAFETY: no pointers cross this boundary; every argument is a number.
+    let result = unsafe {
+        syscall(
+            Call::DisplayFlush,
+            u64::from(framebuffer.0),
+            origin,
+            size,
+            0,
+            0,
+            0,
+        )
+    };
+    check(result)?;
+    Ok(())
+}
+
 /// [`Error::NoDevice`] when the processor has no hardware generator, or its
 /// generator failed. [`Error::Invalid`] for an empty buffer, or one longer than
 /// 256 bytes -- ask again for more.
@@ -555,6 +712,7 @@ pub fn rights(handle: Handle) -> Result<u32, Error> {
 pub enum Kind {
     File,
     Directory,
+    Symlink,
 }
 
 /// One entry of a directory, borrowed from the buffer it was read into.
@@ -586,6 +744,9 @@ pub fn open(directory: Handle, name: &str) -> Result<Handle, Error> {
 
 /// Make a file or a directory, and open it.
 pub fn create(directory: Handle, name: &str, kind: Kind) -> Result<Handle, Error> {
+    if kind == Kind::Symlink {
+        return Err(Error::Invalid);
+    }
     // SAFETY: as above.
     let result = unsafe {
         syscall(
@@ -599,6 +760,39 @@ pub fn create(directory: Handle, name: &str, kind: Kind) -> Result<Handle, Error
         )
     };
     check(result).map(|handle| Handle(handle as u32))
+}
+
+/// Create an immutable link. Native open returns its node without following
+/// the target; the caller's namespace resolver decides how to interpret it.
+pub fn symlink(directory: Handle, name: &str, target: &str) -> Result<Handle, Error> {
+    let result = unsafe {
+        syscall(
+            Call::NodeSymlink,
+            u64::from(directory.0),
+            name.as_ptr() as u64,
+            name.len() as u64,
+            target.as_ptr() as u64,
+            target.len() as u64,
+            0,
+        )
+    };
+    check(result).map(|handle| Handle(handle as u32))
+}
+
+/// Read a link's target, without NUL. Too-small buffers are refused.
+pub fn read_link(node: Handle, buffer: &mut [u8]) -> Result<usize, Error> {
+    let result = unsafe {
+        syscall(
+            Call::NodeReadLink,
+            u64::from(node.0),
+            buffer.as_mut_ptr() as u64,
+            buffer.len() as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    check(result).map(|length| length as usize)
 }
 
 /// Remove a name, and the thing it named.
@@ -671,6 +865,7 @@ impl<'a> Iterator for Entries<'a> {
         let length = self.packed[4] as usize;
         let kind = match self.packed[5] {
             2 => Kind::Directory,
+            3 => Kind::Symlink,
             _ => Kind::File,
         };
         if self.packed.len() < 8 + length {
@@ -1079,5 +1274,170 @@ pub mod heap {
             // with this layout.
             lock(|heap| unsafe { heap.deallocate(pointer, layout) });
         }
+    }
+}
+
+/// Drawing on the host's GPU, through virgl.
+///
+/// A program opens a context, makes resources in it -- textures to draw into
+/// and buffers to draw from -- and submits command streams that the host's
+/// virglrenderer runs on its GPU. Rendered pixels come back by a transfer into
+/// memory the program holds, and that memory can be the window's own surface,
+/// so a frame goes from the GPU to the screen without passing through the
+/// processor. `nexus-virgl` builds the command streams.
+///
+/// This is paravirtual 3D: the guest has no driver for the physical GPU, and
+/// the host's driver does the work. On a machine whose display device has no
+/// 3D, [`open`] answers [`Error::NoDevice`].
+pub mod gpu3d {
+    use super::{check, syscall, Call, Error, Handle};
+
+    /// The two kinds of resource the kernel allows.
+    pub const TARGET_BUFFER: u32 = 0;
+    pub const TARGET_TEXTURE_2D: u32 = 2;
+
+    /// Formats, as virgl numbers them.
+    pub const FORMAT_B8G8R8A8_UNORM: u32 = 1;
+    pub const FORMAT_B8G8R8X8_UNORM: u32 = 2;
+    pub const FORMAT_Z16_UNORM: u32 = 16;
+    pub const FORMAT_Z32_FLOAT: u32 = 18;
+    /// The depth format to use: GL's DEPTH24_STENCIL8. A GLES host (ANGLE)
+    /// has no Z24_UNORM_S8_UINT (19).
+    pub const FORMAT_S8_UINT_Z24_UNORM: u32 = 20;
+    pub const FORMAT_Z24X8_UNORM: u32 = 21;
+    pub const FORMAT_R32_FLOAT: u32 = 28;
+    pub const FORMAT_R32G32B32A32_FLOAT: u32 = 31;
+    pub const FORMAT_R8_UNORM: u32 = 64;
+    pub const FORMAT_R8G8B8A8_UNORM: u32 = 67;
+
+    /// What a resource will be bound as.
+    pub const BIND_DEPTH_STENCIL: u32 = 1 << 0;
+    pub const BIND_RENDER_TARGET: u32 = 1 << 1;
+    pub const BIND_SAMPLER_VIEW: u32 = 1 << 3;
+    pub const BIND_VERTEX_BUFFER: u32 = 1 << 4;
+    pub const BIND_INDEX_BUFFER: u32 = 1 << 5;
+    pub const BIND_CONSTANT_BUFFER: u32 = 1 << 6;
+
+    /// Open a context. The host renderer's name is written into `name`, cut
+    /// to fit and padded with zeros; pass an empty slice to skip it.
+    pub fn open(name: &mut [u8]) -> Result<Handle, Error> {
+        // SAFETY: the kernel checks the buffer and writes at most its length.
+        let result = unsafe {
+            syscall(
+                Call::Gpu3dOpen,
+                name.as_mut_ptr() as u64,
+                name.len() as u64,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        check(result).map(|handle| Handle(handle as u32))
+    }
+
+    /// Make a resource. `backing` is the memory the host reads and writes for
+    /// transfers; a resource only drawn into on the GPU, such as a depth
+    /// buffer, needs none.
+    pub fn resource(
+        context: Handle,
+        target: u32,
+        format: u32,
+        bind: u32,
+        width: u32,
+        height: u32,
+        backing: Option<Handle>,
+    ) -> Result<u32, Error> {
+        let kind = u64::from(target) | (u64::from(format) << 8) | (u64::from(bind) << 32);
+        let size = u64::from(width) | (u64::from(height) << 32);
+        let memory = backing.map_or(u64::MAX, |handle| u64::from(handle.0));
+        // SAFETY: takes integers only.
+        let result = unsafe {
+            syscall(
+                Call::Gpu3dResource,
+                u64::from(context.0),
+                kind,
+                size,
+                memory,
+                0,
+                0,
+            )
+        };
+        check(result).map(|id| id as u32)
+    }
+
+    /// Run a command stream.
+    pub fn submit(context: Handle, stream: &[u32]) -> Result<(), Error> {
+        // SAFETY: the kernel copies the stream in before it is used.
+        let result = unsafe {
+            syscall(
+                Call::Gpu3dSubmit,
+                u64::from(context.0),
+                stream.as_ptr() as u64,
+                (stream.len() * 4) as u64,
+                0,
+                0,
+                0,
+            )
+        };
+        check(result).map(|_| ())
+    }
+
+    fn transfer(
+        context: Handle,
+        resource: u32,
+        rectangle: (u32, u32, u32, u32),
+        to_host: bool,
+    ) -> Result<(), Error> {
+        let (x, y, width, height) = rectangle;
+        // SAFETY: takes integers only; the kernel checks the rectangle against
+        // the resource.
+        let result = unsafe {
+            syscall(
+                Call::Gpu3dTransfer,
+                u64::from(context.0),
+                u64::from(resource),
+                u64::from(x) | (u64::from(y) << 32),
+                u64::from(width) | (u64::from(height) << 32),
+                u64::from(to_host),
+                0,
+            )
+        };
+        check(result).map(|_| ())
+    }
+
+    /// Bring a rectangle of a resource from the GPU into its backing memory.
+    pub fn read(
+        context: Handle,
+        resource: u32,
+        rectangle: (u32, u32, u32, u32),
+    ) -> Result<(), Error> {
+        transfer(context, resource, rectangle, false)
+    }
+
+    /// Send a rectangle of a resource's backing memory to the GPU.
+    pub fn write(
+        context: Handle,
+        resource: u32,
+        rectangle: (u32, u32, u32, u32),
+    ) -> Result<(), Error> {
+        transfer(context, resource, rectangle, true)
+    }
+
+    /// Destroy a resource.
+    pub fn free(context: Handle, resource: u32) -> Result<(), Error> {
+        // SAFETY: takes integers only.
+        let result = unsafe {
+            syscall(
+                Call::Gpu3dFree,
+                u64::from(context.0),
+                u64::from(resource),
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        check(result).map(|_| ())
     }
 }

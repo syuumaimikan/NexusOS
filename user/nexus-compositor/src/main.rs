@@ -108,6 +108,8 @@
 #![no_main]
 
 extern crate alloc;
+mod gpu;
+mod wm;
 
 /// Where this program's allocations come from.
 ///
@@ -216,6 +218,9 @@ struct Pointer {
     held: bool,
     /// The same, for the right button, which puts a window away.
     other_held: bool,
+    /// Every button as of the last movement acted on, so that a run of
+    /// movements with nothing pressed or released can be acted on once.
+    buttons: u32,
     /// What is under it, saved before the cursor was drawn over it.
     beneath: [u32; CURSOR * CURSOR],
     /// Whether `beneath` holds anything, and where it was taken from.
@@ -254,6 +259,107 @@ struct Drag {
 /// How large the pointer is, in pixels.
 const CURSOR: usize = 10;
 
+/// How the pointer has felt: how many pointer messages arrived, how many
+/// frames were drawn for them, and how long those frames took.
+///
+/// Reported every few seconds while the pointer is in use, because a pointer
+/// that lags behind the hand looks fine in every other figure this program
+/// keeps -- every packet arrives, every click lands -- and is still broken.
+struct Feel {
+    frames: u64,
+    total_ms: u64,
+    worst_ms: u64,
+    reported_moves: u32,
+    last_report: u64,
+}
+
+impl Feel {
+    fn new() -> Self {
+        Self {
+            frames: 0,
+            total_ms: 0,
+            worst_ms: 0,
+            reported_moves: 0,
+            last_report: nexus_user::uptime(),
+        }
+    }
+
+    /// Say how it went, at most every five seconds and only if it moved.
+    fn report(&mut self, moves: u32) {
+        let now = nexus_user::uptime();
+        if now.saturating_sub(self.last_report) < 5_000 || moves == self.reported_moves {
+            return;
+        }
+        let messages = moves.wrapping_sub(self.reported_moves);
+        let average = self.total_ms / self.frames.max(1);
+        nexus_user::log(&alloc::format!(
+            "compositor: pointer {messages} messages in {} frames, {average} ms average, {} ms worst",
+            self.frames,
+            self.worst_ms
+        ))
+        .ok();
+        self.reported_moves = moves;
+        self.last_report = now;
+        self.frames = 0;
+        self.total_ms = 0;
+        self.worst_ms = 0;
+    }
+}
+
+/// How long painting takes, said now and then.
+///
+/// Repaints only, not pointer moves, which `Feel` covers. The first report
+/// comes early and later ones further apart, so a session that runs all day
+/// does not fill the log with them.
+struct Meter {
+    repaints: u32,
+    total_ms: u64,
+    worst_ms: u64,
+    pixels: u64,
+    report_at: u32,
+    by: &'static str,
+}
+
+impl Meter {
+    const fn new() -> Self {
+        Self {
+            by: "CPU",
+            repaints: 0,
+            total_ms: 0,
+            worst_ms: 0,
+            pixels: 0,
+            report_at: 60,
+        }
+    }
+
+    fn note(&mut self, took: u64, pixels: u64, by: &'static str) {
+        // One painter's figures are not mixed with the other's.
+        if self.by != by {
+            *self = Self { by, ..Self::new() };
+        }
+        self.repaints += 1;
+        self.total_ms += took;
+        self.worst_ms = self.worst_ms.max(took);
+        self.pixels += pixels;
+        if self.repaints < self.report_at {
+            return;
+        }
+        let count = u64::from(self.repaints);
+        nexus_user::log(&alloc::format!(
+            "compositor: {count} repaints by the {by}, {} ms average, {} ms worst, {} pixels average",
+            self.total_ms / count,
+            self.worst_ms,
+            self.pixels / count
+        ))
+        .ok();
+        *self = Self {
+            report_at: (self.report_at * 2).min(2_000),
+            by,
+            ..Self::new()
+        };
+    }
+}
+
 /// What a movement looks like on the wire: two signed numbers and the buttons.
 mod pointer {
     pub const SIZE: usize = 12;
@@ -267,18 +373,17 @@ mod pointer {
 /// itself. Everything else is forwarded without being looked at -- a compositor
 /// that inspected the keys it routes would be a compositor that could read what
 /// someone typed into a window.
+#[allow(dead_code)]
 mod key {
+    pub const CHARACTER: u8 = 1;
+    pub const BACKSPACE: u8 = 2;
+    pub const ENTER: u8 = 3;
+    pub const ESCAPE: u8 = 4;
     pub const TAB: u8 = 5;
-    /// A function key, numbered from one.
     pub const FUNCTION: u8 = 6;
-    /// Not a key: the interface language changed, and this is what to.
-    ///
-    /// Passed to the desktop, which draws text, and to nobody else. It arrives
-    /// on the key channel because that is where the kernel says it, and it is
-    /// the one thing on that channel this program forwards somewhere other than
-    /// to whoever has focus.
     pub const LANGUAGE: u8 = 7;
-    /// Bytes one key takes.
+    pub const MOVE: u8 = 8;
+    pub const SUPER: u8 = 9;
     pub const SIZE: usize = 5;
 }
 
@@ -305,6 +410,14 @@ mod desk {
     pub const CLICK: &[u8] = b"clk";
     /// The interface language is now this.
     pub const LANGUAGE: &[u8] = b"lng";
+    /// Cycle active workspace.
+    pub const CYCLE_WORKSPACE: &[u8] = b"wksp";
+    /// Go to the desk numbered by the little-endian `u32` that follows.
+    pub const DESK: &[u8] = b"desk";
+    /// Open the Control Center, or close it if it is open.
+    pub const CONTROL: &[u8] = b"ctrl";
+    /// Lock the screen until the account's password is typed.
+    pub const LOCK: &[u8] = b"lock";
 
     /// Bring this window back and give it focus.
     pub const SHOW: &[u8] = b"show";
@@ -324,8 +437,38 @@ mod desk {
     pub const PICTURES: &[u8] = b"pics";
     /// Open a window a file can be written in.
     pub const EDITOR: &[u8] = b"edit";
+    /// Open a window for moving files about.
+    pub const FILES: &[u8] = b"file";
     /// Start the agent.
     pub const ASSIST: &[u8] = b"asst";
+    /// Unpack whatever was downloaded.
+    pub const UNPACK: &[u8] = b"unpk";
+    /// Draw a solid, in three dimensions, with the processor.
+    pub const SOLID: &[u8] = b"sold";
+    /// Start the local game demo; no Steam account is involved.
+    pub const GAME: &[u8] = b"game";
+    /// Start the signed-out Steam integration preview.
+    pub const STEAM: &[u8] = b"stim";
+    /// Start the Task Manager.
+    pub const TASKMGR: &[u8] = b"task";
+    /// Start the Calculator.
+    pub const CALC: &[u8] = b"calc";
+    /// Start the cube the host's GPU draws.
+    pub const CUBE: &[u8] = b"cube";
+    /// Start the Device Manager.
+    pub const DEVMGR: &[u8] = b"devm";
+    /// Start the Synthesizer & Music Studio.
+    pub const MUSIC: &[u8] = b"musi";
+    /// Start the Paint & Pixel Art Studio.
+    pub const PAINT: &[u8] = b"pain";
+    /// Start the Archive & Package Manager.
+    pub const ARCHIVE: &[u8] = b"arch";
+    /// Find out what is on the network.
+    pub const NETOOL: &[u8] = b"netw";
+    /// Ask the machine which Linux calls it does not have.
+    pub const PROBE: &[u8] = b"prob";
+    /// Move a file and look at where it went.
+    pub const FILEPROBE: &[u8] = b"fchk";
     /// End the session.
     ///
     /// The desktop asks; this program does it. Which is the right way round: a
@@ -367,7 +510,9 @@ mod power {
 /// Where this program maps the framebuffer.
 const FRAMEBUFFER_AT: usize = 0x0000_0000_2000_0000;
 /// Where it maps the first client surface; the second goes a stride further on.
-const SURFACES_AT: usize = 0x0000_0000_3000_0000;
+// Eight windows plus desktop/wallpaper must remain clear of the user heap at
+// 0x40000000. The old four-window range crossed it when the limit grew.
+const SURFACES_AT: usize = 0x0000_0000_5000_0000;
 /// Address space set aside per surface.
 ///
 /// Twice what one surface may be, because a resize has the old and the new
@@ -395,6 +540,17 @@ const MAX_SURFACE: usize = SURFACE_STRIDE / 2;
 /// and threading one colour through all of them would be threading it for the
 /// sake of avoiding a word.
 static ACCENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x0038_8BE8);
+
+/// The handle the framebuffer was lent as.
+///
+/// Kept because finishing a repaint means telling the display that the pixels
+/// are ready, and on this system saying so needs the same authority as drawing
+/// -- which is this handle. A static for the same reason as [`ACCENT`]: the
+/// repaint path is free functions taking a rectangle, and threading one number
+/// through all of them would be threading it for the sake of avoiding a word.
+///
+/// Zero until the framebuffer arrives, which is not a handle any process holds.
+static SCREEN_HANDLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// What that colour is, and shades of it.
 ///
@@ -428,6 +584,80 @@ fn remember_language(message: &[u8]) {
     }
 }
 
+static LAST_SETTINGS_HASH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Screen brightness in percent, from `display.brightness`.
+static BRIGHTNESS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(100);
+/// Whether the frame is warmed, from `display.night_shift`.
+static NIGHT_SHIFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static KEYBOARD_JP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+fn poll_compositor_settings() -> bool {
+    let Ok(file) = nexus_user::open(SETTINGS, "settings.txt") else {
+        return false;
+    };
+    let Ok(size) = nexus_user::size(file) else {
+        nexus_user::close(file).ok();
+        return false;
+    };
+    if size == 0 || size > 8192 {
+        nexus_user::close(file).ok();
+        return false;
+    }
+    let mut buf = alloc::vec![0u8; size];
+    let read = nexus_user::read_at(file, 0, &mut buf).unwrap_or(0);
+    nexus_user::close(file).ok();
+    buf.truncate(read);
+
+    let mut hash = 0xcbf29ce484222325u64;
+    for &b in &buf {
+        hash = (hash ^ (b as u64)).wrapping_mul(0x100000001b3);
+    }
+    if LAST_SETTINGS_HASH.swap(hash, core::sync::atomic::Ordering::Relaxed) == hash {
+        return false;
+    }
+
+    let Ok(text) = core::str::from_utf8(&buf) else {
+        return false;
+    };
+    let settings = nexus_config::Settings::parse(text);
+    let mut changed = false;
+
+    if let Some(accent_hex) = settings.get("look.accent") {
+        if let Some(col) = nexus_look::Colour::parse(accent_hex) {
+            let packed = col.packed();
+            if ACCENT.swap(packed, core::sync::atomic::Ordering::Relaxed) != packed {
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(autohide) = settings.get("desktop.dock_autohide") {
+        let want_autohide = autohide == "yes";
+        if wm::is_dock_autohide_enabled() != want_autohide {
+            wm::set_dock_autohide(want_autohide);
+            changed = true;
+        }
+    }
+
+    let brightness = settings
+        .get_number(nexus_config::key::BRIGHTNESS)
+        .map_or(100, |value| value.clamp(30, 100) as u32);
+    if BRIGHTNESS.swap(brightness, core::sync::atomic::Ordering::Relaxed) != brightness {
+        changed = true;
+    }
+    let night = settings.is_yes(nexus_config::key::NIGHT_SHIFT);
+    if NIGHT_SHIFT.swap(night, core::sync::atomic::Ordering::Relaxed) != night {
+        changed = true;
+    }
+
+    if let Some(kb) = settings.get("system.keyboard") {
+        let is_jp = kb.starts_with("ja");
+        KEYBOARD_JP.store(is_jp, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    changed
+}
+
 /// Tell a client the interface language, if one has been announced.
 fn tell_language(channel: Handle) {
     let index = LANGUAGE.load(core::sync::atomic::Ordering::Relaxed);
@@ -455,6 +685,31 @@ const LEAVE_KEY: u32 = 10;
 /// not the shift state, so a chord is not available to bind.
 const LAUNCH_KEY: u32 = 3;
 
+/// Which function key opens a window for a program built for Linux.
+///
+/// F4, the next one free after the launcher. A key rather than an entry in the
+/// launcher, deliberately: this is not something to offer somebody using the
+/// machine, it is a way to start the one translated program on this disk so
+/// that the compatibility layer can be exercised with a window on screen.
+const LINUX_KEY: u32 = 4;
+
+/// Which function key starts a Wayland compositor for Linux programs.
+///
+/// F5, and F6 starts a client for it. Two keys rather than one because the two
+/// are separate programs that find each other through a socket, and starting
+/// them together would hide the thing worth seeing: the client connects to a
+/// name, and would connect to any program that had bound it.
+const WAYLAND_SERVER_KEY: u32 = 5;
+const WAYLAND_CLIENT_KEY: u32 = 6;
+
+/// Which function key runs a SPIR-V shader.
+///
+/// F7. The program is built for Linux and is given a window like any other
+/// client; what is different about it is what it puts in the window, which is
+/// the output of a shader of the kind a graphics driver is handed. See
+/// `docs/shaders.md`.
+const SHADER_KEY: u32 = 7;
+
 /// The program this one gives surfaces to.
 const CLIENT: &[u8] = b"BIN/CLIENT.ELF";
 /// The one it runs instead, once, on a machine nobody has set up.
@@ -469,14 +724,100 @@ const WALLPAPER: &[u8] = b"BIN/WALL.ELF";
 const SETTINGS_WINDOW: &[u8] = b"BIN/SET.ELF";
 /// And the one somebody types a name into.
 const LAUNCHER: &[u8] = b"BIN/LAUNCH.ELF";
+/// And the Control Center, which is lent the settings and nothing else.
+const CONTROL: &[u8] = b"BIN/CTRL.ELF";
 /// And the one that shows what is installed and installs more.
 const STORE: &[u8] = b"BIN/STORE.ELF";
+/// And the one that unpacks what was downloaded, which has no window at all.
+const UNPACK: &[u8] = b"BIN/UNPACK.ELF";
 /// And the one that shows pictures.
 const VIEWER: &[u8] = b"BIN/VIEW.ELF";
 /// The editor.
 const EDITOR: &[u8] = b"BIN/EDIT.ELF";
+/// The file manager.
+const FILES: &[u8] = b"BIN/FILES.ELF";
 /// And the agent, which is given less than any of them.
 const ASSISTANT: &[u8] = b"BIN/ASSIST.ELF";
+/// The one that draws in three dimensions, a pixel at a time.
+///
+/// Given a surface and a channel and nothing else, which is the whole of what
+/// drawing needs. There is no graphics interface here to lend it: every pixel
+/// it puts on that surface was worked out by the processor. See
+/// `docs/three-d.md`.
+const SOLID: &[u8] = b"BIN/SOLID.ELF";
+/// The local game demo; it is not a Valve or Steam client.
+const GAME: &[u8] = b"BIN/GAME.ELF";
+/// The signed-out Steam integration preview.
+const STEAM: &[u8] = b"BIN/STEAM.ELF";
+const TASKMGR: &[u8] = b"BIN/TASKMGR.ELF";
+const CALC: &[u8] = b"BIN/CALC.ELF";
+const CUBE: &[u8] = b"BIN/CUBE.ELF";
+const DEVMGR: &[u8] = b"BIN/DEVMGR.ELF";
+const MUSIC: &[u8] = b"BIN/MUSIC.ELF";
+const PAINT: &[u8] = b"BIN/PAINT.ELF";
+const ARCHIVE: &[u8] = b"BIN/ARCHIVE.ELF";
+/// The one that says what is on the network.
+///
+/// Lent the network and nothing else -- no disk, no folder, nowhere to write.
+/// A tool that finds out what is listening has no business keeping a record of
+/// it, and one that could would be one bug away from writing that record
+/// somewhere it could be read.
+const NETOOL: &[u8] = b"BIN/NETOOL.ELF";
+/// A program built for Linux, given a window like any other client.
+///
+/// `linux:` in front of the path is the whole of what makes it different, and
+/// it is the same prefix `init` uses: it tells the spawn service which
+/// system-call interface the program speaks, because nothing in the file says.
+/// The path is an absolute one because the program is in the *Linux* root --
+/// `linux/` in the store -- rather than staged on the EFI partition with this
+/// system's own programs.
+///
+/// What it is given is a surface and a channel, which is exactly what every
+/// other client here gets. It reaches them through `/dev/nexus/display`, which
+/// is the compatibility layer turning this program's protocol into something a
+/// program that has never heard of it can use.
+const LINUX_WINDOW: &[u8] = b"linux:/usr/bin/draw";
+
+/// A program built for Linux that asks which calls this machine does not have.
+///
+/// No window and nothing lent: it makes a system call, looks at whether the
+/// answer is `ENOSYS`, and writes a line. What it needs is to be started at
+/// all, and what it produces goes to the log like any other program's output.
+///
+/// The point of it is that the gap between this machine and the Linux ABI stops
+/// being a list somebody remembered and becomes a list the machine printed.
+const LINUX_PROBE: &[u8] = b"linux:/usr/bin/probe";
+
+/// A program built for Linux that moves a file and checks where it went.
+///
+/// Separate from the probe because the probe promises to change nothing, and
+/// this one creates a file, writes to it, moves it and deletes it.
+const LINUX_FILEPROBE: &[u8] = b"linux:/usr/bin/fileprobe";
+
+/// A Wayland compositor, and a Wayland client for it.
+///
+/// Both are programs built for Linux. The first is given a window like any
+/// other client here and puts a Wayland socket at `/tmp/wayland-0`; the second
+/// connects to that name, hands the first a buffer in shared memory, and asks
+/// for it to be shown. What ends up on this machine's screen is a picture that
+/// went client -> Wayland compositor -> this compositor -> the display.
+///
+/// The second is started with **no window at all**, which is not a saving but
+/// the truth about it: a Wayland client's window is its `wl_surface`, and that
+/// lives in the Wayland compositor. Giving it a surface here would be a second
+/// window, blank, on top of the one worth looking at -- and, because starting a
+/// window moves the focus, it would take the keyboard away from the program
+/// that has to forward the keys.
+const WAYLAND_SERVER: &[u8] = b"linux:/usr/bin/wayland-server";
+const WAYLAND_CLIENT: &[u8] = b"linux:/usr/bin/wayland-client";
+
+/// A program built for Linux that fills its window by running a SPIR-V module.
+///
+/// Given a surface and a channel, like every other client. There is no graphics
+/// interface to lend it and none is asked for: every pixel in that window came
+/// out of an interpreter running the shader once per fragment.
+const SHADER_WINDOW: &[u8] = b"linux:/usr/bin/shader";
+
 /// The program that draws the strip along the bottom and says what a click in
 /// it means.
 const SHELL: &[u8] = b"BIN/SHELL.ELF";
@@ -486,7 +827,7 @@ const SHELL: &[u8] = b"BIN/SHELL.ELF";
 /// megabyte of address space set aside for a surface and an entry in a wait
 /// set: a compositor that grew both without a bound would be a compositor a
 /// client could exhaust by asking for windows.
-const CLIENTS: usize = 4;
+const CLIENTS: usize = 8;
 /// How many are started at boot.
 ///
 /// The rest are empty until somebody presses the button on the desktop. Two,
@@ -498,22 +839,9 @@ const STARTED: usize = 2;
 const GAP: u32 = 8;
 /// How tall a window's title bar is.
 ///
-/// Drawn over the top of the client's own surface rather than taking space away
-/// from it. Taking space would mean the client's surface and its window were
-/// different sizes, which is a second rectangle to keep in step for the sake of
-/// fourteen pixels a client was going to fill with its own border anyway.
-/// How tall the bar along the top of a window is.
-///
-/// A client's surface is copied whole and then this is painted over the top of
-/// it, so the first fourteen rows a program draws are lost. `nexus_ui::TITLE_BAR`
-/// is the same number, for programs that want their first line to be visible.
-///
-/// Two constants rather than one, and worth saying why: sharing it would mean
-/// this program depending on `nexus-ui`, which depends on a font -- and the
-/// reason this bar has no text on it is that the compositor deliberately has no
-/// font. Fourteen pixels of decoration is not worth that dependency. If they
-/// ever disagree the cost is cosmetic, which is the trade being made.
-const TITLE: u32 = 14;
+/// Painted over the client surface. Native applications use the shared UI
+/// constant to reserve room for the title and window controls.
+const TITLE: u32 = nexus_ui::TITLE_BAR;
 /// How large the corner is that resizes a window.
 ///
 /// Twenty and not twelve. Twelve was chosen when this program owned a fifth of
@@ -532,7 +860,11 @@ const GRIP: u32 = 20;
 /// strip was sized when it lived at the bottom of a fifth of the display, and
 /// on a screen twelve hundred tall a twenty-four-pixel bar with twenty-pixel
 /// tabs in it is a row of targets a hand has to aim at.
-const TASKBAR: u32 = 36;
+const TASKBAR: u32 = 98;
+/// The first rows of the desktop's strip are the floating top bar, shown this
+/// far below the top of the screen; the rest is the dock, at the bottom.
+const TOP_BAR: u32 = 30;
+const TOP_BAR_AT: u32 = 6;
 
 /// The smallest a window may be made.
 ///
@@ -548,13 +880,60 @@ const MIN_SIZE: u32 = 48;
 /// business, and matching the kernel's gradient exactly would mean knowing how
 /// the kernel draws -- which is the coupling this whole arrangement removes.
 const BACKGROUND: u32 = 0x0009_1428;
+const BLUR_RADIUS: u32 = 8;
+/// The most pixels blurred at once, which is what the copy and the scratch
+/// buffer it takes may be. A larger pane is clear glass, whoever paints it.
+const BLUR_LIMIT: u32 = 1024 * 1024;
+
+fn glass_window(tile: &Tile) -> bool {
+    matches!(tile.title, "Command bar" | "Appearance" | "Control Center")
+}
+
+struct Backdrop {
+    area: Region,
+    pixels: alloc::vec::Vec<u32>,
+}
+
+impl Backdrop {
+    fn capture(screen: &Screen, area: Region) -> Option<Self> {
+        let area = area.halo(screen);
+        let width = (area.right - area.left) as usize;
+        let height = (area.bottom - area.top) as usize;
+        let count = width.checked_mul(height)?;
+        if count == 0 || count > BLUR_LIMIT as usize {
+            return None;
+        }
+        let mut pixels = alloc::vec::Vec::new();
+        pixels.try_reserve_exact(count).ok()?;
+        for y in area.top..area.bottom {
+            for x in area.left..area.right {
+                let at = screen.at + (y as usize * screen.stride as usize + x as usize) * 4;
+                pixels.push(unsafe { core::ptr::read_volatile(at as *const u32) });
+            }
+        }
+        if !nexus_ui::glass::blur(&mut pixels, width, height, BLUR_RADIUS as usize) {
+            return None;
+        }
+        static REPORTED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        if !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            nexus_user::log("compositor: backdrop blur active (CPU)").ok();
+        }
+        Some(Self { area, pixels })
+    }
+
+    fn pixel(&self, x: u32, y: u32) -> u32 {
+        self.pixels[((y - self.area.top) * (self.area.right - self.area.left) + x - self.area.left)
+            as usize]
+    }
+}
 
 /// A rectangle of the display, in screen coordinates.
 ///
 /// Held as edges rather than as a position and a size, because every operation
 /// on it is a comparison of edges and an origin-plus-extent form spends its
 /// life adding the two back together.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Region {
     left: u32,
     top: u32,
@@ -563,6 +942,29 @@ struct Region {
 }
 
 impl Region {
+    fn intersects(self, other: Self) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+
+    fn halo(self, screen: &Screen) -> Self {
+        Self {
+            left: self.left.saturating_sub(BLUR_RADIUS),
+            top: self.top.saturating_sub(BLUR_RADIUS),
+            right: self
+                .right
+                .saturating_add(BLUR_RADIUS)
+                .min(screen.screen_width),
+            bottom: self
+                .bottom
+                .saturating_add(BLUR_RADIUS)
+                .min(screen.screen_height),
+        }
+    }
     /// Nothing.
     const fn nothing() -> Self {
         Self {
@@ -645,7 +1047,7 @@ fn everything(screen: &Screen) -> Region {
 
 /// Where the wallpaper is: everything above the strip.
 fn region_of_wallpaper(screen: &Screen) -> Region {
-    Region::of(screen.x, screen.y, screen.width, screen.usable_height())
+    Region::of(screen.x, screen.y, screen.width, screen.height)
 }
 
 /// The strip along the bottom.
@@ -655,7 +1057,12 @@ fn strip(screen: &Screen) -> Region {
 
 /// Where a window is.
 fn region_of(tile: &Tile) -> Region {
-    Region::of(tile.x, tile.y, tile.width, tile.height)
+    Region {
+        left: tile.x.saturating_sub(12),
+        top: tile.y.saturating_sub(12),
+        right: tile.x + tile.width + 12,
+        bottom: tile.y + tile.height + 12,
+    }
 }
 
 /// What part of its own surface a client says it changed.
@@ -762,6 +1169,9 @@ mod clip {
 
 /// What the kernel says about the display.
 struct Screen {
+    /// Where its pixels are mapped. The framebuffer, except when a title bar is
+    /// being painted for the GPU to use as a texture.
+    at: usize,
     x: u32,
     y: u32,
     width: u32,
@@ -788,6 +1198,7 @@ impl Screen {
 }
 
 /// One client, and everything this program knows about it.
+#[derive(Clone)]
 struct Tile {
     /// The channel it talks on, and the process, so its ending can be heard.
     channel: Handle,
@@ -805,13 +1216,48 @@ struct Tile {
     live: bool,
     /// Frames composited from it, for the report at the end.
     frames: u32,
+    /// Release the submitted shared buffer only after this batch is composited.
+    acknowledge: bool,
+    /// A replacement surface needs a new full-size client frame before its
+    /// presentation can be reported as complete.
+    resized: bool,
+    resize_ready: bool,
     /// Keys forwarded to it, likewise.
     keys: u32,
     /// Put away, and reachable only by its tab.
     minimised: bool,
+    restored: Option<(u32, u32, u32, u32)>,
+    title: &'static str,
+    workspace: u8,
+    /// What the client has changed since the GPU was last given this surface,
+    /// in the surface's own coordinates. Set aside rather than sent at once,
+    /// because a hidden window's changes are not worth sending until it shows.
+    stale: core::cell::Cell<Region>,
+    /// Asked to close, and not gone yet.
+    leaving: core::cell::Cell<bool>,
 }
 
 impl Tile {
+    /// Note what a `damaged` message says changed.
+    fn note_damage(&self, message: &[u8]) {
+        let whole = Region::of(0, 0, self.width, self.height);
+        let part = damaged_region(self, message);
+        let part = if message.len() < wire::DAMAGED.len() + 16 {
+            whole
+        } else if part.is_empty() {
+            return;
+        } else {
+            // From the screen's coordinates to the surface's.
+            Region {
+                left: part.left - self.x,
+                top: part.top - self.y,
+                right: part.right - self.x,
+                bottom: part.bottom - self.y,
+            }
+        };
+        self.stale.set(self.stale.get().union(part));
+    }
+
     /// Whether a point is inside this window.
     fn contains(&self, x: u32, y: u32) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
@@ -822,11 +1268,35 @@ impl Tile {
         self.contains(x, y) && y < self.y + TITLE
     }
 
+    /// Whether a point is in the close button (right Windows close button).
+    fn close_contains(&self, x: u32, y: u32) -> bool {
+        self.contains(x, y)
+            && y < self.y + TITLE
+            && x >= self.x + self.width.saturating_sub(32)
+            && x <= self.x + self.width.saturating_sub(4)
+    }
+
+    /// Whether a point is in the minimize button (right Windows minimize button).
+    fn minimize_contains(&self, x: u32, y: u32) -> bool {
+        self.contains(x, y)
+            && y < self.y + TITLE
+            && x >= self.x + self.width.saturating_sub(84)
+            && x <= self.x + self.width.saturating_sub(58)
+    }
+
+    /// Whether a point is in the maximize / restore button (right Windows maximize button).
+    fn maximize_contains(&self, x: u32, y: u32) -> bool {
+        self.contains(x, y)
+            && y < self.y + TITLE
+            && x >= self.x + self.width.saturating_sub(58)
+            && x <= self.x + self.width.saturating_sub(32)
+    }
+
     /// What to tell the desktop about this window.
     fn state(&self, focused: bool) -> u8 {
         if !self.live {
             desk::GONE
-        } else if self.minimised {
+        } else if self.workspace != wm::current_workspace() || self.minimised {
             desk::AWAY
         } else if focused {
             desk::FOCUSED
@@ -860,7 +1330,9 @@ pub extern "C" fn _start() -> ! {
 
 extern "C" fn main() -> ! {
     // Before anything allocates, which here is only the report at the end.
-    if !nexus_user::heap::init(nexus_user::heap::DEFAULT_SIZE) {
+    // Backdrop snapshots and the blur's scratch buffer are bounded separately;
+    // they need more than the small default application heap.
+    if !nexus_user::heap::init(16 * 1024 * 1024) {
         failed("compositor: FAILED: could not get a heap");
         finish();
     }
@@ -888,13 +1360,15 @@ extern "C" fn main() -> ! {
     // is in and who it belongs to.
     if !screen.configured {
         run_setup(&screen);
+    } else {
+        run_login(&screen);
     }
 
     // Two tiles side by side, with a gap around and between them. Laid out
     // before any client exists, because a client is told the size of its
     // surface and cannot be told twice.
-    let tile_width = (screen.width - GAP * (STARTED as u32 + 1)) / STARTED as u32;
-    let tile_height = screen.usable_height() - GAP * 2;
+    let tile_width = (screen.width * 2 / 5).min(700);
+    let tile_height = (screen.usable_height() * 3 / 5).min(600);
     if tile_width == 0 || tile_height == 0 {
         failed("compositor: FAILED: the rectangle it was given is too small to divide");
         finish();
@@ -908,8 +1382,8 @@ extern "C" fn main() -> ! {
 
     let mut tiles: [Option<Tile>; CLIENTS] = [const { None }; CLIENTS];
     for (index, slot) in tiles.iter_mut().enumerate().take(STARTED) {
-        let x = screen.x + GAP + (tile_width + GAP) * index as u32;
-        let y = screen.y + GAP;
+        let x = screen.x + screen.width / 12 + (tile_width / 2) * index as u32;
+        let y = screen.y + screen.usable_height() / 8 + 70 * index as u32;
         match start_client(index, x, y, tile_width, tile_height) {
             Some(tile) => *slot = Some(tile),
             None => finish(),
@@ -938,11 +1412,13 @@ extern "C" fn main() -> ! {
     };
     let shell = start_program(
         SHELL,
-        CLIENTS,
-        screen.x,
-        screen.taskbar_y(),
-        screen.width,
-        TASKBAR,
+        Placement {
+            index: CLIENTS,
+            x: screen.x,
+            y: screen.taskbar_y(),
+            width: screen.width,
+            height: TASKBAR,
+        },
         CLIENTS as u32,
         &for_shell,
     );
@@ -998,13 +1474,15 @@ fn start_wallpaper(screen: &Screen) -> Option<Tile> {
 
     let tile = start_program(
         WALLPAPER,
-        // Past every window and past the desktop, so its surface does not sit
-        // where one of theirs will go.
-        CLIENTS + 2,
-        screen.x,
-        screen.y,
-        screen.width,
-        screen.usable_height(),
+        Placement {
+            // Past every window and past the desktop, so its surface does not
+            // sit where one of theirs will go.
+            index: CLIENTS + 2,
+            x: screen.x,
+            y: screen.y,
+            width: screen.width,
+            height: screen.height,
+        },
         0,
         &lent,
     );
@@ -1032,14 +1510,16 @@ fn run_setup(screen: &Screen) {
 
     let Some(tile) = start_program(
         SETUP,
-        // The slot after every window, so its surface does not sit where a
-        // client's will go: the wizard finishes and the windows start, and two
-        // mappings at one address would be one of them writing over the other.
-        CLIENTS + 1,
-        screen.x + GAP,
-        screen.y + GAP,
-        screen.width - GAP * 2,
-        screen.usable_height() - GAP * 2,
+        Placement {
+            // The slot after every window, so its surface does not sit where a
+            // client's will go: the wizard finishes and the windows start, and
+            // two mappings at one address would be one writing over the other.
+            index: CLIENTS + 1,
+            x: screen.x + GAP,
+            y: screen.y + GAP,
+            width: screen.width - GAP * 2,
+            height: screen.usable_height() - GAP * 2,
+        },
         0,
         &[theirs],
     ) else {
@@ -1118,7 +1598,7 @@ fn run_setup(screen: &Screen) {
                     match nexus_user::receive(tile.channel, &mut message, &mut none) {
                         Ok(_) => {
                             frames += 1;
-                            composite(screen, &tile);
+                            composite(screen, &tile, false, false);
                             if nexus_user::send(tile.channel, b"shown", &[]).is_err() {
                                 finished = true;
                             }
@@ -1147,6 +1627,547 @@ fn run_setup(screen: &Screen) {
     nexus_user::close(set).ok();
 }
 
+fn read_configured_user() -> alloc::string::String {
+    let Ok(file) = nexus_user::open(SETTINGS, "settings.txt") else {
+        return alloc::string::String::from("nexus");
+    };
+    let Ok(size) = nexus_user::size(file) else {
+        nexus_user::close(file).ok();
+        return alloc::string::String::from("nexus");
+    };
+    if size == 0 || size > 8192 {
+        nexus_user::close(file).ok();
+        return alloc::string::String::from("nexus");
+    }
+    let mut buf = alloc::vec![0u8; size];
+    let read = nexus_user::read_at(file, 0, &mut buf).unwrap_or(0);
+    nexus_user::close(file).ok();
+    buf.truncate(read);
+    if let Ok(text) = core::str::from_utf8(&buf) {
+        let settings = nexus_config::Settings::parse(text);
+        if let Some(user) = settings
+            .get(nexus_config::key::USER_NAME)
+            .or_else(|| settings.get("account.user"))
+            .or_else(|| settings.get("owner"))
+        {
+            return alloc::string::String::from(user);
+        }
+    }
+    alloc::string::String::from("nexus")
+}
+
+/// What the line under the password field says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Note {
+    /// Locked, nothing typed wrong yet.
+    Ask,
+    /// The last attempt was not the password.
+    Wrong,
+    /// The account has no password, so Enter is enough.
+    NoPassword,
+    /// The greeting at boot, which continues on its own.
+    Welcome,
+}
+
+/// The lock screen and the boot greeting: the time, large, over the desktop's
+/// own picture, with the account and a field for its password.
+///
+/// Drawn straight into the framebuffer through a canvas, so it uses the same
+/// anti-aliased shapes and text as every window. `wallpaper` is the desktop's
+/// picture when there is one; at boot there is not yet, and a soft gradient in
+/// the default colours stands in for it.
+fn draw_lock_scene(
+    screen: &Screen,
+    wallpaper: Option<&Tile>,
+    user: &str,
+    typed: usize,
+    note: Note,
+) {
+    use nexus_ui::{Colour, Rect};
+    clip::set(everything(screen));
+    fill(
+        screen,
+        screen.x,
+        screen.y,
+        screen.width,
+        screen.height,
+        BACKGROUND,
+    );
+    let (width, height) = (screen.width, screen.height);
+    let base = screen.at + ((screen.y as usize * screen.stride as usize) + screen.x as usize) * 4;
+    // SAFETY: the framebuffer is mapped writable, and this rectangle is the
+    // one the kernel handed over, at the stride it said.
+    let mut canvas = unsafe { nexus_ui::Canvas::strided(base, width, height, screen.stride) };
+    match wallpaper {
+        Some(wallpaper) => composite(screen, wallpaper, false, false),
+        None => {
+            let look = nexus_look::Look::default();
+            canvas.gradient(
+                canvas.bounds(),
+                Colour(look.top.packed()),
+                Colour(look.bottom.packed()),
+            );
+        }
+    }
+    canvas.set_layer(true);
+    canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
+    if wallpaper.is_none() {
+        // Two soft discs of light for depth, in the accent's direction.
+        canvas.fill_circle_aa(
+            (width / 5) as i32,
+            (height * 4 / 5) as i32,
+            height / 2,
+            Colour(0x30ff_ffff),
+        );
+        canvas.fill_circle_aa(
+            (width * 4 / 5) as i32,
+            (height / 6) as i32,
+            height / 3,
+            Colour(0x24b8_a8f0),
+        );
+    }
+    // A veil, so white text reads over a pale picture.
+    canvas.fill_rounded(canvas.bounds(), 0, Colour(0x4a1a_2140));
+
+    let white = Colour(0x00ff_ffff);
+    let soft = Colour(0x00dc_e0f4);
+    let (clock, date) = local_clock_and_date();
+    if !clock.is_empty() {
+        let scale = if height >= 900 { 7 } else { 5 };
+        let clock_width = nexus_ui::measure_scaled(&clock, scale);
+        let clock_y = height * 18 / 100;
+        canvas.text_scaled(
+            width.saturating_sub(clock_width) / 2,
+            clock_y,
+            &clock,
+            white,
+            scale,
+        );
+        let date_width = nexus_ui::measure_scaled(&date, 2);
+        canvas.text_scaled(
+            width.saturating_sub(date_width) / 2,
+            clock_y + nexus_ui::LINE_HEIGHT * scale + 14,
+            &date,
+            soft,
+            2,
+        );
+    }
+
+    // The account: a disc in the accent with the name's first letter.
+    let accent = Colour(ACCENT.load(core::sync::atomic::Ordering::Relaxed));
+    let centre_x = (width / 2) as i32;
+    let avatar_y = (height * 56 / 100) as i32;
+    canvas.fill_circle_aa(centre_x, avatar_y, 38, Colour(0x60ff_ffff));
+    canvas.fill_circle_aa(centre_x, avatar_y, 35, accent);
+    let initial: alloc::string::String =
+        user.chars().take(1).flat_map(char::to_uppercase).collect();
+    let initial_width = nexus_ui::measure_scaled(&initial, 3);
+    canvas.text_scaled(
+        (centre_x as u32).saturating_sub(initial_width / 2),
+        (avatar_y as u32).saturating_sub(nexus_ui::LINE_HEIGHT * 3 / 2),
+        &initial,
+        white,
+        3,
+    );
+    let name_width = nexus_ui::measure(user);
+    let name_y = avatar_y as u32 + 50;
+    canvas.text(width.saturating_sub(name_width) / 2, name_y, user, white);
+
+    // The field: a glass pill with a dot for each character typed.
+    let pill = Rect::new(
+        width.saturating_sub(300) / 2,
+        name_y + 30,
+        300.min(width),
+        44,
+    );
+    canvas.fill_rounded(pill, 22, Colour(0x80ff_ffff));
+    canvas.fill_rounded(pill.inset(1), 21, Colour(0x5a14_1a34));
+    if typed > 0 {
+        let shown = typed.min(20) as u32;
+        let span = shown * 16;
+        let left = pill.x + pill.width.saturating_sub(span) / 2 + 8;
+        for index in 0..shown {
+            canvas.fill_circle_aa(
+                (left + index * 16) as i32,
+                (pill.y + pill.height / 2) as i32,
+                4,
+                white,
+            );
+        }
+    } else {
+        let placeholder = nexus_i18n::text(match note {
+            Note::Welcome => "lock.welcome",
+            Note::NoPassword => "lock.nopassword",
+            _ => "lock.enter",
+        });
+        let placeholder_width = nexus_ui::measure(placeholder);
+        canvas.text(
+            pill.x + pill.width.saturating_sub(placeholder_width) / 2,
+            pill.y + (pill.height - nexus_ui::LINE_HEIGHT) / 2,
+            placeholder,
+            soft,
+        );
+    }
+    if note == Note::Wrong {
+        let wrong = nexus_i18n::text("lock.wrong");
+        let wrong_width = nexus_ui::measure(wrong);
+        canvas.text(
+            width.saturating_sub(wrong_width) / 2,
+            pill.y + pill.height + 14,
+            wrong,
+            Colour(0x00ff_d0da),
+        );
+    }
+}
+
+/// The time and today's date, as the lock screen shows them, in the
+/// machine's timezone and language. Empty when there is no clock.
+fn local_clock_and_date() -> (alloc::string::String, alloc::string::String) {
+    const WEEKDAYS: [&str; 7] = [
+        "shell.wd.0",
+        "shell.wd.1",
+        "shell.wd.2",
+        "shell.wd.3",
+        "shell.wd.4",
+        "shell.wd.5",
+        "shell.wd.6",
+    ];
+    const MONTHS: [&str; 12] = [
+        "shell.mon.1",
+        "shell.mon.2",
+        "shell.mon.3",
+        "shell.mon.4",
+        "shell.mon.5",
+        "shell.mon.6",
+        "shell.mon.7",
+        "shell.mon.8",
+        "shell.mon.9",
+        "shell.mon.10",
+        "shell.mon.11",
+        "shell.mon.12",
+    ];
+    let settings = read_settings();
+    if let Some(language) = settings
+        .as_ref()
+        .and_then(|s| s.get(nexus_config::key::LANGUAGE))
+    {
+        nexus_i18n::set_locale(language);
+    }
+    let zone = settings
+        .as_ref()
+        .and_then(|s| s.get(nexus_config::key::TIMEZONE))
+        .and_then(nexus_time::zone_by_name)
+        .unwrap_or(&nexus_time::ZONES[0]);
+    let Ok(seconds) = nexus_user::now() else {
+        return (alloc::string::String::new(), alloc::string::String::new());
+    };
+    let local = nexus_time::local(seconds as i64, zone);
+    let days = local.unix_seconds().div_euclid(86_400);
+    let weekday = (days + 4).rem_euclid(7) as usize;
+    let month = usize::from(local.month.clamp(1, 12)) - 1;
+    let date = nexus_i18n::format(
+        "shell.date",
+        &[
+            ("weekday", &nexus_i18n::text(WEEKDAYS[weekday])),
+            ("month", &nexus_i18n::text(MONTHS[month])),
+            ("day", &local.day),
+        ],
+    );
+    (
+        alloc::format!("{:02}:{:02}", local.hour, local.minute),
+        date,
+    )
+}
+
+/// The settings file, parsed, if it reads.
+fn read_settings() -> Option<nexus_config::Settings> {
+    let file = nexus_user::open(SETTINGS, "settings.txt").ok()?;
+    let text = (|| {
+        let size = nexus_user::size(file).ok()?;
+        if size == 0 || size > 64 * 1024 {
+            return None;
+        }
+        let mut bytes = alloc::vec![0u8; size];
+        let read = nexus_user::read_at(file, 0, &mut bytes).ok()?;
+        bytes.truncate(read);
+        alloc::string::String::from_utf8(bytes).ok()
+    })();
+    nexus_user::close(file).ok();
+    text.map(|text| nexus_config::Settings::parse(&text))
+}
+
+/// What checking a typed password against the account found.
+#[derive(PartialEq, Eq)]
+enum Password {
+    Matches,
+    Wrong,
+    /// The account was set up without one.
+    NotSet,
+}
+
+/// Check a password against the salted PBKDF2 hash the setup wizard stored.
+///
+/// Fails closed: settings that will not read, or a hash that will not decode,
+/// is a wrong password rather than an open door.
+fn check_password(typed: &str) -> Password {
+    use nexus_crypto::password;
+    let Some(settings) = read_settings() else {
+        return Password::Wrong;
+    };
+    let Some(stored_hex) = settings.get(nexus_config::key::USER_HASH) else {
+        return Password::NotSet;
+    };
+    let mut salt = [0u8; password::SALT];
+    let mut stored = [0u8; password::HASH];
+    let salt_hex = settings.get(nexus_config::key::USER_SALT).unwrap_or("");
+    if nexus_config::from_hex(salt_hex, &mut salt) != password::SALT
+        || nexus_config::from_hex(stored_hex, &mut stored) != password::HASH
+    {
+        return Password::Wrong;
+    }
+    // Bounded, so a mangled settings file cannot make the lock spin for an
+    // hour; the wizard writes 4,096.
+    let rounds = settings
+        .get_number(nexus_config::key::USER_ROUNDS)
+        .map_or(password::ITERATIONS, |rounds| {
+            rounds.clamp(1, 1 << 20) as u32
+        });
+    if password::matches(typed.as_bytes(), &salt, rounds, &stored) {
+        Password::Matches
+    } else {
+        Password::Wrong
+    }
+}
+
+/// The screen is locked; this is what has been typed towards the password.
+#[derive(Default)]
+struct Lock {
+    typed: alloc::string::String,
+    wrong: bool,
+}
+
+/// Take one key while locked. Returns whether the screen unlocked.
+fn lock_key(state: &mut Lock) -> bool {
+    let mut message = [0u8; 32];
+    let mut none = [Handle(0); 1];
+    let Ok(received) = nexus_user::receive(KEYS, &mut message, &mut none) else {
+        return false;
+    };
+    if received.bytes < key::SIZE {
+        return false;
+    }
+    remember_language(&message[..received.bytes]);
+    match message[0] {
+        key::CHARACTER => {
+            if let Some(letter) = char::from_u32(read_u32(&message, 1)) {
+                if !letter.is_control() && state.typed.chars().count() < 128 {
+                    state.typed.push(letter);
+                    state.wrong = false;
+                }
+            }
+            false
+        }
+        key::BACKSPACE => {
+            state.typed.pop();
+            false
+        }
+        key::ESCAPE => {
+            forget(&mut state.typed);
+            false
+        }
+        key::ENTER => {
+            let verdict = check_password(&state.typed);
+            forget(&mut state.typed);
+            match verdict {
+                Password::Matches => true,
+                Password::NotSet => {
+                    nexus_user::log("compositor: the account has no password; unlocking").ok();
+                    true
+                }
+                Password::Wrong => {
+                    state.wrong = true;
+                    nexus_user::log("compositor: lock: wrong password").ok();
+                    false
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Clear typed secret text, overwriting it first so it does not linger in
+/// freed memory.
+fn forget(text: &mut alloc::string::String) {
+    // SAFETY: zero bytes are valid UTF-8, so the string stays well-formed.
+    unsafe { text.as_bytes_mut().fill(0) };
+    text.clear();
+}
+
+/// Draw the lock screen for this state.
+fn draw_lock(screen: &Screen, wallpaper: Option<&Tile>, state: &Lock) {
+    let user = read_configured_user();
+    let note = if state.wrong {
+        Note::Wrong
+    } else if read_settings()
+        .as_ref()
+        .is_some_and(|settings| settings.get(nexus_config::key::USER_HASH).is_none())
+    {
+        Note::NoPassword
+    } else {
+        Note::Ask
+    };
+    draw_lock_scene(screen, wallpaper, &user, state.typed.chars().count(), note);
+}
+
+/// Whether this window speaks the command bar's request protocol: four-byte
+/// asks the compositor decides on. Known by the title this program gave it,
+/// which comes from the program it started and not from the client.
+fn is_palette(tile: &Tile) -> bool {
+    matches!(tile.title, "Command bar" | "Control Center")
+}
+
+/// Close the Control Center if it is open, the second press of a toggle.
+/// Returns whether there was one to close.
+fn dismiss_control(tiles: &[Option<Tile>; CLIENTS]) -> bool {
+    let Some(control) = tiles
+        .iter()
+        .flatten()
+        // One already on its way out does not count: asking again before it has
+        // gone means open it, not close it twice.
+        .find(|tile| tile.live && !tile.leaving.get() && tile.title == "Control Center")
+    else {
+        return false;
+    };
+    control.leaving.set(true);
+    nexus_user::send(control.channel, b"dismiss", &[]).ok();
+    nexus_user::log("compositor: closed the Control Center").ok();
+    true
+}
+
+/// What brightness and Night Shift do to red, green and blue, in 256ths.
+fn grading() -> (u32, u32, u32) {
+    let brightness = BRIGHTNESS
+        .load(core::sync::atomic::Ordering::Relaxed)
+        .clamp(30, 100);
+    let scale = brightness * 256 / 100;
+    if NIGHT_SHIFT.load(core::sync::atomic::Ordering::Relaxed) {
+        (scale, scale * 222 / 256, scale * 170 / 256)
+    } else {
+        (scale, scale, scale)
+    }
+}
+
+/// Apply brightness and Night Shift to a finished part of the frame.
+///
+/// Software, on the composed pixels: it changes what is sent to the display,
+/// not a backlight. Each channel is scaled by a fixed-point factor; Night
+/// Shift keeps red and takes some green and more blue, which is what makes a
+/// screen look warm.
+fn grade(screen: &Screen, area: Region) {
+    let (red, green, blue) = grading();
+    if (red, green, blue) == (256, 256, 256) {
+        return;
+    }
+    let right = area.right.min(screen.screen_width);
+    let bottom = area.bottom.min(screen.screen_height);
+    for row in area.top..bottom {
+        let line = screen.at + row as usize * screen.stride as usize * 4;
+        for column in area.left..right {
+            let at = (line + column as usize * 4) as *mut u32;
+            // SAFETY: inside the framebuffer, which is mapped writable; the
+            // bounds were clipped to the screen above.
+            unsafe {
+                let pixel = core::ptr::read_volatile(at);
+                let r = (((pixel >> 16) & 0xff) * red) >> 8;
+                let g = (((pixel >> 8) & 0xff) * green) >> 8;
+                let b = ((pixel & 0xff) * blue) >> 8;
+                core::ptr::write_volatile(at, (pixel & 0xff00_0000) | (r << 16) | (g << 8) | b);
+            }
+        }
+    }
+}
+
+fn run_login(screen: &Screen) {
+    let username = read_configured_user();
+    nexus_user::log(&alloc::format!(
+        "compositor: second boot; showing user login screen for {username}"
+    ))
+    .ok();
+
+    draw_lock_scene(screen, None, &username, 0, Note::Welcome);
+    flush(screen, everything(screen));
+
+    let Ok(set) = nexus_user::wait_set() else {
+        return;
+    };
+    const TYPED: u64 = 1;
+    const POINTER_KEY: u64 = 2;
+    if nexus_user::watch(set, KEYS, TYPED).is_err()
+        || nexus_user::watch(set, POINTER, POINTER_KEY).is_err()
+    {
+        return;
+    }
+
+    let mut keys = [0u64; 2];
+    let mut dots = 0usize;
+    for iter in 0..400 {
+        let Ok(count) = nexus_user::wait_any_until(set, &mut keys, 50) else {
+            break;
+        };
+        if count == 0 {
+            if iter >= 12 {
+                nexus_user::log("compositor: unattended boot login auto-unlocked").ok();
+                break;
+            }
+            continue;
+        }
+        let mut unlocked = false;
+        for key in &keys[..count] {
+            if *key == TYPED {
+                let mut message = [0u8; 32];
+                let mut none = [Handle(0); 1];
+                if let Ok(received) = nexus_user::receive(KEYS, &mut message, &mut none) {
+                    if received.bytes >= key::SIZE {
+                        match message[0] {
+                            key::ENTER => {
+                                unlocked = true;
+                                break;
+                            }
+                            key::CHARACTER => {
+                                dots = (dots + 1).min(16);
+                                draw_lock_scene(screen, None, &username, dots, Note::Welcome);
+                                flush(screen, everything(screen));
+                            }
+                            key::BACKSPACE => {
+                                dots = dots.saturating_sub(1);
+                                draw_lock_scene(screen, None, &username, dots, Note::Welcome);
+                                flush(screen, everything(screen));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if *key == POINTER_KEY {
+                let mut message = [0u8; 32];
+                let mut none = [Handle(0); 1];
+                if let Ok(received) = nexus_user::receive(POINTER, &mut message, &mut none) {
+                    if received.bytes >= 3 && message[0] != 0 {
+                        unlocked = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if unlocked {
+            nexus_user::log("compositor: user login succeeded; entering desktop session").ok();
+            break;
+        }
+    }
+    nexus_user::unwatch(set, TYPED).ok();
+    nexus_user::unwatch(set, POINTER_KEY).ok();
+    nexus_user::close(set).ok();
+}
+
 /// Take the display from the kernel.
 ///
 /// One message: the rectangle this program may use and the shape of the
@@ -1171,6 +2192,7 @@ fn take_the_display() -> Option<Screen> {
     }
 
     let screen = Screen {
+        at: FRAMEBUFFER_AT,
         x: read_u32(&buffer, 0),
         y: read_u32(&buffer, 4),
         width: read_u32(&buffer, 8),
@@ -1208,6 +2230,7 @@ fn take_the_display() -> Option<Screen> {
     }
 
     let framebuffer = handles[0];
+    SCREEN_HANDLE.store(framebuffer.0, core::sync::atomic::Ordering::Release);
     let Ok(size) = nexus_user::memory_size(framebuffer) else {
         failed("compositor: FAILED: could not ask how large the framebuffer is");
         return None;
@@ -1238,11 +2261,13 @@ fn start_client(index: usize, x: u32, y: u32, width: u32, height: u32) -> Option
     // one buffer reached both and not that compositing worked.
     start_program(
         CLIENT,
-        index,
-        x,
-        y,
-        width,
-        height,
+        Placement {
+            index,
+            x,
+            y,
+            width,
+            height,
+        },
         0x40u32 + index as u32 * 0x70,
         &[],
     )
@@ -1257,6 +2282,18 @@ fn start_client(index: usize, x: u32, y: u32, width: u32, height: u32) -> Option
 /// desktop.
 /// Where documents live on the store.
 const DOCUMENTS: &str = "DOCS";
+/// And where a browser may put what it fetched. Eight and three, like the rest
+/// of the names on this disk, because a FAT32 volume is one of the places it
+/// can end up.
+const DOWNLOADS: &str = "DOWNLOAD";
+/// Where software unpacked out of a download goes.
+const SOFTWARE: &str = "SOFTWARE";
+/// Where a program built for Linux believes `/` is.
+///
+/// Lower case, because that is what the compatibility layer creates and looks
+/// in -- see `store::open_child(&top, "linux")` in the kernel's
+/// `compat::linux_files`.
+const LINUX_ROOT: &str = "linux";
 
 /// Open -- making it if it is not there -- the folder an editor may write in.
 ///
@@ -1274,6 +2311,73 @@ fn open_documents() -> Result<nexus_user::Handle, nexus_user::Error> {
         directory,
         nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER,
     );
+    nexus_user::close(directory).ok();
+    lent
+}
+
+/// Open the folder a browser may save into, making it if it is not there.
+///
+/// A folder of its own, and not the documents folder the editor is lent and
+/// certainly not the disk. A browser is the program on this machine most likely
+/// to be handed something hostile: what it fetched is somebody else's bytes
+/// under somebody else's name, and the one place it can put them should be a
+/// place where finding an unexpected file is not alarming.
+///
+/// Read, write and transfer. Not close, so a browser cannot take the folder
+/// away from the program that lent it.
+fn open_downloads() -> Result<nexus_user::Handle, nexus_user::Error> {
+    let directory = match nexus_user::open(FILESYSTEM, DOWNLOADS) {
+        Ok(directory) => directory,
+        Err(_) => nexus_user::create(FILESYSTEM, DOWNLOADS, nexus_user::Kind::Directory)?,
+    };
+    let lent = nexus_user::duplicate(
+        directory,
+        nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER,
+    );
+    nexus_user::close(directory).ok();
+    lent
+}
+
+/// Open the folder unpacked software goes into, making it if it is not there.
+///
+/// A second folder rather than the same one, because what a browser wrote and
+/// what came out of it are different things: a downloads folder is a place
+/// where an unexpected file is not alarming, and a folder of installed software
+/// is one where it is.
+///
+/// Read, write and transfer. Not close, so an unpacker cannot take the folder
+/// away from the program that lent it.
+fn open_software() -> Result<nexus_user::Handle, nexus_user::Error> {
+    let directory = match nexus_user::open(FILESYSTEM, SOFTWARE) {
+        Ok(directory) => directory,
+        Err(_) => nexus_user::create(FILESYSTEM, SOFTWARE, nexus_user::Kind::Directory)?,
+    };
+    let lent = nexus_user::duplicate(
+        directory,
+        nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER,
+    );
+    nexus_user::close(directory).ok();
+    lent
+}
+
+/// Open the root that programs built for Linux see, read only.
+///
+/// `None` when there is not one, which is an ordinary state rather than a
+/// failure: a machine that has never installed the Linux runtime has no such
+/// directory, and the unpacker's answer in that case is the same as its answer
+/// for a loader that is missing.
+///
+/// Read and transfer, and deliberately not write. The unpacker is being lent
+/// this so it can *look*, and a program that could write into the root every
+/// translated program resolves its libraries from would be a program that could
+/// replace anybody's loader.
+fn open_linux_root() -> Option<nexus_user::Handle> {
+    let directory = nexus_user::open(FILESYSTEM, LINUX_ROOT).ok()?;
+    let lent = nexus_user::duplicate(
+        directory,
+        nexus_user::rights::READ | nexus_user::rights::TRANSFER,
+    )
+    .ok();
     nexus_user::close(directory).ok();
     lent
 }
@@ -1317,13 +2421,79 @@ fn start_service(program: &[u8]) -> Option<nexus_user::Handle> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_program(
-    program: &[u8],
+/// Start a program that has no window, and give it what it needs.
+///
+/// Everything else this compositor starts is a client: it is made a surface,
+/// handed it, and draws. This is for the one kind that is not -- a program that
+/// runs, says what it did, and exits. Making it a surface it would never draw
+/// into would be making a window nobody can see and then compositing it.
+///
+/// Returns the process, so the caller can wait for it. The channel is closed
+/// here: nothing is going to be said back down it, and a channel nobody reads
+/// is a handle that keeps a dead process from being reaped.
+fn start_quiet(program: &[u8], also: &[Handle]) -> Option<Handle> {
+    if nexus_user::send(SPAWNER, program, &[]).is_err() {
+        failed("compositor: FAILED: could not reach the spawn service");
+        return None;
+    }
+    let mut reply = [0u8; 64];
+    let mut handles = [Handle(0); 2];
+    let received = match nexus_user::receive(SPAWNER, &mut reply, &mut handles) {
+        Ok(received) => received,
+        Err(_) => {
+            failed("compositor: FAILED: the spawn service did not answer");
+            return None;
+        }
+    };
+    if received.handles != 2 {
+        let text = core::str::from_utf8(&reply[..received.bytes]).unwrap_or("<not text>");
+        nexus_user::log(text).ok();
+        failed("compositor: FAILED: no program came back");
+        return None;
+    }
+    let channel = handles[0];
+    let process = handles[1];
+
+    // A word, not an empty message. "Everything in the folder" would read most
+    // naturally as sending no words at all -- the handles are the whole of what
+    // this program is given -- and the kernel will not carry that: `user_range`
+    // refuses a zero-length buffer, for every buffer, because a read of nothing
+    // is meaningless. A message of nothing is *not* meaningless, but that is a
+    // kernel-wide rule and this is not the place to argue with it, so the word
+    // is sent and it says what it means in a log.
+    if let Err(why) = nexus_user::send(channel, b"all", also) {
+        // The reason, not the fact. A send carrying handles fails whole, and it
+        // fails for several different reasons that look identical from here: a
+        // handle without the right to be passed, a message too large, a peer
+        // that has already gone. Saying which turns a guess into a fix.
+        failed(&alloc::format!(
+            "compositor: FAILED: could not give a program what it needs: {why}"
+        ));
+        nexus_user::close(channel).ok();
+        nexus_user::close(process).ok();
+        return None;
+    }
+    nexus_user::close(channel).ok();
+    Some(process)
+}
+
+/// Where a window goes, how big it is, and which slot it is.
+///
+/// Five numbers that always travel together and mean nothing apart. Grouped
+/// because this function took eight arguments, four of them a bare `u32`, and a
+/// call that swapped two of those would compile and put the window somewhere
+/// else.
+struct Placement {
     index: usize,
     x: u32,
     y: u32,
     width: u32,
     height: u32,
+}
+
+fn start_program(
+    program: &[u8],
+    at: Placement,
     third: u32,
     // Anything else the program is to be given, sent with its surface rather
     // than after it. In the same message on purpose: a program that had to read
@@ -1332,6 +2502,17 @@ fn start_program(
     // send.
     also: &[nexus_user::Handle],
 ) -> Option<Tile> {
+    // Taken apart once, here, so that the rest of this function reads as it did
+    // when the five were five parameters. The grouping exists to stop a *caller*
+    // transposing two numbers; inside, they are still five numbers.
+    let Placement {
+        index,
+        x,
+        y,
+        width,
+        height,
+    } = at;
+
     let bytes = width as usize * height as usize * 4;
     if bytes > MAX_SURFACE {
         failed("compositor: FAILED: a tile is larger than the space set aside for it");
@@ -1415,8 +2596,26 @@ fn start_program(
         height,
         live: true,
         frames: 0,
+        acknowledge: false,
+        resized: false,
+        resize_ready: false,
         keys: 0,
         minimised: false,
+        restored: None,
+        title: match program {
+            CLIENT => "NexusUI",
+            BROWSER => "Web",
+            TERMINAL => "Terminal",
+            EDITOR => "Editor",
+            LAUNCHER => "Command bar",
+            CONTROL => "Control Center",
+            SETTINGS_WINDOW => "Appearance",
+            CUBE => "GPU 3D",
+            _ => "Nexus",
+        },
+        workspace: wm::current_workspace(),
+        stale: core::cell::Cell::new(Region::nothing()),
+        leaving: core::cell::Cell::new(false),
     })
 }
 
@@ -1484,6 +2683,7 @@ fn serve(
         y: screen.y + screen.height / 2,
         held: false,
         other_held: false,
+        buttons: 0,
         beneath: [0; CURSOR * CURSOR],
         drawn: None,
         dragging: None,
@@ -1493,6 +2693,7 @@ fn serve(
     let mut moved = 0u32;
     let mut forwarded = 0u32;
     let mut ended = 0usize;
+    let mut requested_window = None;
     // Which client keys go to. A compositor without this would have to send
     // every key to everyone, which is not routing -- it is broadcasting, and it
     // is how a password ends up in a program that was only ever on screen.
@@ -1500,13 +2701,21 @@ fn serve(
     // Back to front. Windows can overlap now, so there has to be an order, and
     // a click raises what was clicked.
     let mut order: [usize; CLIENTS] = core::array::from_fn(|index| index);
+    // The windows that were started before the session began place themselves
+    // like any other.
+    wm::settle(screen, tiles, focus, &mut order);
     // How many programs the desktop has asked to start, and how many of its
     // commands changed a window.
     let mut opened = 0u32;
     let mut commanded = 0u32;
     // What the desktop was last told, so it is told again only when it differs.
     // Seeded with a state no window can be in, so the first list always goes.
-    let mut reported = [u8::MAX; CLIENTS];
+    let mut reported = ReportedState {
+        states: [u8::MAX; CLIENTS],
+        workspace: u8::MAX,
+        layout: u8::MAX,
+        occupied: u16::MAX,
+    };
     // Damage gathered over everything one wake-up brought, and composited once
     // at the end of it.
     //
@@ -1524,9 +2733,13 @@ fn serve(
     // scanout began.
     let mut pending = Region::nothing();
     let mut batched = 0u32;
+    let mut feel = Feel::new();
+    let mut meter = Meter::new();
+    let mut painter = gpu::Painter::open(screen);
 
     announce(shell, tiles, focus, &mut reported);
     repaint(
+        &mut painter,
         screen,
         tiles,
         shell,
@@ -1558,6 +2771,8 @@ fn serve(
     let mut stopping = false;
     // The screen is out. Not a power state; see `read_shell`.
     let mut asleep = false;
+    // The screen is locked: nothing but the password reaches anything.
+    let mut lock: Option<Lock> = None;
     let mut summarised = false;
     // How many frames the wallpaper has drawn, for the summary.
     let mut painted = 0u32;
@@ -1602,6 +2817,7 @@ fn serve(
         if count == 0 {
             break;
         }
+        let pointer_batch = keys[..count].contains(&KEY_POINTER);
 
         if asleep {
             // Anything at all: a key, a click, a window finishing. The screen
@@ -1612,8 +2828,20 @@ fn serve(
             pending = pending.union(everything(screen));
         }
 
+        if poll_compositor_settings() {
+            pending = pending.union(everything(screen));
+        }
+
         for key in &keys[..count] {
             if *key == KEY_KEYBOARD {
+                if let Some(state) = lock.as_mut() {
+                    if lock_key(state) {
+                        lock = None;
+                        nexus_user::log("compositor: unlocked").ok();
+                    }
+                    pending = pending.union(everything(screen));
+                    continue;
+                }
                 match read_key(set, tiles, shell, &mut focus) {
                     Some(Typed::Launch) => {
                         // Already open: bring it back rather than start a
@@ -1621,7 +2849,12 @@ fn serve(
                         // people do, and two launchers reading the same keys
                         // would be a mess neither of them could see.
                         if let Some(slot) = launcher {
-                            if matches!(tiles.get(slot), Some(Some(tile)) if tile.live) {
+                            if let Some(tile) = tiles
+                                .get_mut(slot)
+                                .and_then(Option::as_mut)
+                                .filter(|tile| tile.live)
+                            {
+                                tile.minimised = false;
                                 raise(&mut order, slot);
                                 focus = slot;
                                 pending = pending.union(everything(screen));
@@ -1630,6 +2863,34 @@ fn serve(
                         }
                         wanted = Some(Launched::Window(What::Launcher));
                     }
+                    Some(Typed::Linux) => wanted = Some(Launched::Window(What::Linux)),
+                    Some(Typed::Window(what)) => wanted = Some(Launched::Window(what)),
+                    Some(Typed::Terminal) => wanted = Some(Launched::Window(What::Terminal)),
+                    Some(Typed::Settings) => wanted = Some(Launched::Window(What::Settings)),
+                    Some(Typed::Control) => {
+                        if !dismiss_control(tiles) {
+                            wanted = Some(Launched::Window(What::Control));
+                        }
+                    }
+                    Some(Typed::CheckPainting) => {
+                        painter.ask_for_check();
+                        pending = pending.union(everything(screen));
+                    }
+                    Some(Typed::Wm(action)) => {
+                        wm::apply(action, screen, tiles, &mut focus, &mut order);
+                        announce(shell, tiles, focus, &mut reported);
+                        pending = pending.union(everything(screen));
+                    }
+                    Some(Typed::Focus) => {
+                        raise(&mut order, focus);
+                        announce(shell, tiles, focus, &mut reported);
+                        pending = pending.union(everything(screen));
+                    }
+                    Some(Typed::WaylandServer) => {
+                        wanted = Some(Launched::Window(What::WaylandServer));
+                    }
+                    Some(Typed::WaylandClient) => wanted = Some(Launched::WaylandClient),
+                    Some(Typed::Shader) => wanted = Some(Launched::Window(What::Shader)),
                     Some(typed) => {
                         if matches!(typed, Typed::Forwarded) {
                             forwarded += 1;
@@ -1647,6 +2908,13 @@ fn serve(
                 continue;
             }
 
+            if *key == KEY_POINTER && lock.is_some() {
+                // Read and dropped: a locked screen takes no clicks.
+                let mut message = [0u8; 32];
+                let mut none = [Handle(0); 1];
+                nexus_user::receive(POINTER, &mut message, &mut none).ok();
+                continue;
+            }
             if *key == KEY_POINTER {
                 match read_pointer(
                     screen,
@@ -1660,8 +2928,8 @@ fn serve(
                     // What the pointer says it changed. A movement with no
                     // button held changes nothing but the pointer itself, and
                     // that is the overwhelming majority of what a mouse sends.
-                    Some(moved_damage) => {
-                        moved += 1;
+                    Some((messages, moved_damage)) => {
+                        moved += messages;
                         announce(shell, tiles, focus, &mut reported);
                         pending = pending.union(moved_damage);
                     }
@@ -1686,7 +2954,14 @@ fn serve(
                     }
                     Some(Asked::Drew) => {
                         composited += 1;
-                        strip(screen)
+                        // The strip is shown in two places: the dock along the
+                        // bottom and the floating bar along the top.
+                        strip(screen).union(Region::of(
+                            screen.x,
+                            screen.y + TOP_BAR_AT,
+                            screen.width,
+                            TOP_BAR,
+                        ))
                     }
                     Some(Asked::Changed) => {
                         commanded += 1;
@@ -1742,9 +3017,8 @@ fn serve(
                             // moving wallpaper costing a full-screen composite
                             // every frame and costing its own area.
                             drawn = damaged_region(tile, &message[..received.bytes]);
-                            if nexus_user::send(tile.channel, b"shown", &[]).is_err() {
-                                nexus_user::unwatch(set, KEY_WALL).ok();
-                            }
+                            tile.note_damage(&message[..received.bytes]);
+                            tile.acknowledge = true;
                         }
                         painted += 1;
                         pending = pending.union(drawn);
@@ -1785,7 +3059,7 @@ fn serve(
                 let mut message = [0u8; 32];
                 let mut none = [Handle(0); 1];
                 match nexus_user::receive(tile.channel, &mut message, &mut none) {
-                    Ok(received) if Some(index) == launcher => {
+                    Ok(received) if is_palette(tile) => {
                         // The launcher is the one client whose messages are
                         // read rather than counted. What it sends is one of the
                         // same four-byte requests the desktop sends, and this
@@ -1798,28 +3072,36 @@ fn serve(
                         // a launcher that could put windows away would be a
                         // second desktop.
                         let asked = &message[..received.bytes.min(message.len())];
-                        if let Some(what) = launched(asked) {
-                            wanted = Some(what);
+                        if launcher_request(asked, &mut wanted, &mut requested_window) {
+                            // Keep the client alive until this request is safely
+                            // in the compositor's event loop. Otherwise process
+                            // exit can race the channel message and discard it.
+                            nexus_user::send(tile.channel, b"accepted", &[]).ok();
                         } else {
                             // Anything else is a frame, which it does draw.
                             tile.frames += 1;
                             composited += 1;
-                            if nexus_user::send(tile.channel, b"shown", &[]).is_err() {
-                                stop_listening(set, tile, index);
-                            }
+                            tile.acknowledge = true;
+                            tile.note_damage(wire::DAMAGED);
                             pending = pending.union(region_of(tile));
                         }
                     }
                     Ok(received) => {
                         tile.frames += 1;
                         composited += 1;
-                        // Answered, so the client knows the buffer is free
-                        // again. Without this it would redraw while this
-                        // program was still reading, which is what tearing is.
-                        if nexus_user::send(tile.channel, b"shown", &[]).is_err() {
-                            // It has gone between the message and the reply,
-                            // which is ordinary and not a failure.
-                            stop_listening(set, tile, index);
+                        // The shared surface is still needed by the repaint
+                        // below. Releasing it here permits the client to draw
+                        // over it before the compositor has consumed its frame.
+                        tile.acknowledge = true;
+                        if tile.resized
+                            && message[..received.bytes].starts_with(wire::DAMAGED)
+                            && received.bytes >= 23
+                            && read_u32(&message, 7) == 0
+                            && read_u32(&message, 11) == 0
+                            && read_u32(&message, 15) == tile.width
+                            && read_u32(&message, 19) == tile.height
+                        {
+                            tile.resize_ready = true;
                         }
                         // That window and no other, and -- when the client
                         // said so -- only the part of it that changed. This is
@@ -1828,16 +3110,62 @@ fn serve(
                         // time, and one that redraws a caret used to cost it
                         // the whole window.
                         let drawn = damaged_region(tile, &message[..received.bytes]);
+                        tile.note_damage(&message[..received.bytes]);
                         pending = pending.union(drawn);
                     }
-                    Err(_) => stop_listening(set, tile, index),
+                    Err(_error) => {
+                        stop_listening(set, tile, index);
+                    }
                 }
             } else {
+                // A launcher may have queued both a frame and its final
+                // operation before exiting. Drain ready messages before
+                // removing its channel watch; processing only one frame in
+                // this batch would otherwise discard the operation.
+                if is_palette(tile) {
+                    let mut drained = 0;
+                    // The kernel bounds an inbox at 64 messages.
+                    for _ in 0..64 {
+                        let mut ready = [0u64; 64];
+                        let Ok(count) = nexus_user::wait_any_until(set, &mut ready, 0) else {
+                            break;
+                        };
+                        if !ready[..count].contains(&channel_key(index)) {
+                            break;
+                        }
+                        let mut message = [0u8; 32];
+                        let mut none = [Handle(0); 1];
+                        let Ok(received) =
+                            nexus_user::receive(tile.channel, &mut message, &mut none)
+                        else {
+                            break;
+                        };
+                        if launcher_request(
+                            &message[..received.bytes.min(message.len())],
+                            &mut wanted,
+                            &mut requested_window,
+                        ) {
+                            drained += 1;
+                        }
+                    }
+                    if drained > 0 {
+                        nexus_user::log(&alloc::format!(
+                            "compositor: handled {drained} queued launcher request(s) after exit"
+                        ))
+                        .ok();
+                    }
+                    // A replacement window may reuse this slot; the next
+                    // command bar is found again rather than assumed.
+                    if Some(index) == launcher {
+                        launcher = None;
+                    }
+                }
                 // It has ended. Its window goes, because a dead client's last
                 // frame left on screen is a lie about what is running.
                 if tile.live {
                     tile.live = false;
                     ended += 1;
+                    wm::settle(screen, tiles, focus, &mut order);
                 }
                 nexus_user::unwatch(set, *key).ok();
                 nexus_user::unwatch(set, channel_key(index)).ok();
@@ -1854,6 +3182,22 @@ fn serve(
         // enough for anybody to see them.
         // What the launcher asked for, now that the loop over ready keys is
         // done and the tile array is nobody's to index.
+        if let Some(index) = requested_window.take() {
+            if Some(index) != launcher {
+                if let Some(tile) = tiles
+                    .get_mut(index)
+                    .and_then(Option::as_mut)
+                    .filter(|tile| tile.live)
+                {
+                    tile.minimised = false;
+                    focus = index;
+                    raise(&mut order, index);
+                    announce(shell, tiles, focus, &mut reported);
+                    pending = pending.union(everything(screen));
+                    nexus_user::log("compositor: command bar switched to an existing window").ok();
+                }
+            }
+        }
         if let Some(asked) = wanted.take() {
             match asked {
                 Launched::Window(what) => {
@@ -1869,6 +3213,98 @@ fn serve(
                         }
                         Some(_) => {}
                         None => return,
+                    }
+                }
+                Launched::WaylandClient => {
+                    // Nothing lent to it: not the disk, not the network, not a
+                    // surface. Everything it needs it gets by connecting to a
+                    // name, which is the whole point of the exercise -- and the
+                    // name is in the kernel's socket table, not the filesystem,
+                    // so a program with no filesystem can still reach it.
+                    if let Some(process) = start_quiet(WAYLAND_CLIENT, &[]) {
+                        nexus_user::log(
+                            "compositor: started a Wayland client, with no window of its own",
+                        )
+                        .ok();
+                        // Reaped straight away: nothing here waits on it, and a
+                        // handle nobody reads keeps a finished process from
+                        // being collected.
+                        nexus_user::close(process).ok();
+                    }
+                }
+                Launched::FileProbe => {
+                    if let Some(process) = start_quiet(LINUX_FILEPROBE, &[]) {
+                        nexus_user::log(
+                            "compositor: started the file check, and lent it nothing at all",
+                        )
+                        .ok();
+                        nexus_user::close(process).ok();
+                    }
+                }
+                Launched::Probe => {
+                    if let Some(process) = start_quiet(LINUX_PROBE, &[]) {
+                        nexus_user::log(
+                            "compositor: started the Linux ABI probe, and lent it nothing at all",
+                        )
+                        .ok();
+                        nexus_user::close(process).ok();
+                    }
+                }
+                Launched::Unpack => {
+                    // Two folders and nothing else. The downloads folder
+                    // **read only** -- an unpacker has no business editing what
+                    // it was asked to read, and a program that could would be
+                    // one bug away from rewriting the installer it is about to
+                    // open. The destination read and write, because that is the
+                    // whole of its job.
+                    //
+                    // Narrowed here rather than asked for there: `open_downloads`
+                    // hands out write because the browser needs it, and the
+                    // right place to take a right away is the program giving it.
+                    let downloads = open_downloads().ok().and_then(|full| {
+                        let narrowed = nexus_user::duplicate(
+                            full,
+                            nexus_user::rights::READ | nexus_user::rights::TRANSFER,
+                        )
+                        .ok();
+                        nexus_user::close(full).ok();
+                        narrowed
+                    });
+                    match (downloads, open_software().ok()) {
+                        (Some(downloads), Some(software)) => {
+                            // And the Linux root, read only, when there is one.
+                            // Without it the unpacker can read a program's
+                            // `PT_INTERP` and cannot check it -- which is how it
+                            // came to assert that a loader "this machine does
+                            // not have" for every loader it saw, including one
+                            // that had since been installed.
+                            let mut lent = alloc::vec![downloads, software];
+                            let linux = open_linux_root();
+                            if let Some(root) = linux {
+                                lent.push(root);
+                            }
+                            if let Some(process) = start_quiet(UNPACK, &lent) {
+                                nexus_user::log(if linux.is_some() {
+                                    "compositor: started the unpacker, and lent it the downloads folder to read, a folder to write, and the Linux root to look in"
+                                } else {
+                                    "compositor: started the unpacker, and lent it the downloads folder to read and a folder to write; there is no Linux root to look in"
+                                })
+                                .ok();
+                                // Reaped straight away. It is a short program and
+                                // nothing here waits on it; leaving the handle
+                                // would leave a process nobody ever collects.
+                                nexus_user::close(process).ok();
+                            }
+                        }
+                        // Said rather than silent. A launcher entry that does
+                        // nothing and reports nothing is worse than one that is
+                        // not there.
+                        _ => {
+                            nexus_user::log(
+                                "compositor: cannot unpack; there is no downloads folder or nowhere to put what comes out",
+                            )
+                            .ok();
+                        }
                     }
                 }
                 Launched::Leave => leaving = true,
@@ -1888,6 +3324,11 @@ fn serve(
                     asleep = true;
                     pending = pending.union(everything(screen));
                 }
+                Launched::Lock => {
+                    nexus_user::log("compositor: the screen is locked").ok();
+                    lock = Some(Lock::default());
+                    pending = pending.union(everything(screen));
+                }
             }
         }
 
@@ -1896,12 +3337,20 @@ fn serve(
             // built up is kept: waking repaints everything anyway, so what this
             // saves is the work of drawing frames nobody can see.
             go_dark(screen);
-            continue;
         }
 
-        if !pending.is_empty() {
+        if let (Some(state), false) = (&lock, asleep) {
+            if !pending.is_empty() {
+                draw_lock(screen, wallpaper.as_ref(), state);
+                flush(screen, everything(screen));
+                pending = Region::nothing();
+            }
+        } else if !asleep && !pending.is_empty() {
             batched += 1;
+            let started = nexus_user::uptime();
+            let before = DAMAGED.load(core::sync::atomic::Ordering::Relaxed);
             repaint(
+                &mut painter,
                 screen,
                 tiles,
                 shell,
@@ -1913,6 +3362,75 @@ fn serve(
                 pending,
             );
             pending = Region::nothing();
+            let took = nexus_user::uptime().saturating_sub(started);
+            // A frame painted twice and compared says nothing about how long
+            // painting takes.
+            if !painter.just_checked() {
+                meter.note(
+                    took,
+                    DAMAGED.load(core::sync::atomic::Ordering::Relaxed) - before,
+                    painter.name(),
+                );
+            }
+            if pointer_batch {
+                feel.frames += 1;
+                feel.total_ms += took;
+                feel.worst_ms = feel.worst_ms.max(took);
+            }
+        } else if !asleep && pointing && cursor.drawn != Some((cursor.x, cursor.y)) {
+            // Only the pointer moved, which is nearly everything a mouse
+            // does. What it covered is put back and it is drawn again where it
+            // now is -- two hundred pixels, where a repaint would redraw every
+            // window, title and shadow under it and blur a whole glass bar.
+            let started = nexus_user::uptime();
+            move_cursor(screen, &mut cursor);
+            let took = nexus_user::uptime().saturating_sub(started);
+            feel.frames += 1;
+            feel.total_ms += took;
+            feel.worst_ms = feel.worst_ms.max(took);
+        }
+        feel.report(moved);
+        // A shown reply promises that this batch has finished reading the
+        // shared surface. It must follow repaint, including for Wayland frame
+        // callbacks layered on the native display protocol. Hidden/asleep
+        // frames are released without reading them so clients can keep running.
+        for (index, tile) in tiles.iter_mut().enumerate() {
+            if let Some(tile) = tile.as_mut() {
+                if tile.resize_ready && !asleep && !tile.minimised {
+                    // Where as well as how large: windows place themselves,
+                    // so this is how a test driving the pointer from outside
+                    // finds a title bar or a corner.
+                    nexus_user::log(&alloc::format!(
+                        "compositor: resized frame presented for client {index}: {}x{} at {},{}",
+                        tile.width,
+                        tile.height,
+                        tile.x,
+                        tile.y
+                    ))
+                    .ok();
+                    tile.resize_ready = false;
+                    tile.resized = false;
+                }
+                if core::mem::take(&mut tile.acknowledge)
+                    && nexus_user::send(tile.channel, b"shown", &[]).is_err()
+                {
+                    stop_listening(set, tile, index);
+                }
+            }
+        }
+        if let Some(tile) = shell.as_mut() {
+            if core::mem::take(&mut tile.acknowledge)
+                && nexus_user::send(tile.channel, b"shown", &[]).is_err()
+            {
+                nexus_user::unwatch(set, KEY_SHELL).ok();
+            }
+        }
+        if let Some(tile) = wallpaper.as_mut() {
+            if core::mem::take(&mut tile.acknowledge)
+                && nexus_user::send(tile.channel, b"shown", &[]).is_err()
+            {
+                nexus_user::unwatch(set, KEY_WALL).ok();
+            }
         }
     }
 
@@ -2002,6 +3520,13 @@ enum What {
     Packages,
     /// The picture window, which is given the filesystem to read from.
     Pictures,
+    /// The file manager, which is given the disk and the removable drives.
+    ///
+    /// The widest thing lent to a window that is not a terminal, and worth
+    /// naming: it can read and write the store, and read and write anything
+    /// plugged in. That is what a file manager *is*, and the alternative is a
+    /// file manager that cannot move a file, which is not one.
+    Files,
     /// The editor, which is given one directory to read *and write*.
     ///
     /// The only window on this machine lent a directory it may change. Not the
@@ -2019,10 +3544,67 @@ enum What {
     /// so the authority it needs is the authority to *ask*, which every client
     /// already has, and not the authority to start anything.
     Launcher,
+    /// The Control Center: the settings directory, to switch Night Shift and
+    /// brightness, and the same session requests the command bar may make.
+    Control,
+    /// A window that says what is on the network.
+    ///
+    /// Given the network and nothing else. Read, write and transfer on the
+    /// service, and not close: a client that could close the network would be
+    /// a client that can take it away from the program that lent it.
+    Netool,
+    /// A solid turning in three dimensions, drawn by the processor.
+    ///
+    /// A surface and a channel, like every other client. Nothing is lent to it
+    /// because there is nothing to lend: this system has no graphics interface
+    /// to hand out, and the program's whole claim is that it does not need one.
+    Solid,
+    /// A local game demo unrelated to a Steam account.
+    Game,
+    /// The signed-out Steam integration preview.
+    Steam,
+    /// Task Manager & Resource Monitor.
+    TaskMgr,
+    /// Calculator & Programmer Tool.
+    Calc,
+    /// A cube drawn by the host's GPU, lent nothing: the GPU is reached
+    /// through the kernel, like the clock.
+    Cube,
+    /// Device Manager.
+    DevMgr,
+    /// Synthesizer & Music Studio.
+    Music,
+    /// Paint & Pixel Art Studio.
+    Paint,
+    /// Archive & Package Manager.
+    Archive,
+    /// A program built for Linux, given a surface and a channel like any other
+    /// client and nothing else.
+    ///
+    /// Worth saying what it is *not* given, because the answer is the point: no
+    /// filesystem, no network, no spawner. A translated program is a client
+    /// here, not a guest with its own rules, and what it can reach is what this
+    /// program handed it.
+    Linux,
+    /// A Wayland compositor for Linux programs. The client for it is not here:
+    /// it is started with no window, because its window is a surface inside
+    /// this one.
+    WaylandServer,
+    /// A window whose every pixel is the output of a SPIR-V shader.
+    Shader,
 }
 
 /// What reading from the keyboard turned out to be.
 enum Typed {
+    Wm(wm::Action),
+    Focus,
+    Terminal,
+    Settings,
+    /// Super+C: the Control Center, opened or closed.
+    Control,
+    /// Super+Shift+G: paint the screen on the GPU and on the processor, and
+    /// say in the log whether they agree.
+    CheckPainting,
     /// Nothing a client has to see: a language change, a focus move, a key for
     /// a window that has gone.
     Nothing,
@@ -2032,6 +3614,15 @@ enum Typed {
     Leave,
     /// The key that opens the launcher.
     Launch,
+    /// The key that opens a window for a program built for Linux.
+    Linux,
+    /// The keys that start a Wayland compositor and a client for it.
+    WaylandServer,
+    WaylandClient,
+    /// The key that runs a SPIR-V shader into a window.
+    Shader,
+    /// Open a specific system window by its capability.
+    Window(What),
 }
 
 /// What reading from the desktop turned out to be.
@@ -2054,6 +3645,28 @@ enum Asked {
     Sleeping,
 }
 
+/// Consume control messages in both the ordinary frame path and exit drain.
+fn launcher_request(
+    asked: &[u8],
+    wanted: &mut Option<Launched>,
+    picked: &mut Option<usize>,
+) -> bool {
+    if asked.len() == 8 && asked.starts_with(b"pick") {
+        *picked = Some(read_u32(asked, 4) as usize);
+        true
+    } else if let Some(what) = launched(asked) {
+        nexus_user::log(&alloc::format!(
+            "compositor: the launcher asked for {}",
+            core::str::from_utf8(&asked[..4]).unwrap_or("<not text>")
+        ))
+        .ok();
+        *wanted = Some(what);
+        true
+    } else {
+        false
+    }
+}
+
 /// What the launcher asked for, if it asked for anything.
 ///
 /// The same tags the desktop uses, and deliberately the same set: the launcher
@@ -2074,11 +3687,27 @@ fn launched(asked: &[u8]) -> Option<Launched> {
         tag if tag == desk::PACKAGES => Launched::Window(What::Packages),
         tag if tag == desk::PICTURES => Launched::Window(What::Pictures),
         tag if tag == desk::EDITOR => Launched::Window(What::Editor),
+        tag if tag == desk::FILES => Launched::Window(What::Files),
         tag if tag == desk::ASSIST => Launched::Window(What::Assistant),
+        tag if tag == desk::UNPACK => Launched::Unpack,
+        tag if tag == desk::SOLID => Launched::Window(What::Solid),
+        tag if tag == desk::GAME => Launched::Window(What::Game),
+        tag if tag == desk::STEAM => Launched::Window(What::Steam),
+        tag if tag == desk::TASKMGR => Launched::Window(What::TaskMgr),
+        tag if tag == desk::CALC => Launched::Window(What::Calc),
+        tag if tag == desk::CUBE => Launched::Window(What::Cube),
+        tag if tag == desk::DEVMGR => Launched::Window(What::DevMgr),
+        tag if tag == desk::MUSIC => Launched::Window(What::Music),
+        tag if tag == desk::PAINT => Launched::Window(What::Paint),
+        tag if tag == desk::ARCHIVE => Launched::Window(What::Archive),
+        tag if tag == desk::NETOOL => Launched::Window(What::Netool),
+        tag if tag == desk::PROBE => Launched::Probe,
+        tag if tag == desk::FILEPROBE => Launched::FileProbe,
         tag if tag == desk::QUIT => Launched::Leave,
         tag if tag == desk::HALT => Launched::Halt,
         tag if tag == desk::RESTART => Launched::Restart,
         tag if tag == desk::SLEEP => Launched::Sleep,
+        tag if tag == desk::LOCK => Launched::Lock,
         _ => return None,
     })
 }
@@ -2095,6 +3724,21 @@ enum Launched {
     Restart,
     /// Put the screen out.
     Sleep,
+    /// Lock the screen.
+    Lock,
+    /// Ask the machine which Linux calls it does not have. Not a window: it
+    /// asks, writes a list, and ends.
+    Probe,
+    /// Move a file and check where it went. Not a window either.
+    FileProbe,
+    /// Unpack what was downloaded. Not a window: it runs, says what it did,
+    /// and exits.
+    Unpack,
+    /// Start a Wayland client. Not a window either, and for a better reason
+    /// than the unpacker's: it *has* a window, and the window is not this
+    /// program's to give. It is a `wl_surface` in the Wayland compositor next
+    /// door, which is itself a window here.
+    WaylandClient,
 }
 
 /// Ask the kernel to stop the machine. Says whether it was accepted.
@@ -2149,6 +3793,14 @@ fn ask_power(off: bool) -> bool {
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReportedState {
+    states: [u8; CLIENTS],
+    workspace: u8,
+    layout: u8,
+    occupied: u16,
+}
+
 /// Tell the desktop which windows exist and what state each is in.
 ///
 /// Sent on every change rather than asked for, because the desktop has no way
@@ -2159,8 +3811,9 @@ fn announce(
     shell: &mut Option<Tile>,
     tiles: &[Option<Tile>; CLIENTS],
     focus: usize,
-    last: &mut [u8; CLIENTS],
+    last: &mut ReportedState,
 ) {
+    let cur_ws = wm::current_workspace();
     let mut states = [desk::GONE; CLIENTS];
     for (index, tile) in tiles.iter().enumerate() {
         states[index] = match tile {
@@ -2172,15 +3825,54 @@ fn announce(
     // a desktop told the same thing sixty times a second would redraw its strip
     // sixty times a second to show something that did not move -- which is the
     // cost this whole arrangement is supposed to avoid, moved one process along.
-    if states == *last {
+    let current_state = ReportedState {
+        states,
+        workspace: cur_ws,
+        layout: wm::layout(cur_ws).byte(),
+        occupied: wm::occupied(tiles),
+    };
+    if current_state == *last {
         return;
     }
-    *last = states;
+    *last = current_state;
+
+    // The palette gets names and slot identifiers, never handles to windows.
+    // This list follows process exit/minimise as well as window creation.
+    for (launcher_index, launcher) in tiles.iter().enumerate().filter_map(|(index, tile)| {
+        tile.as_ref()
+            .filter(|tile| tile.live && tile.title == "Command bar")
+            .map(|tile| (index, tile))
+    }) {
+        nexus_user::send(launcher.channel, b"wclr", &[]).ok();
+        for (index, tile) in tiles.iter().enumerate().filter_map(|(index, tile)| {
+            tile.as_ref()
+                .filter(|tile| tile.live)
+                .map(|tile| (index, tile))
+        }) {
+            if index == launcher_index {
+                continue;
+            }
+            let mut message = [0u8; 41];
+            message[..4].copy_from_slice(b"wrow");
+            message[4..8].copy_from_slice(&(index as u32).to_le_bytes());
+            message[8] = u8::from(tile.minimised);
+            let name = tile.title.as_bytes();
+            let length = name.len().min(32);
+            message[9..9 + length].copy_from_slice(&name[..length]);
+            nexus_user::send(launcher.channel, &message[..9 + length], &[]).ok();
+        }
+    }
 
     let Some(shell) = shell else { return };
-    let mut message = [0u8; desk::WINDOWS.len() + CLIENTS];
+    // The window states, then the desk on screen, its layout, and one bit per
+    // desk that has a window on it -- what the top bar's desk dots show.
+    let mut message = [0u8; desk::WINDOWS.len() + CLIENTS + 4];
     message[..desk::WINDOWS.len()].copy_from_slice(desk::WINDOWS);
-    message[desk::WINDOWS.len()..].copy_from_slice(&states);
+    message[desk::WINDOWS.len()..desk::WINDOWS.len() + CLIENTS].copy_from_slice(&states);
+    let tail = desk::WINDOWS.len() + CLIENTS;
+    message[tail] = cur_ws;
+    message[tail + 1] = current_state.layout;
+    message[tail + 2..tail + 4].copy_from_slice(&current_state.occupied.to_le_bytes());
     // A failure means the desktop has gone, which its process key will say.
     nexus_user::send(shell.channel, &message, &[]).ok();
 }
@@ -2214,12 +3906,8 @@ fn read_shell(
 
     if message == b"damaged" {
         desktop.frames += 1;
-        // Answered, so the desktop knows its strip is free again. The same
-        // handshake every client gets, for the same reason: without it the
-        // strip would be redrawn while this program was still reading it.
-        if nexus_user::send(desktop.channel, b"shown", &[]).is_err() {
-            nexus_user::unwatch(set, KEY_SHELL).ok();
-        }
+        desktop.acknowledge = true;
+        desktop.note_damage(message);
         return Some(Asked::Drew);
     }
 
@@ -2239,6 +3927,13 @@ fn read_shell(
         return open_window(screen, set, tiles, focus, order, What::Settings);
     }
 
+    if message == desk::CONTROL {
+        if dismiss_control(tiles) {
+            return Some(Asked::Nothing);
+        }
+        return open_window(screen, set, tiles, focus, order, What::Control);
+    }
+
     if message == desk::PACKAGES {
         return open_window(screen, set, tiles, focus, order, What::Packages);
     }
@@ -2247,12 +3942,44 @@ fn read_shell(
         return open_window(screen, set, tiles, focus, order, What::Editor);
     }
 
+    if message == desk::FILES {
+        return open_window(screen, set, tiles, focus, order, What::Files);
+    }
+
     if message == desk::PICTURES {
         return open_window(screen, set, tiles, focus, order, What::Pictures);
     }
 
     if message == desk::ASSIST {
         return open_window(screen, set, tiles, focus, order, What::Assistant);
+    }
+
+    if message == desk::CALC {
+        return open_window(screen, set, tiles, focus, order, What::Calc);
+    }
+    if message == desk::CUBE {
+        return open_window(screen, set, tiles, focus, order, What::Cube);
+    }
+    if message == desk::NETOOL {
+        return open_window(screen, set, tiles, focus, order, What::Netool);
+    }
+    if message == desk::STEAM {
+        return open_window(screen, set, tiles, focus, order, What::Steam);
+    }
+    if message == desk::TASKMGR {
+        return open_window(screen, set, tiles, focus, order, What::TaskMgr);
+    }
+    if message == desk::MUSIC {
+        return open_window(screen, set, tiles, focus, order, What::Music);
+    }
+    if message == desk::PAINT {
+        return open_window(screen, set, tiles, focus, order, What::Paint);
+    }
+    if message == desk::ARCHIVE {
+        return open_window(screen, set, tiles, focus, order, What::Archive);
+    }
+    if message == desk::DEVMGR {
+        return open_window(screen, set, tiles, focus, order, What::DevMgr);
     }
 
     if message == desk::QUIT {
@@ -2277,6 +4004,35 @@ fn read_shell(
         return Some(Asked::Sleeping);
     }
 
+    // A desk dot in the top bar: go to that desk.
+    if message.len() >= 8 && message.starts_with(desk::DESK) {
+        let target = read_u32(message, 4);
+        if target >= u32::from(wm::DESKS) {
+            return Some(Asked::Nothing);
+        }
+        wm::apply(
+            wm::Action::SwitchWorkspace(target as u8),
+            screen,
+            tiles,
+            focus,
+            order,
+        );
+        return Some(Asked::Changed);
+    }
+
+    if message.starts_with(desk::CYCLE_WORKSPACE) {
+        let cur = wm::current_workspace();
+        let next = (cur + 1) % wm::DESKS;
+        wm::apply(
+            wm::Action::SwitchWorkspace(next),
+            screen,
+            tiles,
+            focus,
+            order,
+        );
+        return Some(Asked::Changed);
+    }
+
     if message.len() >= 8 && (message.starts_with(desk::SHOW) || message.starts_with(desk::HIDE)) {
         let slot = read_u32(message, 4) as usize;
         let show = message.starts_with(desk::SHOW);
@@ -2291,6 +4047,7 @@ fn read_shell(
         }
         tile.minimised = !show;
         if show {
+            wm::set_workspace(tile.workspace);
             raise(order, slot);
             *focus = slot;
             nexus_user::log("compositor: brought a window back because the desktop asked").ok();
@@ -2323,7 +4080,7 @@ fn open_window(
     // because a gap where a tab was is a strip that reshuffles under the
     // pointer. But *only* looking for an unused slot made the window limit a
     // limit on how many windows a session could ever open rather than on how
-    // many it could have at once -- four, and then nothing would start. Found
+    // many it could have at once, and then nothing would start. Found
     // by the launcher, which is the fifth window somebody opens on a machine
     // that boots with three.
     let slot = match tiles.iter().position(Option::is_none) {
@@ -2359,9 +4116,24 @@ fn open_window(
     // Offset from the ones before it, so a new window is visibly a new window
     // and not one exactly covering another.
     let step = slot as u32 * 12;
-    let width = (screen.width / 2).min(screen.width.saturating_sub(step + GAP * 2));
-    let height =
+    let mut x = screen.x + GAP + step;
+    let mut y = screen.y + GAP + step;
+    let mut width = (screen.width / 2).min(screen.width.saturating_sub(step + GAP * 2));
+    let mut height =
         (screen.usable_height() / 2).min(screen.usable_height().saturating_sub(step + GAP * 2));
+    if matches!(&what, What::Settings) {
+        // Settings is a dense, frequently used control surface. Give it room
+        // for readable type and a real navigation rail instead of the generic
+        // half-screen utility-window size.
+        width = (screen.width.saturating_mul(3) / 5).min(screen.width.saturating_sub(GAP * 2));
+        height = (screen.usable_height().saturating_mul(3) / 5)
+            .min(screen.usable_height().saturating_sub(GAP * 2));
+        x = screen.x + screen.width.saturating_sub(width) / 2;
+        y = screen.y + screen.usable_height().saturating_sub(height) / 2;
+    }
+    if width < MIN_SIZE || height < MIN_SIZE {
+        return Some(Asked::Nothing);
+    }
     if width < MIN_SIZE || height < MIN_SIZE {
         return Some(Asked::Nothing);
     }
@@ -2376,6 +4148,244 @@ fn open_window(
             screen.y + GAP + step,
             width,
             height,
+        )?,
+        What::Netool => {
+            let Ok(theirs) = nexus_user::duplicate(
+                NETWORK,
+                nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER,
+            ) else {
+                failed("compositor: FAILED: could not lend the network to the network tool");
+                return Some(Asked::Nothing);
+            };
+            start_program(
+                NETOOL,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
+                0,
+                &[theirs],
+            )?
+        }
+        // The same call as an ordinary client, and that is the point: a
+        // renderer that needed anything more from the compositor would be a
+        // renderer with a graphics stack underneath it, and there is none.
+        What::Solid => start_program(
+            SOLID,
+            Placement {
+                index: slot,
+                x: screen.x + GAP + step,
+                y: screen.y + GAP + step,
+                width,
+                height,
+            },
+            0,
+            &[],
+        )?,
+        What::Game => {
+            let lending =
+                nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER;
+            let sound = nexus_user::duplicate(SOUND, lending).ok();
+            let mut lent = alloc::vec![];
+            if let Some(s) = sound {
+                lent.push(s);
+            }
+            start_program(
+                GAME,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
+                0,
+                &lent,
+            )?
+        }
+        What::Steam => {
+            let lending =
+                nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER;
+            let sound = nexus_user::duplicate(SOUND, lending).ok();
+            let mut lent = alloc::vec![];
+            if let Some(s) = sound {
+                lent.push(s);
+            }
+            start_program(
+                STEAM,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
+                0,
+                &lent,
+            )?
+        }
+        What::TaskMgr => {
+            let lending = nexus_user::rights::READ | nexus_user::rights::TRANSFER;
+            let machine = nexus_user::duplicate(MACHINE, lending).ok();
+            let mut lent = alloc::vec![];
+            if let Some(m) = machine {
+                lent.push(m);
+            }
+            start_program(
+                TASKMGR,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
+                0,
+                &lent,
+            )?
+        }
+        What::Calc => start_program(
+            CALC,
+            Placement {
+                index: slot,
+                x: screen.x + GAP + step,
+                y: screen.y + GAP + step,
+                width,
+                height,
+            },
+            0,
+            &[],
+        )?,
+        What::Cube => start_program(
+            CUBE,
+            Placement {
+                index: slot,
+                x: screen.x + GAP + step,
+                y: screen.y + GAP + step,
+                width,
+                height,
+            },
+            0,
+            &[],
+        )?,
+        What::DevMgr => start_program(
+            DEVMGR,
+            Placement {
+                index: slot,
+                x: screen.x + GAP + step,
+                y: screen.y + GAP + step,
+                width,
+                height,
+            },
+            0,
+            &[],
+        )?,
+        What::Music => {
+            let lending =
+                nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER;
+            let sound = nexus_user::duplicate(SOUND, lending).ok();
+            let mut lent = alloc::vec![];
+            if let Some(s) = sound {
+                lent.push(s);
+            }
+            start_program(
+                MUSIC,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
+                0,
+                &lent,
+            )?
+        }
+        What::Paint => {
+            let lending =
+                nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER;
+            let files = nexus_user::duplicate(FILESYSTEM, lending).ok();
+            let mut lent = alloc::vec![];
+            if let Some(f) = files {
+                lent.push(f);
+            }
+            start_program(
+                PAINT,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
+                0,
+                &lent,
+            )?
+        }
+        What::Archive => {
+            let lending =
+                nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER;
+            let files = nexus_user::duplicate(FILESYSTEM, lending).ok();
+            let mut lent = alloc::vec![];
+            if let Some(f) = files {
+                lent.push(f);
+            }
+            start_program(
+                ARCHIVE,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
+                0,
+                &lent,
+            )?
+        }
+        // A window for a program built for Linux. The same call as every other
+        // client and the same endowments -- one surface, one channel -- which
+        // is what makes the claim worth anything: if this needed a different
+        // path through the compositor, the compatibility layer would be a
+        // second kind of client rather than a translation.
+        What::Linux => start_program(
+            LINUX_WINDOW,
+            Placement {
+                index: slot,
+                x: screen.x + GAP + step,
+                y: screen.y + GAP + step,
+                width,
+                height,
+            },
+            0,
+            &[],
+        )?,
+        What::Shader => start_program(
+            SHADER_WINDOW,
+            Placement {
+                index: slot,
+                x: screen.x + GAP + step,
+                y: screen.y + GAP + step,
+                width,
+                height,
+            },
+            0,
+            &[],
+        )?,
+        What::WaylandServer => start_program(
+            WAYLAND_SERVER,
+            Placement {
+                index: slot,
+                x: screen.x + GAP + step,
+                y: screen.y + GAP + step,
+                width,
+                height,
+            },
+            0,
+            &[],
         )?,
         What::Browser => {
             // The network goes with the surface, in the same message. Read and
@@ -2408,19 +4418,43 @@ fn open_window(
                 )
                 .ok();
             }
-            let mut lent = alloc::vec::Vec::with_capacity(2);
+            // And somewhere to save what it fetched. A folder of its own,
+            // because a browser is the program most likely to be handed
+            // somebody else's bytes under somebody else's name, and the place
+            // it puts them should be one where an unexpected file is not
+            // alarming. Not fatal either: a browser without it says it cannot
+            // save rather than failing to start.
+            let downloads = open_downloads().ok();
+            if downloads.is_none() {
+                nexus_user::log("compositor: no downloads folder; this browser cannot save").ok();
+            }
+
+            // Which of the two optional handles are actually here, said in the
+            // message rather than left to be counted. Counting is what breaks:
+            // a machine with no root store but a downloads folder would hand
+            // the folder over in the slot where the browser expects
+            // certificates, and the browser would try to verify a connection
+            // against a directory.
+            let mut lent = alloc::vec::Vec::with_capacity(3);
             lent.push(theirs);
             if let Some(roots) = roots {
                 lent.push(roots);
             }
+            if let Some(downloads) = downloads {
+                lent.push(downloads);
+            }
+            let carrying = u32::from(roots.is_some()) | (u32::from(downloads.is_some()) << 1);
+
             start_program(
                 BROWSER,
-                slot,
-                screen.x + GAP + step,
-                screen.y + GAP + step,
-                width,
-                height,
-                0,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
+                carrying,
                 &lent,
             )?
         }
@@ -2453,11 +4487,13 @@ fn open_window(
             };
             start_program(
                 TERMINAL,
-                slot,
-                screen.x + GAP + step,
-                screen.y + GAP + step,
-                width,
-                height,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
                 0,
                 &[files, spawner, sound, machine, network, removable],
             )?
@@ -2477,11 +4513,13 @@ fn open_window(
             };
             start_program(
                 SETTINGS_WINDOW,
-                slot,
-                screen.x + GAP + step,
-                screen.y + GAP + step,
-                width,
-                height,
+                Placement {
+                    index: slot,
+                    x,
+                    y,
+                    width,
+                    height,
+                },
                 0,
                 &[theirs],
             )?
@@ -2503,13 +4541,38 @@ fn open_window(
             };
             start_program(
                 STORE,
-                slot,
-                screen.x + GAP + step,
-                screen.y + GAP + step,
-                width,
-                height,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
                 0,
                 &[files, record],
+            )?
+        }
+        What::Files => {
+            let lending =
+                nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER;
+            let (Ok(files), Ok(drives)) = (
+                nexus_user::duplicate(FILESYSTEM, lending),
+                nexus_user::duplicate(REMOVABLE, lending),
+            ) else {
+                failed("compositor: FAILED: could not lend a file manager what it needs");
+                return Some(Asked::Nothing);
+            };
+            start_program(
+                FILES,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
+                0,
+                &[files, drives],
             )?
         }
         What::Editor => {
@@ -2524,11 +4587,13 @@ fn open_window(
             };
             start_program(
                 EDITOR,
-                slot,
-                screen.x + GAP + step,
-                screen.y + GAP + step,
-                width,
-                height,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
                 0,
                 &[documents],
             )?
@@ -2547,11 +4612,13 @@ fn open_window(
             };
             start_program(
                 VIEWER,
-                slot,
-                screen.x + GAP + step,
-                screen.y + GAP + step,
-                width,
-                height,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
                 0,
                 &[files],
             )?
@@ -2600,13 +4667,42 @@ fn open_window(
             let lent_slice = lent.leak();
             start_program(
                 ASSISTANT,
-                slot,
-                screen.x + GAP + step,
-                screen.y + GAP + step,
-                width,
-                height,
+                Placement {
+                    index: slot,
+                    x: screen.x + GAP + step,
+                    y: screen.y + GAP + step,
+                    width,
+                    height,
+                },
                 0,
                 lent_slice,
+            )?
+        }
+        What::Control => {
+            // The settings directory, read and write, as the settings window
+            // has it: Night Shift and brightness are lines in that file.
+            let Ok(theirs) = nexus_user::duplicate(
+                SETTINGS,
+                nexus_user::rights::READ | nexus_user::rights::WRITE | nexus_user::rights::TRANSFER,
+            ) else {
+                failed("compositor: FAILED: could not lend the settings to the Control Center");
+                return Some(Asked::Nothing);
+            };
+            // Under the right-hand end of the top bar, where a person looks
+            // for it, and a fixed size: it is a panel, not a document.
+            let wide = 380u32.min(screen.width.saturating_sub(GAP * 2));
+            let tall = 452u32.min(screen.usable_height().saturating_sub(GAP * 2));
+            start_program(
+                CONTROL,
+                Placement {
+                    index: slot,
+                    x: screen.x + screen.width.saturating_sub(wide + 12),
+                    y: screen.y + wm::TOP_RESERVED + 4,
+                    width: wide,
+                    height: tall,
+                },
+                0,
+                &[theirs],
             )?
         }
         What::Launcher => {
@@ -2616,16 +4712,17 @@ fn open_window(
             // launcher is a thing somebody is looking straight at for two
             // seconds, and having it appear wherever the next free slot happens
             // to put it would mean hunting for it every time.
-            let wide = (screen.width / 2).clamp(MIN_SIZE, screen.width.saturating_sub(GAP * 2));
-            let tall = (screen.usable_height() * 2 / 3)
-                .clamp(MIN_SIZE, screen.usable_height().saturating_sub(GAP * 2));
+            let wide = 620u32.clamp(MIN_SIZE, screen.width.saturating_sub(GAP * 2));
+            let tall = 360u32.clamp(MIN_SIZE, screen.usable_height().saturating_sub(GAP * 2));
             start_program(
                 LAUNCHER,
-                slot,
-                screen.x + (screen.width.saturating_sub(wide)) / 2,
-                screen.y + (screen.usable_height().saturating_sub(tall)) / 3,
-                wide,
-                tall,
+                Placement {
+                    index: slot,
+                    x: screen.x + (screen.width.saturating_sub(wide)) / 2,
+                    y: screen.y + (screen.usable_height().saturating_sub(tall)) / 3,
+                    width: wide,
+                    height: tall,
+                },
                 0,
                 &[],
             )?
@@ -2640,6 +4737,8 @@ fn open_window(
     tiles[slot] = Some(tile);
     raise(order, slot);
     *focus = slot;
+    // Windows place themselves: the desk's layout makes room for this one.
+    wm::settle(screen, tiles, *focus, order);
     nexus_user::log(&alloc::format!(
         "{} in slot {slot}, {width}x{height}",
         match what {
@@ -2652,10 +4751,56 @@ fn open_window(
             What::Packages => "compositor: started the packages, and lent them the disk",
             What::Pictures => "compositor: started a picture window, and lent it the disk to read",
             What::Editor => "compositor: started an editor, and lent it the documents folder",
+            What::Files => {
+                "compositor: started a file manager, and lent it the disk and the drives"
+            }
+            What::Solid => {
+                "compositor: started the three-dimensional drawing, and gave it a surface"
+            }
+            What::Game => {
+                "compositor: started the local game demo"
+            }
+            What::Steam => {
+                "compositor: started the Steam integration preview"
+            }
+            What::TaskMgr => {
+                "compositor: started the task manager and performance monitor"
+            }
+            What::Calc => {
+                "compositor: started the graphical calculator"
+            }
+            What::Cube => {
+                "compositor: started the GPU cube, which draws through virgl into its own surface"
+            }
+            What::DevMgr => {
+                "compositor: started the hardware device manager"
+            }
+            What::Music => {
+                "compositor: started the synthesizer and music studio"
+            }
+            What::Paint => {
+                "compositor: started the paint and pixel art studio"
+            }
+            What::Archive => {
+                "compositor: started the archive and package manager"
+            }
+            What::Netool => {
+                "compositor: started the network tool, and lent it the network and nothing else"
+            }
+            What::Linux => {
+                "compositor: started a program built for Linux, and gave it a surface"
+            }
+            What::WaylandServer => {
+                "compositor: started a Wayland compositor for Linux programs"
+            }
+            What::Shader => {
+                "compositor: started a program that fills its window with a SPIR-V shader"
+            }
             What::Assistant => {
                 "compositor: started the agent, and lent it the disk to read and nothing to write"
             }
             What::Launcher => "compositor: started the launcher, and lent it nothing at all",
+            What::Control => "compositor: opened the Control Center, and lent it the settings",
         }
     ))
     .ok();
@@ -2692,7 +4837,82 @@ fn read_key(
         return None;
     }
 
-    // Not a key at all: the kernel saying what the interface language is now.
+    // Super chords are desktop actions; ordinary typed text stays private to
+    // the focused client.
+    if message[0] == key::SUPER {
+        let chord = read_u32(&message, 1);
+        if let Some(action) = wm::chord(chord) {
+            return Some(Typed::Wm(action));
+        }
+        match chord & 0xffff {
+            0x20 => {
+                nexus_user::log("compositor: Super+Space opens the command bar").ok();
+                return Some(Typed::Launch);
+            }
+            0x100 => {
+                // Super+Enter makes the focused window the main one. With no
+                // window to promote it is the quickest way to a terminal.
+                if wm::can_make_main(tiles, *focus) {
+                    nexus_user::log("compositor: Super+Enter makes the focused window main").ok();
+                    return Some(Typed::Wm(wm::Action::MakeMain));
+                }
+                nexus_user::log("compositor: Super+Enter opens a terminal").ok();
+                return Some(Typed::Terminal);
+            }
+            0x63 => {
+                nexus_user::log("compositor: Super+C toggles the Control Center").ok();
+                return Some(Typed::Control);
+            }
+            // Super+comma: the full Settings, for what the Control Center
+            // does not hold.
+            0x2c => return Some(Typed::Settings),
+            0x72 => return Some(Typed::Launch),
+            0x65 => return Some(Typed::Window(What::Files)),
+            0x62 => return Some(Typed::Window(What::Browser)),
+            0x74 => {
+                nexus_user::log("compositor: Super+T opens a terminal").ok();
+                return Some(Typed::Terminal);
+            }
+            0x61 => return Some(Typed::Window(What::Assistant)),
+            0x6d => return Some(Typed::Window(What::Music)),
+            0x70 => return Some(Typed::Window(What::Paint)),
+            0x73 => return Some(Typed::Window(What::Steam)),
+            0x78 => return Some(Typed::Window(What::TaskMgr)),
+            0x6b => return Some(Typed::Window(What::Calc)),
+            0x67 if chord & 0x10000 != 0 => return Some(Typed::CheckPainting),
+            0x71 if chord & 0x10000 != 0 => {
+                if let Some(tile) = tiles
+                    .get(*focus)
+                    .and_then(Option::as_ref)
+                    .filter(|tile| tile.live && !tile.minimised)
+                {
+                    nexus_user::send(tile.channel, b"close", &[]).ok();
+                    nexus_user::log("compositor: Super+Shift+Q requested closing").ok();
+                }
+                return Some(Typed::Nothing);
+            }
+            0x110..=0x113 => {
+                let cur_ws = wm::current_workspace();
+                let backwards = matches!(chord & 0xffff, 0x110 | 0x112);
+                for step in 1..=CLIENTS {
+                    let candidate = if backwards {
+                        (*focus + CLIENTS - step) % CLIENTS
+                    } else {
+                        (*focus + step) % CLIENTS
+                    };
+                    if matches!(tiles.get(candidate), Some(Some(tile)) if tile.live && !tile.minimised && tile.workspace == cur_ws)
+                    {
+                        *focus = candidate;
+                        nexus_user::log("compositor: Super+arrow moved focus").ok();
+                        return Some(Typed::Focus);
+                    }
+                }
+                return Some(Typed::Nothing);
+            }
+            _ => return Some(Typed::Nothing),
+        }
+    }
+    // Not a key: the kernel saying which interface language is now selected.
     // It goes to the desktop, which draws words, and to nobody else -- a client
     // drawing a gradient has nothing to do with it, and forwarding it as though
     // it were a keystroke would put a byte nobody expects into every window.
@@ -2728,12 +4948,33 @@ fn read_key(
         return Some(Typed::Launch);
     }
 
+    // And the same for the Linux window, for the same reason: it is addressed
+    // to the session rather than to whatever has focus.
+    if message[0] == key::FUNCTION && read_u32(&message, 1) == LINUX_KEY {
+        nexus_user::log("compositor: somebody asked for a window for a Linux program").ok();
+        return Some(Typed::Linux);
+    }
+
+    if message[0] == key::FUNCTION && read_u32(&message, 1) == WAYLAND_SERVER_KEY {
+        nexus_user::log("compositor: somebody asked for a Wayland compositor").ok();
+        return Some(Typed::WaylandServer);
+    }
+    if message[0] == key::FUNCTION && read_u32(&message, 1) == WAYLAND_CLIENT_KEY {
+        nexus_user::log("compositor: somebody asked for a Wayland client").ok();
+        return Some(Typed::WaylandClient);
+    }
+    if message[0] == key::FUNCTION && read_u32(&message, 1) == SHADER_KEY {
+        nexus_user::log("compositor: somebody asked for a window drawn by a shader").ok();
+        return Some(Typed::Shader);
+    }
+
     if message[0] == key::TAB {
-        // Round-robin over the clients that are still alive. A focus that could
-        // land on a dead client would send its keys nowhere.
+        // Round-robin over the clients that are still alive on the current workspace.
+        let cur_ws = wm::current_workspace();
         for step in 1..=CLIENTS {
             let candidate = (*focus + step) % CLIENTS;
-            if matches!(tiles.get(candidate), Some(Some(tile)) if tile.live) {
+            if matches!(tiles.get(candidate), Some(Some(tile)) if tile.live && !tile.minimised && tile.workspace == cur_ws)
+            {
                 *focus = candidate;
                 break;
             }
@@ -2775,8 +5016,22 @@ fn read_key(
 /// button went down and has no idea what it went down on.
 ///
 /// Returns what changed on screen, or `None` to stop. The pointer's own
-/// rectangle is not included: every repaint covers that anyway, because the
-/// pixels underneath it have to be repainted before it is drawn again.
+/// rectangle is not included: the pointer is put back and drawn again on its
+/// own, without repainting the scene, whenever it is the only thing that
+/// moved.
+///
+/// Everything queued is taken, not one movement. A mouse reports a hundred
+/// times a second or more, and a frame here can take longer than a report --
+/// so a compositor that read one movement per frame fell further behind the
+/// hand with every frame, until the queue was full and the kernel had to hold
+/// movements back. The pointer then trailed the hand by seconds. What is
+/// queued is now read in one go, the pointer follows every step of it, and
+/// what the movement *does* -- a window carried, a corner dragged -- happens
+/// once for the lot, at where the pointer ended up.
+///
+/// Presses and releases are never folded together: a movement whose buttons
+/// differ from the last is acted on where it happened, after whatever was
+/// owed with the old buttons, so a click is never moved and never lost.
 fn read_pointer(
     screen: &Screen,
     set: Handle,
@@ -2785,23 +5040,81 @@ fn read_pointer(
     cursor: &mut Pointer,
     focus: &mut usize,
     order: &mut [usize; CLIENTS],
-) -> Option<Region> {
-    let mut message = [0u8; 32];
-    let mut none = [Handle(0); 1];
-    let Ok(received) = nexus_user::receive(POINTER, &mut message, &mut none) else {
-        // The kernel has stopped sending; there is still a screen to composite.
-        nexus_user::unwatch(set, KEY_POINTER).ok();
-        return Some(Region::nothing());
-    };
-    if received.bytes < pointer::SIZE {
-        failed("compositor: FAILED: a pointer movement arrived in the wrong shape");
-        return None;
+) -> Option<(u32, Region)> {
+    let mut damage = Region::nothing();
+    let mut messages = 0u32;
+    // Movement read with unchanged buttons and not yet acted on.
+    let mut owed = false;
+    // The kernel bounds an inbox at 64 messages; anything that arrives while
+    // these are read is for the next turn round the loop.
+    for _ in 0..64 {
+        if messages > 0 && !pointer_ready(set) {
+            break;
+        }
+        let mut message = [0u8; 32];
+        let mut none = [Handle(0); 1];
+        let Ok(received) = nexus_user::receive(POINTER, &mut message, &mut none) else {
+            // The kernel has stopped sending; there is still a screen to
+            // composite.
+            nexus_user::unwatch(set, KEY_POINTER).ok();
+            break;
+        };
+        if received.bytes < pointer::SIZE {
+            failed("compositor: FAILED: a pointer movement arrived in the wrong shape");
+            return None;
+        }
+        messages += 1;
+        nudge(screen, cursor, read_i32(&message, 0), read_i32(&message, 4));
+        let buttons = read_u32(&message, 8);
+        if buttons == cursor.buttons {
+            owed = true;
+            continue;
+        }
+        if owed {
+            damage = damage.union(act_on_pointer(
+                screen,
+                tiles,
+                shell,
+                cursor,
+                focus,
+                order,
+                cursor.buttons,
+            )?);
+            owed = false;
+        }
+        damage = damage.union(act_on_pointer(
+            screen, tiles, shell, cursor, focus, order, buttons,
+        )?);
     }
+    if owed {
+        damage = damage.union(act_on_pointer(
+            screen,
+            tiles,
+            shell,
+            cursor,
+            focus,
+            order,
+            cursor.buttons,
+        )?);
+    }
+    Some((messages, damage))
+}
 
-    let dx = read_i32(&message, 0);
-    let dy = read_i32(&message, 4);
-    let buttons = read_u32(&message, 8);
+/// Whether another pointer movement is already queued.
+fn pointer_ready(set: Handle) -> bool {
+    let mut ready = [0u64; 64];
+    matches!(
+        nexus_user::wait_any_until(set, &mut ready, 0),
+        Ok(count) if ready[..count].contains(&KEY_POINTER)
+    )
+}
 
+/// Move the pointer by one report's worth.
+///
+/// One report at a time, clamped each time, rather than summed and clamped
+/// once: a pointer pushed into an edge stops there, and coming back from it
+/// has to start at the edge rather than from wherever the sum had gone.
+fn nudge(screen: &Screen, cursor: &mut Pointer, dx: i32, dy: i32) {
     // Clamped to the rectangle this program owns. A pointer that could leave it
     // would be drawn over the kernel's panel, which this program does not own
     // and must not touch.
@@ -2818,13 +5131,27 @@ fn read_pointer(
         screen.y,
         screen.y + screen.height - CURSOR as u32,
     );
+}
 
+/// Do what the buttons say, with the pointer where it now is.
+///
+/// Returns what changed on screen besides the pointer itself, or `None` to
+/// stop.
+fn act_on_pointer(
+    screen: &Screen,
+    tiles: &mut [Option<Tile>; CLIENTS],
+    shell: &mut Option<Tile>,
+    cursor: &mut Pointer,
+    focus: &mut usize,
+    order: &mut [usize; CLIENTS],
+    buttons: u32,
+) -> Option<Region> {
+    cursor.buttons = buttons;
     let pressed = buttons & pointer::LEFT != 0;
     let put_away = buttons & pointer::RIGHT != 0;
-    // Nothing, until something is found to have changed. A bare movement is by
-    // far the commonest thing a mouse sends and it changes no window at all.
     let mut damage = Region::nothing();
 
+    let cur_ws = wm::current_workspace();
     // The right button on a title bar puts a window away. Checked before the
     // left button's business, because the two are different acts and a window
     // being minimised is not a window being raised.
@@ -2833,7 +5160,11 @@ fn read_pointer(
             let Some(Some(tile)) = tiles.get_mut(index) else {
                 continue;
             };
-            if tile.live && !tile.minimised && tile.title_contains(cursor.x, cursor.y) {
+            if tile.live
+                && !tile.minimised
+                && tile.workspace == cur_ws
+                && tile.title_contains(cursor.x, cursor.y)
+            {
                 tile.minimised = true;
                 cursor.dragging = None;
                 // Where it was, so that what was behind it comes back.
@@ -2853,13 +5184,23 @@ fn read_pointer(
     //
     // Checked before the windows are: windows are clamped above the strip, so
     // nothing else can be there.
-    if pressed && !cursor.held && cursor.y >= screen.taskbar_y() {
+    let in_top_bar =
+        cursor.y >= screen.y + TOP_BAR_AT && cursor.y < screen.y + TOP_BAR_AT + TOP_BAR;
+    let dock_visible = !wm::is_dock_autohide_enabled() || cursor.y >= screen.taskbar_y();
+    if pressed
+        && !cursor.held
+        && ((dock_visible && cursor.y >= screen.taskbar_y() + TOP_BAR) || in_top_bar)
+    {
         cursor.held = true;
         if let Some(shell) = shell {
             let mut message = [0u8; desk::CLICK.len() + 8];
             message[..desk::CLICK.len()].copy_from_slice(desk::CLICK);
             let local_x = cursor.x - screen.x;
-            let local_y = cursor.y - screen.taskbar_y();
+            let local_y = if in_top_bar {
+                cursor.y - screen.y - TOP_BAR_AT
+            } else {
+                cursor.y - screen.taskbar_y()
+            };
             message[3..7].copy_from_slice(&local_x.to_le_bytes());
             message[7..11].copy_from_slice(&local_y.to_le_bytes());
             if nexus_user::send(shell.channel, &message, &[]).is_ok() {
@@ -2877,14 +5218,36 @@ fn read_pointer(
         // the other way would give focus to the window *under* the one that was
         // clicked, which looks like the click going through it.
         for &index in order.iter().rev() {
-            let Some(tile) = tiles.get(index).and_then(Option::as_ref) else {
+            let Some(tile) = tiles.get_mut(index).and_then(Option::as_mut) else {
                 continue;
             };
-            if !tile.live || tile.minimised || !tile.contains(cursor.x, cursor.y) {
+            if !tile.live
+                || tile.minimised
+                || tile.workspace != cur_ws
+                || !tile.contains(cursor.x, cursor.y)
+            {
                 continue;
             }
 
-            if tile.grip_contains(cursor.x, cursor.y) {
+            if tile.close_contains(cursor.x, cursor.y) {
+                nexus_user::send(tile.channel, b"close", &[]).ok();
+                tile.live = false;
+                tile.minimised = true;
+                damage = damage.union(region_of(tile));
+                nexus_user::log("compositor: window closed via button").ok();
+                break;
+            } else if tile.minimize_contains(cursor.x, cursor.y) {
+                tile.minimised = true;
+                cursor.dragging = None;
+                damage = damage.union(region_of(tile));
+                nexus_user::log("compositor: window minimized via button").ok();
+                break;
+            } else if tile.maximize_contains(cursor.x, cursor.y) {
+                wm::apply(wm::Action::Maximize, screen, tiles, focus, order);
+                damage = everything(screen);
+                nexus_user::log("compositor: window maximized via button").ok();
+                break;
+            } else if tile.grip_contains(cursor.x, cursor.y) {
                 cursor.dragging = Some(Drag {
                     tile: index,
                     doing: Doing::Resizing,
@@ -2902,6 +5265,18 @@ fn read_pointer(
                     grab_y: cursor.y - tile.y,
                     announced: false,
                 });
+            } else {
+                // Client content click: forward to application
+                let local_x = cursor.x.saturating_sub(tile.x);
+                let local_y = cursor.y.saturating_sub(tile.y);
+                if local_y >= TITLE {
+                    let content_y = local_y - TITLE;
+                    let mut click_msg = [0u8; 12];
+                    click_msg[..4].copy_from_slice(b"mclk");
+                    click_msg[4..8].copy_from_slice(&local_x.to_le_bytes());
+                    click_msg[8..12].copy_from_slice(&content_y.to_le_bytes());
+                    nexus_user::send(tile.channel, &click_msg, &[]).ok();
+                }
             }
 
             // Raising changes what covers what, and the ring moves off
@@ -2943,7 +5318,7 @@ fn read_pointer(
                     let moved_x = clamp(wanted_x, screen.x, screen.x + screen.width - tile.width);
                     let moved_y = clamp(
                         wanted_y,
-                        screen.y,
+                        screen.y + wm::TOP_RESERVED,
                         screen.taskbar_y().saturating_sub(tile.height),
                     );
                     if moved_x != tile.x || moved_y != tile.y {
@@ -3037,18 +5412,31 @@ fn resize(index: usize, tile: &mut Tile, width: u32, height: u32) -> Result<(), 
         return Ok(());
     }
 
-    // What still fits, row by row. The two are packed to different widths, so
-    // there is no copying them as one run.
-    let keep_width = width.min(tile.width) as usize;
-    let keep_height = height.min(tile.height) as usize;
-    for row in 0..keep_height {
-        let from = tile.mapped_at + row * tile.width as usize * 4;
+    // Keep a complete filtered preview until the client submits its new size.
+    // Copying only the old overlap left black strips on a growing window.
+    for row in 0..height as usize {
         let to = staging + row * width as usize * 4;
-        for column in 0..keep_width {
-            // SAFETY: both surfaces are mapped and writable here, and the
-            // offsets are inside the smaller of the two in each direction.
+        for column in 0..width as usize {
+            let pixel = nexus_ui::resample_pixel(
+                tile.width,
+                tile.height,
+                width,
+                height,
+                column as u32,
+                row as u32,
+                |x, y| {
+                    // SAFETY: sampled coordinates are bounded to the old surface.
+                    unsafe {
+                        core::ptr::read_volatile(
+                            (tile.mapped_at + (y as usize * tile.width as usize + x as usize) * 4)
+                                as *const u32,
+                        )
+                    }
+                },
+            );
+            // SAFETY: the new surface is mapped, exclusively initialized here,
+            // and these coordinates are bounded to its requested dimensions.
             unsafe {
-                let pixel = core::ptr::read_volatile((from + column * 4) as *const u32);
                 core::ptr::write_volatile((to + column * 4) as *mut u32, pixel);
             }
         }
@@ -3095,6 +5483,8 @@ fn resize(index: usize, tile: &mut Tile, width: u32, height: u32) -> Result<(), 
     tile.surface = fresh;
     tile.width = width;
     tile.height = height;
+    tile.resized = true;
+    tile.resize_ready = false;
     Ok(())
 }
 
@@ -3157,6 +5547,7 @@ fn say_goodnight(screen: &Screen) {
 
 #[allow(clippy::too_many_arguments)]
 fn repaint(
+    painter: &mut gpu::Painter,
     screen: &Screen,
     tiles: &[Option<Tile>; CLIENTS],
     shell: &Option<Tile>,
@@ -3179,21 +5570,147 @@ fn repaint(
     // covers are freshly painted before it is drawn again. Without that, the
     // saved pixels underneath it would be saved from a framebuffer that already
     // had a pointer in it, and the pointer would smear.
-    let damage = damage.union(Region::of(cursor.x, cursor.y, CURSOR as u32, CURSOR as u32));
-    let damage = damage.union(Region::nothing()); // keep the bounds sane
+    //
+    // And before anything is drawn, the pointer comes off the screen: what it
+    // covered goes back where it was. A glass pane samples the framebuffer
+    // around what it repaints, and a pointer left there would be blurred into
+    // the glass; a pointer that has moved since would otherwise be left behind
+    // wherever the damage does not reach.
+    let uncovered = restore_cursor(screen, cursor);
+    let mut damage = damage.union(Region::of(cursor.x, cursor.y, CURSOR as u32, CURSOR as u32));
+    let scene = gpu::Scene {
+        screen,
+        tiles,
+        shell,
+        wallpaper,
+        order,
+        focus,
+        dock: !wm::is_dock_autohide_enabled() || cursor.y >= screen.taskbar_y(),
+    };
+    // A frame the GPU is checked on is the whole screen, from both painters.
+    let checking = painter.due(&scene);
+    if checking {
+        damage = everything(screen);
+    }
+    // The desktop owns one surface, projected to two places. Its former top
+    // strip is now the screen's top bar, so its damage must follow it too.
+    if shell.is_some()
+        && damage.intersects(Region::of(
+            screen.x,
+            screen.taskbar_y(),
+            screen.width,
+            TOP_BAR,
+        ))
+    {
+        damage = damage.union(Region::of(
+            screen.x,
+            screen.y + TOP_BAR_AT,
+            screen.width,
+            TOP_BAR,
+        ));
+    }
+    // Refresh the entire lower scene and sampling halo of every affected
+    // glass pane before capturing it. Iterate to a fixed point when panes
+    // overlap; sampling last frame's glass would accumulate blur on every key.
+    let cur_ws = wm::current_workspace();
+    let mut panes = alloc::vec::Vec::new();
+    for tile in tiles.iter().flatten().filter(|tile| {
+        tile.live && !tile.minimised && tile.workspace == cur_ws && glass_window(tile)
+    }) {
+        panes.push(Region::of(tile.x, tile.y, tile.width, tile.height).halo(screen));
+    }
+    if shell.is_some() {
+        panes.push(Region::of(screen.x, screen.y + 8, screen.width, 22).halo(screen));
+        panes.push(
+            Region::of(
+                screen.x,
+                screen.taskbar_y() + 22,
+                screen.width,
+                TASKBAR - 22,
+            )
+            .halo(screen),
+        );
+    }
+    loop {
+        let previous = damage;
+        for pane in &panes {
+            if damage.intersects(*pane) {
+                damage = damage.union(*pane);
+            }
+        }
+        if damage == previous {
+            break;
+        }
+    }
+    // Shadows and the pointer can extend past the last display pixel. Both
+    // memory writes and the GPU transfer rectangle must use clipped bounds.
+    let damage = Region {
+        left: damage.left.min(screen.screen_width),
+        top: damage.top.min(screen.screen_height),
+        right: damage.right.min(screen.screen_width),
+        bottom: damage.bottom.min(screen.screen_height),
+    };
     if damage.is_empty() {
+        if pointing {
+            draw_cursor(screen, cursor);
+        }
+        flush(screen, uncovered);
         return;
     }
-    clip::set(damage);
     REPAINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     DAMAGED.fetch_add(
         u64::from(damage.area()),
         core::sync::atomic::Ordering::Relaxed,
     );
 
-    // The saved pixels are from before this repaint and mean nothing after it,
-    // so the cursor is forgotten rather than restored.
-    cursor.drawn = None;
+    if checking {
+        painter.check(&scene);
+    } else if !painter.paint(&scene, damage) {
+        paint_by_hand(&scene, damage);
+    }
+
+    if pointing {
+        draw_cursor(screen, cursor);
+    }
+
+    // And say that it is drawn.
+    //
+    // On a machine whose framebuffer came from the firmware this costs a system
+    // call that returns immediately, because those pixels are already the
+    // screen. On a machine whose display is a device the kernel drives, this is
+    // what makes the screen match what was just composited -- and it sends the
+    // damage rectangle, not the screen, which is the whole reason the damage
+    // was computed.
+    //
+    // Unconditional on purpose. A compositor that asked first whether it was on
+    // a GPU would be a compositor that has to know, and the branch would be
+    // wrong on whichever machine nobody tested.
+    flush(screen, damage);
+    // Where the pointer was, if the damage did not cover it: it has moved,
+    // and what it left behind has to reach the screen too.
+    if damage.union(uncovered) != damage {
+        flush(screen, uncovered);
+    }
+}
+
+/// Paint the damaged part of the scene on the processor, everything but the
+/// pointer.
+///
+/// `gpu.rs` paints the same scene with shaders. The two have to agree, and are
+/// compared when a GPU is first used, so a change to what a window looks like
+/// is a change to both.
+fn paint_by_hand(scene: &gpu::Scene, damage: Region) {
+    let &gpu::Scene {
+        screen,
+        tiles,
+        shell,
+        wallpaper,
+        order,
+        focus,
+        dock,
+    } = scene;
+    let cur_ws = wm::current_workspace();
+    clip::set(damage);
 
     // The background. A colour underneath in case the wallpaper has not drawn
     // yet, and then the wallpaper over it -- which is one program's surface
@@ -3208,17 +5725,18 @@ fn repaint(
         BACKGROUND,
     );
     if let Some(wallpaper) = wallpaper {
-        composite(screen, wallpaper);
+        composite(screen, wallpaper, false, false);
     }
 
     for &index in order {
         let Some(tile) = tiles.get(index).and_then(Option::as_ref) else {
             continue;
         };
-        if !tile.live || tile.minimised {
+        if !tile.live || tile.minimised || tile.workspace != cur_ws {
             continue;
         }
-        composite(screen, tile);
+        shadow(screen, tile);
+        composite(screen, tile, true, glass_window(tile));
         title_bar(screen, tile, index == focus);
         grip(screen, tile, index == focus);
         outline(screen, tile, index == focus);
@@ -3229,7 +5747,28 @@ fn repaint(
     // what is drawn in there, and the moment it did it would be a compositor
     // deciding what a dock looks like.
     match shell {
-        Some(shell) => composite(screen, shell),
+        Some(shell) => {
+            composite_slice(
+                screen,
+                shell,
+                false,
+                true,
+                0,
+                TOP_BAR,
+                screen.y + TOP_BAR_AT,
+            );
+            if dock {
+                composite_slice(
+                    screen,
+                    shell,
+                    false,
+                    true,
+                    TOP_BAR,
+                    shell.height.saturating_sub(TOP_BAR),
+                    shell.y + TOP_BAR,
+                );
+            }
+        }
         // Nothing has it. Filled rather than left as it was, because the strip
         // is reserved space and the last thing drawn in it is not the truth
         // about a machine whose desktop has ended.
@@ -3243,9 +5782,32 @@ fn repaint(
         ),
     }
 
-    if pointing {
-        draw_cursor(screen, cursor);
+    // Brightness and Night Shift, over the finished frame and under the
+    // pointer. Everything inside `damage` was drawn afresh above, so each
+    // pixel is graded exactly once.
+    grade(screen, damage);
+}
+
+/// Tell the display that a rectangle of the framebuffer has changed.
+fn flush(screen: &Screen, area: Region) {
+    let area = Region {
+        left: area.left.min(screen.screen_width),
+        top: area.top.min(screen.screen_height),
+        right: area.right.min(screen.screen_width),
+        bottom: area.bottom.min(screen.screen_height),
+    };
+    if area.is_empty() {
+        return;
     }
+    let handle = nexus_user::Handle(SCREEN_HANDLE.load(core::sync::atomic::Ordering::Acquire));
+    nexus_user::display_flush(
+        handle,
+        area.left,
+        area.top,
+        area.right - area.left,
+        area.bottom - area.top,
+    )
+    .ok();
 }
 
 /// Draw the corner that resizes a window.
@@ -3277,15 +5839,14 @@ fn fill(screen: &Screen, x: u32, y: u32, width: u32, height: u32, colour: u32) {
     let (left, top, right, bottom) = clip::current();
     let x0 = x.max(left);
     let y0 = y.max(top);
-    let x1 = (x + width).min(right);
-    let y1 = (y + height).min(bottom);
+    let x1 = (x + width).min(right).min(screen.screen_width);
+    let y1 = (y + height).min(bottom).min(screen.screen_height);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
 
     for row in y0..y1 {
-        let destination =
-            FRAMEBUFFER_AT + ((row as usize * screen.stride as usize) + x0 as usize) * 4;
+        let destination = screen.at + ((row as usize * screen.stride as usize) + x0 as usize) * 4;
         for column in 0..(x1 - x0) as usize {
             // SAFETY: the framebuffer is mapped writable, and the rectangle was
             // checked against the screen when the display was taken.
@@ -3304,26 +5865,136 @@ fn fill(screen: &Screen, x: u32, y: u32, width: u32, height: u32, colour: u32) {
 /// is also what there is to take hold of -- a window with no bar is a window
 /// that cannot be picked up without picking up whatever is inside it.
 fn title_bar(screen: &Screen, tile: &Tile, focused: bool) {
-    let colour = if focused { accent(150) } else { accent(52) };
-    fill(
-        screen,
-        tile.x,
-        tile.y,
-        tile.width,
-        TITLE.min(tile.height),
-        colour,
-    );
-
-    // Three lines at the left, so the bar reads as something to grab rather
-    // than as a band of colour. There is no text: drawing it would need a font,
-    // which is the kernel's and not this program's.
-    let mark = if focused { 0x00CFE4FF } else { 0x004A5A70 };
-    for line in 0..3u32 {
-        let row = tile.y + 4 + line * 3;
-        if row >= tile.y + TITLE.min(tile.height) {
-            break;
+    let colour = title_colour(focused);
+    let (left, top, right, bottom) = clip::current();
+    for y in top.saturating_sub(tile.y).min(TITLE.min(tile.height))
+        ..bottom.saturating_sub(tile.y).min(TITLE.min(tile.height))
+    {
+        for x in left.saturating_sub(tile.x).min(tile.width)
+            ..right.saturating_sub(tile.x).min(tile.width)
+        {
+            let coverage = nexus_ui::rounded_coverage(x, y, tile.width, tile.height, 14);
+            paint_pixel(screen, tile.x + x, tile.y + y, colour, coverage);
         }
-        fill(screen, tile.x + 6, row, (tile.width / 4).max(1), 1, mark);
+    }
+    title_contents(screen, tile.x, tile.y, tile.width, tile.title, focused);
+}
+
+/// What a title bar is painted in.
+fn title_colour(focused: bool) -> u32 {
+    if focused {
+        0x00ed_f0f7
+    } else {
+        0x00db_e1ec
+    }
+}
+
+/// The title and the window controls, over a title bar that is already there.
+///
+/// Apart from the bar because the GPU rounds the bar's corners itself and
+/// wants only what is written on it.
+fn title_contents(
+    screen: &Screen,
+    bar_x: u32,
+    bar_y: u32,
+    bar_width: u32,
+    title: &str,
+    focused: bool,
+) {
+    let colour = title_colour(focused);
+    let (left, top, right, bottom) = clip::current();
+    // Render the title to a packed canvas, left-aligned with clean spacing
+    let width = nexus_ui::measure(title);
+    let title_x = bar_x + 16;
+    if title_x + width + 88 <= bar_x + bar_width {
+        let mut pixels = alloc::vec![colour; width as usize * 16];
+        let mut canvas =
+            unsafe { nexus_ui::Canvas::packed(pixels.as_mut_ptr() as usize, width, 16) };
+        canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
+        canvas.text(
+            0,
+            0,
+            title,
+            if focused {
+                nexus_ui::Colour(0x001e293b)
+            } else {
+                nexus_ui::Colour(0x0064748b)
+            },
+        );
+        for y in 0..16 {
+            for x in 0..width {
+                fill(
+                    screen,
+                    title_x + x,
+                    bar_y + 8 + y,
+                    1,
+                    1,
+                    pixels[(y * width + x) as usize],
+                );
+            }
+        }
+    }
+
+    // Window controls (Standard Windows-style controls on the right: Minimize, Maximize, Close)
+    if bar_width >= 120 {
+        let btn_col = if focused { 0x00475569 } else { 0x0094a3b8 };
+        let cy = bar_y + 16;
+
+        // Minimize: horizontal line (-)
+        let min_x = bar_x + bar_width - 70;
+        for dx in 0..10u32 {
+            let px = min_x.saturating_sub(5) + dx;
+            if px >= left && px < right && cy >= top && cy < bottom {
+                paint_pixel(screen, px, cy, btn_col, 255);
+                paint_pixel(screen, px, cy + 1, btn_col, 255);
+            }
+        }
+
+        // Maximize: square outline (□)
+        let max_x = bar_x + bar_width - 45;
+        for step in 0..10u32 {
+            let px = max_x.saturating_sub(5) + step;
+            let py0 = cy.saturating_sub(5);
+            let py1 = cy + 4;
+            if px >= left && px < right {
+                if py0 >= top && py0 < bottom {
+                    paint_pixel(screen, px, py0, btn_col, 255);
+                }
+                if py1 >= top && py1 < bottom {
+                    paint_pixel(screen, px, py1, btn_col, 255);
+                }
+            }
+            let py = cy.saturating_sub(5) + step;
+            let px0 = max_x.saturating_sub(5);
+            let px1 = max_x + 4;
+            if py >= top && py < bottom {
+                if px0 >= left && px0 < right {
+                    paint_pixel(screen, px0, py, btn_col, 255);
+                }
+                if px1 >= left && px1 < right {
+                    paint_pixel(screen, px1, py, btn_col, 255);
+                }
+            }
+        }
+
+        // Close: diagonal cross (✕)
+        let cls_x = bar_x + bar_width - 18;
+        let cls_col = if focused { 0x00e11d48 } else { 0x0094a3b8 };
+        for d in 0..10u32 {
+            let dx = d as i32 - 5;
+            let px1 = (cls_x as i32 + dx) as u32;
+            let py1 = (cy as i32 + dx) as u32;
+            let px2 = (cls_x as i32 + dx) as u32;
+            let py2 = (cy as i32 - dx) as u32;
+            if px1 >= left && px1 < right && py1 >= top && py1 < bottom {
+                paint_pixel(screen, px1, py1, cls_col, 255);
+                paint_pixel(screen, px1 + 1, py1, cls_col, 255);
+            }
+            if px2 >= left && px2 < right && py2 >= top && py2 < bottom {
+                paint_pixel(screen, px2, py2, cls_col, 255);
+                paint_pixel(screen, px2 + 1, py2, cls_col, 255);
+            }
+        }
     }
 }
 
@@ -3339,22 +6010,122 @@ fn read_i32(buffer: &[u8], offset: usize) -> i32 {
 /// draw, cannot draw, and cannot remove -- a client that could paint its own
 /// focus ring could claim focus it does not have.
 fn outline(screen: &Screen, tile: &Tile, focused: bool) {
-    let colour = if focused { accent(255) } else { accent(60) };
+    let colour = if focused { 0x00c3cddd } else { 0x00a3afc2 };
+    let (left, top, right, bottom) = clip::current();
+    let x0 = left.saturating_sub(tile.x).min(tile.width);
+    let x1 = right.saturating_sub(tile.x).min(tile.width);
+    let border = 14.min(tile.width / 2).min(tile.height / 2).max(1);
+    for y in
+        top.saturating_sub(tile.y).min(tile.height)..bottom.saturating_sub(tile.y).min(tile.height)
+    {
+        let paint = |x| {
+            let outer = nexus_ui::rounded_coverage(x, y, tile.width, tile.height, 14);
+            let inner = if x == 0 || y == 0 {
+                0
+            } else {
+                nexus_ui::rounded_coverage(
+                    x - 1,
+                    y - 1,
+                    tile.width.saturating_sub(2),
+                    tile.height.saturating_sub(2),
+                    13,
+                )
+            };
+            paint_pixel(
+                screen,
+                tile.x + x,
+                tile.y + y,
+                colour,
+                outer.saturating_sub(inner),
+            );
+        };
+        if y >= border && y + border < tile.height {
+            // Only the two edge bands can contribute. Do not evaluate every
+            // interior pixel when a small pointer damage crosses a large window.
+            for x in x0..x1.min(border) {
+                paint(x);
+            }
+            for x in x0.max(tile.width - border)..x1 {
+                paint(x);
+            }
+        } else {
+            for x in x0..x1 {
+                paint(x);
+            }
+        }
+    }
+}
 
-    for row in 0..tile.height {
-        let edge = row < 2 || row + 2 >= tile.height;
-        let destination = FRAMEBUFFER_AT
-            + (((tile.y + row) as usize * screen.stride as usize) + tile.x as usize) * 4;
+fn paint_pixel(screen: &Screen, x: u32, y: u32, colour: u32, coverage: u8) {
+    if coverage == 0 {
+        return;
+    }
+    if coverage == 255 {
+        fill(screen, x, y, 1, 1, colour);
+        return;
+    }
+    let (left, top, right, bottom) = clip::current();
+    if x < left
+        || x >= right
+        || y < top
+        || y >= bottom
+        || x >= screen.screen_width
+        || y >= screen.screen_height
+    {
+        return;
+    }
+    let at = screen.at + (y as usize * screen.stride as usize + x as usize) * 4;
+    let under = unsafe { core::ptr::read_volatile(at as *const u32) };
+    fill(
+        screen,
+        x,
+        y,
+        1,
+        1,
+        mix_pixel(under, colour, u32::from(coverage)),
+    );
+}
 
-        for column in 0..tile.width as usize {
-            if !edge && column >= 2 && column + 2 < tile.width as usize {
+fn mix_pixel(a: u32, b: u32, opacity: u32) -> u32 {
+    let mut result = 0;
+    for shift in [0, 8, 16] {
+        result |= ((((a >> shift) & 255) * (255 - opacity) + ((b >> shift) & 255) * opacity) / 255)
+            << shift;
+    }
+    result
+}
+
+fn shadow(screen: &Screen, tile: &Tile) {
+    let (left, top, right, bottom) = clip::current();
+    for y in tile.y.saturating_sub(12).max(top)
+        ..(tile.y + tile.height + 12)
+            .min(bottom)
+            .min(screen.screen_height)
+    {
+        for x in tile.x.saturating_sub(12).max(left)
+            ..(tile.x + tile.width + 12)
+                .min(right)
+                .min(screen.screen_width)
+        {
+            let dx = tile
+                .x
+                .saturating_sub(x)
+                .max(x.saturating_sub(tile.x + tile.width - 1));
+            let dy = tile
+                .y
+                .saturating_sub(y)
+                .max(y.saturating_sub(tile.y + tile.height - 1));
+            let distance = dx.max(dy);
+            if distance == 0 || distance >= 12 {
                 continue;
             }
-            // SAFETY: as in `composite` -- the framebuffer is mapped writable
-            // and this address is inside this tile's own rectangle, which was
-            // checked against the screen when the display was taken.
+            let at = screen.at + (y as usize * screen.stride as usize + x as usize) * 4;
             unsafe {
-                core::ptr::write_volatile((destination + column * 4) as *mut u32, colour);
+                let under = core::ptr::read_volatile(at as *const u32);
+                core::ptr::write_volatile(
+                    at as *mut u32,
+                    mix_pixel(under, 0x00171e38, (12 - distance) * 4),
+                );
             }
         }
     }
@@ -3382,33 +6153,119 @@ fn process_key(index: usize) -> u64 {
 /// Row by row, because the surface is tightly packed and the framebuffer is
 /// not: the display's scanlines are as long as the hardware says, which is not
 /// always as long as the picture.
-fn composite(screen: &Screen, tile: &Tile) {
+fn composite(screen: &Screen, tile: &Tile, rounded: bool, glass: bool) {
+    composite_slice(screen, tile, rounded, glass, 0, tile.height, tile.y);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_slice(
+    screen: &Screen,
+    tile: &Tile,
+    rounded: bool,
+    glass: bool,
+    source_y: u32,
+    height: u32,
+    destination_y: u32,
+) {
     // The same clip, applied to the copy. What is not damaged is not copied,
     // which is where nearly all of the saving is: a window is tens of thousands
     // of pixels and the thing that changed is usually one of them.
     let (left, top, right, bottom) = clip::current();
     let x0 = tile.x.max(left);
-    let y0 = tile.y.max(top);
-    let x1 = (tile.x + tile.width).min(right);
-    let y1 = (tile.y + tile.height).min(bottom);
+    let y0 = destination_y.max(top);
+    let x1 = (tile.x + tile.width).min(right).min(screen.screen_width);
+    let y1 = (destination_y + height)
+        .min(bottom)
+        .min(screen.screen_height);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
 
+    let backdrop = if glass {
+        Backdrop::capture(
+            screen,
+            Region {
+                left: x0,
+                top: y0,
+                right: x1,
+                bottom: y1,
+            },
+        )
+    } else {
+        None
+    };
     for row in y0..y1 {
         let source = tile.mapped_at
-            + (((row - tile.y) as usize * tile.width as usize) + (x0 - tile.x) as usize) * 4;
-        let destination =
-            FRAMEBUFFER_AT + ((row as usize * screen.stride as usize) + x0 as usize) * 4;
+            + (((row - destination_y + source_y) as usize * tile.width as usize)
+                + (x0 - tile.x) as usize)
+                * 4;
+        let destination = screen.at + ((row as usize * screen.stride as usize) + x0 as usize) * 4;
+
+        let local_y = row - destination_y + source_y;
+        // Decorations own this band; blend their edge only once.
+        if rounded && local_y < TITLE {
+            continue;
+        }
+        let in_corner_y = rounded && (local_y < 14 || local_y >= tile.height.saturating_sub(14));
+        if !glass && !in_corner_y {
+            let count = (x1 - x0) as usize;
+            unsafe {
+                let src_ptr = source as *const u32;
+                let dst_ptr = destination as *mut u32;
+                for i in 0..count {
+                    core::ptr::write_volatile(
+                        dst_ptr.add(i),
+                        core::ptr::read_volatile(src_ptr.add(i)),
+                    );
+                }
+            }
+            continue;
+        }
 
         for column in 0..(x1 - x0) as usize {
+            let coverage = if rounded {
+                nexus_ui::rounded_coverage(
+                    x0 - tile.x + column as u32,
+                    local_y,
+                    tile.width,
+                    tile.height,
+                    14,
+                )
+            } else {
+                255
+            };
+            if coverage == 0 {
+                continue;
+            }
             // SAFETY: both mappings are live and writable, the source offset is
             // inside a surface of `width * height * 4` bytes, and the
             // destination was checked against the screen when the display was
             // taken and is bounded by this tile's own rectangle.
             unsafe {
                 let pixel = core::ptr::read_volatile((source + column * 4) as *const u32);
-                core::ptr::write_volatile((destination + column * 4) as *mut u32, pixel);
+                if glass && pixel == 0 {
+                    continue;
+                }
+                let target = (destination + column * 4) as *mut u32;
+                let result = if glass && pixel >> 24 != 0 {
+                    let under = backdrop.as_ref().map_or_else(
+                        || core::ptr::read_volatile(target),
+                        |backdrop| backdrop.pixel(x0 + column as u32, row),
+                    );
+                    mix_pixel(under, pixel, pixel >> 24)
+                } else {
+                    pixel
+                };
+                let result = if coverage == 255 {
+                    result
+                } else {
+                    mix_pixel(
+                        core::ptr::read_volatile(target),
+                        result,
+                        u32::from(coverage),
+                    )
+                };
+                core::ptr::write_volatile(target, result);
             }
         }
     }
@@ -3443,13 +6300,57 @@ fn draw_cursor(screen: &Screen, cursor: &mut Pointer) {
             // inside the rectangle this program owns, which the cursor is
             // clamped to.
             unsafe {
-                let under = core::ptr::read_volatile((FRAMEBUFFER_AT + offset) as *const u32);
+                let under = core::ptr::read_volatile((screen.at + offset) as *const u32);
                 cursor.beneath[row * CURSOR + column] = under;
-                core::ptr::write_volatile((FRAMEBUFFER_AT + offset) as *mut u32, colour);
+                core::ptr::write_volatile((screen.at + offset) as *mut u32, colour);
             }
         }
     }
     cursor.drawn = Some((cursor.x, cursor.y));
+}
+
+/// Take the pointer off the screen, putting back what it covered.
+///
+/// Returns where it was, or nothing if it was not drawn. The saved pixels are
+/// the scene as the last frame left it -- every repaint covers the pointer's
+/// rectangle before drawing it again -- so putting them back leaves exactly
+/// the screen there would have been without a pointer.
+fn restore_cursor(screen: &Screen, cursor: &mut Pointer) -> Region {
+    let Some((x, y)) = cursor.drawn.take() else {
+        return Region::nothing();
+    };
+    for row in 0..CURSOR {
+        // The same pixels `draw_cursor` covered and no others.
+        for column in 0..=row {
+            let offset = (((y as usize + row) * screen.stride as usize) + x as usize + column) * 4;
+            // SAFETY: the framebuffer is mapped writable and this is a pixel
+            // the cursor was drawn over, inside the rectangle this program
+            // owns.
+            unsafe {
+                core::ptr::write_volatile(
+                    (screen.at + offset) as *mut u32,
+                    cursor.beneath[row * CURSOR + column],
+                );
+            }
+        }
+    }
+    Region::of(x, y, CURSOR as u32, CURSOR as u32)
+}
+
+/// Move the pointer without repainting anything else.
+fn move_cursor(screen: &Screen, cursor: &mut Pointer) {
+    let before = restore_cursor(screen, cursor);
+    draw_cursor(screen, cursor);
+    let after = Region::of(cursor.x, cursor.y, CURSOR as u32, CURSOR as u32);
+    // One rectangle when the two are close, which is nearly always; two when
+    // they are not, so a flick across the screen does not send the screen.
+    let both = before.union(after);
+    if both.area() <= 4 * after.area() {
+        flush(screen, both);
+    } else {
+        flush(screen, before);
+        flush(screen, after);
+    }
 }
 
 /// Read a little-endian `u32` out of a message.

@@ -1,0 +1,64 @@
+[package]
+name = "nexus-guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Programs built for Linux, to be run by the compatibility layer."
+
+# A library so the programs below can share one set of system-call wrappers.
+# Every one of them is a foreign program; sharing the wrappers does not make
+# them less foreign, it makes the numbers wrong in one place instead of six.
+[lib]
+name = "nexus_guest"
+path = "src/lib.rs"
+
+[dependencies]
+nexus-spirv = { path = "../../shared/nexus-spirv" }
+nexus-virgl = { path = "../../shared/nexus-virgl" }
+
+[[bin]]
+name = "guest-posix"
+path = "src/bin/posix.rs"
+
+[[bin]]
+name = "guest-threads"
+path = "src/bin/threads.rs"
+
+[[bin]]
+name = "guest-signals"
+path = "src/bin/signals.rs"
+
+[[bin]]
+name = "guest-exec"
+path = "src/bin/exec.rs"
+
+[[bin]]
+name = "guest-execed"
+path = "src/bin/execed.rs"
+
+[[bin]]
+name = "guest-net"
+path = "src/bin/net.rs"
+
+[[bin]]
+name = "guest-wlserver"
+path = "src/bin/wlserver.rs"
+
+[[bin]]
+name = "guest-wlclient"
+path = "src/bin/wlclient.rs"
+
+# The one program here that is not only system calls: it reads a SPIR-V module
+# and runs it. The crate it uses is a Nexus one, which is fine -- it is
+# `#![no_std]` and knows nothing about either system. What makes these programs
+# foreign is the interface they call, not the code they are built from.
+[[bin]]
+name = "guest-shader"
+path = "src/bin/shader.rs"
+
+# And one that draws on the host's GPU through `/dev/dri/renderD128`. The stream
+# encoder is a Nexus crate too; the interface it is sent through is Linux's.
+[[bin]]
+name = "guest-gpu"
+path = "src/bin/gpu.rs"

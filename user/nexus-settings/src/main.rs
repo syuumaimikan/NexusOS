@@ -61,9 +61,6 @@ const MAX_FILE: usize = 64 * 1024;
 /// Space around the text.
 const PAD: u32 = 10;
 
-/// How far in from the left a value is drawn.
-const VALUE_AT: u32 = 200;
-
 #[unsafe(naked)]
 #[no_mangle]
 #[link_section = ".text.entry"]
@@ -92,7 +89,7 @@ extern "C" fn main() -> ! {
     };
 
     let directory = (carried >= 1).then_some(lent[0]);
-    let mut settings = Settings::new(directory);
+    let mut settings = Settings::new(directory, window.width(), window.height());
     nexus_user::log("settings: a window for what this machine is").ok();
 
     let outcome = window.run(&mut settings);
@@ -133,6 +130,8 @@ struct Row {
     /// Whether it is a colour, which decides whether a swatch is drawn beside
     /// it. Nothing else about it is different: a colour is text in a file.
     colour: bool,
+    /// A displayed value that comes from detected hardware and cannot be edited.
+    fixed: Option<String>,
 }
 
 impl Row {
@@ -152,6 +151,7 @@ impl Row {
             choices,
             fallback,
             colour: false,
+            fixed: None,
         }
     }
 
@@ -162,6 +162,18 @@ impl Row {
             choices: Vec::new(),
             fallback,
             colour: false,
+            fixed: None,
+        }
+    }
+
+    fn info(label: &'static str, value: String) -> Self {
+        Self {
+            key: "",
+            label,
+            choices: Vec::new(),
+            fallback: "",
+            colour: false,
+            fixed: Some(value),
         }
     }
 
@@ -197,10 +209,102 @@ struct Settings {
     /// file has nothing to merge a change into, and saving anyway would replace
     /// a file it never saw.
     readable: bool,
+    /// Current surface size, retained so pointer hit targets use the same layout as drawing.
+    viewport: (u32, u32),
+}
+
+/// Geometry shared by the renderer and pointer hit testing.
+struct UiLayout {
+    outer: Rect,
+    sidebar: u32,
+    area: Rect,
+    body: Rect,
+    scale: u32,
+    text_height: u32,
+    row_height: u32,
+    row_gap: u32,
+    footer_height: u32,
+    list_y: u32,
+}
+
+impl UiLayout {
+    fn new(bounds: Rect) -> Self {
+        let outer = Rect::new(
+            PAD,
+            nexus_ui::TITLE_BAR + PAD,
+            bounds.width.saturating_sub(PAD * 2),
+            bounds.height.saturating_sub(nexus_ui::TITLE_BAR + PAD * 2),
+        );
+        let scale = if bounds.width >= 700 && bounds.height >= 500 {
+            2
+        } else {
+            1
+        };
+        let sidebar = if bounds.width >= 600 {
+            196
+        } else if bounds.width >= 420 {
+            128
+        } else {
+            0
+        }
+        .min(outer.width / 3);
+        let indent = if sidebar == 0 { 0 } else { sidebar + PAD };
+        let area = Rect::new(
+            outer.x + indent,
+            outer.y,
+            outer.width.saturating_sub(indent),
+            outer.height,
+        );
+        let text_height = nexus_ui::LINE_HEIGHT * scale;
+        let row_gap = 6;
+        let header_height = text_height + 12;
+        let footer_height = nexus_ui::LINE_HEIGHT * 2 + 14;
+        let body = Rect::new(
+            area.x,
+            area.y,
+            area.width,
+            area.height.saturating_sub(footer_height),
+        );
+        let list_y = body.y + header_height + row_gap;
+        Self {
+            outer,
+            sidebar,
+            area,
+            body,
+            scale,
+            text_height,
+            row_height: text_height + 8,
+            row_gap,
+            footer_height,
+            list_y,
+        }
+    }
+
+    fn visible_rows(&self) -> usize {
+        (self.body.y + self.body.height)
+            .saturating_sub(self.list_y)
+            .checked_div(self.row_height + self.row_gap)
+            .unwrap_or(0)
+            .max(1) as usize
+    }
+
+    fn value_x(&self, row_x: u32, row_width: u32) -> u32 {
+        row_x + row_width * 48 / 100
+    }
+
+    fn apply_button(&self) -> Rect {
+        let width = 156.min(self.area.width.saturating_sub(16));
+        Rect::new(
+            self.area.x + self.area.width.saturating_sub(width + 8),
+            self.area.y + 4,
+            width,
+            40,
+        )
+    }
 }
 
 impl Settings {
-    fn new(directory: Option<Handle>) -> Self {
+    fn new(directory: Option<Handle>, width: u32, height: u32) -> Self {
         // What the file says, and separately whether it could be read at all.
         // A window that could not read the settings must not offer to write
         // them: the write would be of what it managed to parse, which is
@@ -229,6 +333,27 @@ impl Settings {
             .iter()
             .map(|zone| zone.name.to_string())
             .collect();
+        let hardware_report =
+            directory.and_then(|handle| read_text(handle, "hardware.txt").ok().flatten());
+        let (wifi, bluetooth, graphics) = hardware_report
+            .as_deref()
+            .map(|report| {
+                (
+                    format_hardware_status(report_value(report, "wifi")),
+                    format_hardware_status(report_value(report, "bluetooth")),
+                    format_hardware_status(report_value(report, "graphics")),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    nexus_i18n::text("settings.device.unavailable").to_string(),
+                    nexus_i18n::text("settings.device.unavailable").to_string(),
+                    nexus_i18n::text("settings.device.unavailable").to_string(),
+                )
+            });
+        if hardware_report.is_some() {
+            nexus_user::log("settings: detected device inventory loaded").ok();
+        }
 
         use nexus_config::key;
         let items = alloc::vec![
@@ -237,14 +362,14 @@ impl Settings {
                 nexus_look::key::STYLE,
                 "settings.style",
                 styles,
-                "gradient"
+                "landscape"
             )),
-            Item::Row(Row::typed(nexus_look::key::TOP, "settings.top", "0b1428").into_colour()),
+            Item::Row(Row::typed(nexus_look::key::TOP, "settings.top", "d9e5f8").into_colour()),
             Item::Row(
-                Row::typed(nexus_look::key::BOTTOM, "settings.bottom", "040814").into_colour()
+                Row::typed(nexus_look::key::BOTTOM, "settings.bottom", "dbc9ee").into_colour()
             ),
             Item::Row(
-                Row::typed(nexus_look::key::ACCENT, "settings.accent", "388be8").into_colour()
+                Row::typed(nexus_look::key::ACCENT, "settings.accent", "7c72d9").into_colour()
             ),
             Item::Row(Row::choice(
                 nexus_look::key::FONT,
@@ -253,19 +378,26 @@ impl Settings {
                     .iter()
                     .map(|font| font.name().to_string())
                     .collect(),
-                "crisp"
+                "smooth"
             )),
             Item::Row(Row::choice(
                 nexus_look::key::SMOOTH,
                 "settings.smooth",
                 alloc::vec!["no".to_string(), "yes".to_string()],
-                "no"
+                "yes"
             )),
-            // A name rather than a list. The pictures on a machine are not
-            // something this window can enumerate -- it is lent the settings
-            // directory and nothing else, which is the right shape for what it
-            // does and means this is typed.
-            Item::Row(Row::typed(nexus_look::key::PICTURE, "settings.picture", "")),
+            Item::Row(Row::choice(
+                nexus_look::key::PICTURE,
+                "settings.picture",
+                alloc::vec![
+                    "none".to_string(),
+                    "nexus.png".to_string(),
+                    "nexus.avi".to_string(),
+                    "space.png".to_string(),
+                    "rain.avi".to_string(),
+                ],
+                "none",
+            )),
             Item::Row(Row::choice(
                 nexus_look::key::FIT,
                 "settings.fit",
@@ -302,8 +434,117 @@ impl Settings {
                 alloc::vec!["dhcp".to_string(), "off".to_string()],
                 "dhcp"
             )),
+            Item::Heading("settings.display"),
+            Item::Row(Row::choice(
+                key::RESOLUTION,
+                "settings.resolution",
+                alloc::vec![
+                    "1920x1080".to_string(),
+                    "1920x1200".to_string(),
+                    "2560x1440".to_string(),
+                    "3840x2160".to_string(),
+                    "1280x800".to_string(),
+                ],
+                "1920x1080",
+            )),
+            Item::Row(Row::choice(
+                key::REFRESH_RATE,
+                "settings.refreshrate",
+                alloc::vec!["60Hz".to_string(), "120Hz".to_string(), "144Hz".to_string()],
+                "60Hz",
+            )),
+            Item::Row(Row::choice(
+                key::SCALE,
+                "settings.scale",
+                alloc::vec![
+                    "100%".to_string(),
+                    "125%".to_string(),
+                    "150%".to_string(),
+                    "200%".to_string(),
+                ],
+                "100%",
+            )),
+            Item::Heading("settings.input"),
+            Item::Row(Row::choice(
+                key::KEYBOARD,
+                "settings.keyboard",
+                alloc::vec!["ja-JP (106/109)".to_string(), "en-US (101/104)".to_string()],
+                "ja-JP (106/109)",
+            )),
+            Item::Row(Row::choice(
+                key::IME_MODE,
+                "settings.ime",
+                alloc::vec![
+                    "Direct (Romaji)".to_string(),
+                    "Hiragana".to_string(),
+                    "Katakana".to_string(),
+                ],
+                "Direct (Romaji)",
+            )),
+            Item::Heading("settings.audio"),
+            Item::Row(Row::choice(
+                key::VOLUME,
+                "settings.volume",
+                alloc::vec![
+                    "100%".to_string(),
+                    "75%".to_string(),
+                    "50%".to_string(),
+                    "25%".to_string(),
+                    "0% (Muted)".to_string(),
+                ],
+                "100%",
+            )),
+            Item::Row(Row::choice(
+                key::SOUND_CHIME,
+                "settings.soundchime",
+                alloc::vec!["enabled".to_string(), "disabled".to_string()],
+                "enabled",
+            )),
+            Item::Heading("settings.performance"),
+            Item::Row(Row::choice(
+                key::POWER_PROFILE,
+                "settings.powerprofile",
+                alloc::vec![
+                    "High Performance".to_string(),
+                    "Balanced".to_string(),
+                    "Power Saver".to_string(),
+                ],
+                "High Performance",
+            )),
+            Item::Row(Row::choice(
+                key::GPU_BACKEND,
+                "settings.gpubackend",
+                alloc::vec![
+                    "Auto (NVIDIA / VirtIO)".to_string(),
+                    "Vulkan (Hardware/SW)".to_string(),
+                    "Mesa (Softpipe)".to_string(),
+                ],
+                "Auto (NVIDIA / VirtIO)",
+            )),
+            Item::Heading("settings.system"),
+            Item::Row(Row::typed(
+                key::HOSTNAME,
+                "settings.hostname",
+                "nexus-workstation"
+            )),
+            Item::Row(Row::choice(
+                key::DOCK_AUTOHIDE,
+                "settings.dockautohide",
+                alloc::vec!["no".to_string(), "yes".to_string()],
+                "no",
+            )),
+            Item::Heading("settings.devices"),
+            Item::Row(Row::info("settings.wifi", wifi)),
+            Item::Row(Row::info("settings.bluetooth", bluetooth)),
+            Item::Row(Row::info("settings.graphics", graphics)),
             Item::Heading("settings.you"),
             Item::Row(Row::typed(key::USER_NAME, "settings.name", "")),
+            Item::Row(Row::choice(
+                "account.autologin",
+                "settings.autologin",
+                alloc::vec!["no".to_string(), "yes".to_string()],
+                "no",
+            )),
         ];
 
         let mut window = Self {
@@ -316,6 +557,7 @@ impl Settings {
             trouble: false,
             look,
             readable: true,
+            viewport: (width, height),
         };
         window.cursor = window.next_row(0, 1).unwrap_or(0);
         if directory.is_none() {
@@ -352,7 +594,9 @@ impl Settings {
     /// What a row says now: what is being typed, or the file's value, or the
     /// fallback.
     fn shown(&self, row: &Row) -> String {
-        self.values.get(row.key).unwrap_or(row.fallback).to_string()
+        row.fixed
+            .clone()
+            .unwrap_or_else(|| self.values.get(row.key).unwrap_or(row.fallback).to_string())
     }
 
     /// Put a message at the bottom.
@@ -411,109 +655,220 @@ impl Settings {
             Err(why) => self.complain(&why),
         }
     }
+
+    /// Apply all current settings, commit to disk and flush live changes.
+    fn apply_all(&mut self) -> bool {
+        if let Some(typed) = self.editing.take() {
+            if let Some(row) = self.row() {
+                self.save(row.key, &typed);
+            }
+        }
+        let Some(directory) = self.directory else {
+            self.complain(nexus_i18n::text("settings.nofile"));
+            return false;
+        };
+        match write_text(directory, SETTINGS_NAME, &self.values.to_text()) {
+            Ok(()) => {
+                self.look = nexus_look::Look::parse(&self.values.to_text());
+                self.say(nexus_i18n::text("settings.applied"));
+                nexus_user::log("settings: all settings applied and synced to disk").ok();
+                true
+            }
+            Err(why) => {
+                self.complain(&why);
+                false
+            }
+        }
+    }
 }
 
 impl App for Settings {
     fn draw(&mut self, canvas: &mut Canvas) {
-        // Both together, and from the settings file: the face and whether its
-        // edges are blended are what a person chose, and a window that ignored
-        // them would be a window that looks like it came from somewhere else.
+        // The settings surface is a reading surface, not glass: text and values
+        // must remain legible even when other windows sit behind it.
+        canvas.set_layer(false);
         canvas.set_text_style(
             nexus_ui::font::Face::parse(Some(self.look.font.name())),
             self.look.smooth,
         );
-        let top = Colour(self.look.top.packed());
-        let bottom = Colour(self.look.bottom.packed());
+        let bounds = canvas.bounds();
+        self.viewport = (bounds.width, bounds.height);
+        let layout = UiLayout::new(bounds);
         let accent = Colour(self.look.accent.packed());
-        let ink = Colour::rgb(0xE6, 0xEC, 0xF5);
-        let quiet = Colour::rgb(0x8A, 0x9A, 0xB4);
+        let ink = Colour::rgb(36, 45, 66);
+        let quiet = Colour::rgb(91, 103, 128);
+        let panel = Colour::rgb(250, 251, 255);
 
-        canvas.gradient(canvas.bounds(), top, bottom);
+        canvas.fill(bounds, Colour::rgb(239, 243, 250));
+        canvas.panel(layout.outer, 16, panel, Colour::rgb(211, 220, 237));
 
-        let area = canvas.bounds().inset(PAD);
-        let mut column = nexus_ui::Column::new(area, 4);
-
-        let title = column.row(nexus_ui::LINE_HEIGHT + 6);
-        canvas.text(
-            title.x,
-            title.y + 3,
-            nexus_i18n::text("settings.title"),
-            ink,
+        let section = self.items[..=self.cursor]
+            .iter()
+            .rposition(|item| matches!(item, Item::Heading(_)))
+            .unwrap_or(0);
+        let end = self
+            .items
+            .iter()
+            .enumerate()
+            .skip(section + 1)
+            .find(|(_, item)| matches!(item, Item::Heading(_)))
+            .map_or(self.items.len(), |(index, _)| index);
+        if layout.sidebar != 0 {
+            canvas.fill_rounded(
+                Rect::new(
+                    layout.outer.x,
+                    layout.outer.y,
+                    layout.sidebar,
+                    layout.outer.height,
+                ),
+                12,
+                Colour::rgb(235, 240, 249),
+            );
+            let mut y = layout.outer.y + 10;
+            for (index, item) in self.items.iter().enumerate() {
+                if let Item::Heading(label) = item {
+                    if index == section {
+                        canvas.fill_rounded(
+                            Rect::new(layout.outer.x + 6, y, layout.sidebar - 12, 40),
+                            9,
+                            accent.blend(Colour::rgb(235, 240, 249), 224),
+                        );
+                        canvas.fill_rounded(Rect::new(layout.outer.x + 6, y + 7, 3, 26), 2, accent);
+                    }
+                    let label = nexus_i18n::text(label);
+                    let label_scale = 1;
+                    let text_height = nexus_ui::LINE_HEIGHT * label_scale;
+                    canvas.text_scaled(
+                        layout.outer.x + 18,
+                        y + (40 - text_height) / 2,
+                        label,
+                        if index == section { accent } else { ink },
+                        label_scale,
+                    );
+                    y += 48;
+                }
+            }
+        }
+        let title = match &self.items[section] {
+            Item::Heading(label) => nexus_i18n::text(label),
+            _ => nexus_i18n::text("settings.title"),
+        };
+        canvas.text_scaled(
+            layout.area.x,
+            layout.area.y + 4,
+            title,
+            accent,
+            layout.scale,
         );
 
-        for index in 0..self.items.len() {
-            let line = column.line();
-            if line.width == 0 {
+        let btn_rect = layout.apply_button();
+        canvas.fill_rounded(btn_rect, 9, accent);
+        canvas.text_centred(
+            btn_rect,
+            nexus_i18n::text("settings.apply"),
+            Colour::rgb(255, 255, 255),
+        );
+
+        let visible = layout.visible_rows();
+        let start = (section + 1).max(self.cursor.saturating_sub(visible - 1));
+        for index in start..end {
+            let offset = index - start;
+            let line = Rect::new(
+                layout.area.x,
+                layout.list_y + offset as u32 * (layout.row_height + layout.row_gap),
+                layout.area.width,
+                layout.row_height,
+            );
+            if line.y + line.height > layout.body.y + layout.body.height {
                 break;
             }
             match &self.items[index] {
                 Item::Heading(label) => {
-                    canvas.text(line.x, line.y, nexus_i18n::text(label), accent);
+                    canvas.text_scaled(
+                        line.x,
+                        line.y,
+                        nexus_i18n::text(label),
+                        accent,
+                        layout.scale,
+                    );
                 }
                 Item::Row(row) => {
                     let chosen = index == self.cursor;
                     if chosen {
-                        // A band behind the row rather than a different ink, so
-                        // that the row the keys act on is obvious from across a
-                        // desk and not only from a foot away.
+                        canvas.fill_rounded(line, 8, accent.blend(panel, 224));
                         canvas.fill_rounded(
-                            Rect::new(line.x, line.y, line.width, line.height),
-                            4,
-                            blend(bottom, accent, 64),
+                            Rect::new(line.x + 2, line.y + 7, 3, line.height - 14),
+                            2,
+                            accent,
+                        );
+                    } else {
+                        canvas.fill(
+                            Rect::new(line.x + 8, line.y + line.height - 1, line.width - 16, 1),
+                            Colour::rgb(231, 235, 244),
                         );
                     }
-                    canvas.text(line.x + 8, line.y, nexus_i18n::text(row.label), ink);
+                    let text_y = line.y + (line.height - layout.text_height) / 2;
+                    canvas.text_scaled(
+                        line.x + 14,
+                        text_y,
+                        nexus_i18n::text(row.label),
+                        ink,
+                        layout.scale,
+                    );
 
                     let value = match (&self.editing, chosen) {
                         (Some(typed), true) => format!("{typed}\u{2588}"),
                         _ => self.shown(row),
                     };
-                    // `text` returns how far it advanced, not where it
-                    // stopped, so anything drawn after it has to add the two.
-                    let value_at = line.x + VALUE_AT;
-                    let after = value_at + canvas.text(value_at, line.y, &value, ink);
+                    let value_at = layout.value_x(line.x, line.width);
+                    let after =
+                        value_at + canvas.text_scaled(value_at, text_y, &value, ink, layout.scale);
 
                     if row.colour {
-                        // The colour itself, beside what it is written as. A
-                        // hex value nobody can picture is a hex value people
-                        // change by trying.
                         if let Some(swatch) = nexus_look::Colour::parse(&value) {
-                            canvas.fill(
-                                Rect::new(after + 8, line.y + 2, 28, line.height.saturating_sub(4)),
+                            canvas.panel(
+                                Rect::new(after + 12, line.y + 6, 34, line.height - 12),
+                                6,
                                 Colour(swatch.packed()),
+                                Colour::rgb(205, 213, 228),
                             );
                         }
                     } else if !row.choices.is_empty() && chosen {
-                        canvas.text(value_at - 16, line.y, "<", quiet);
-                        canvas.text(after + 8, line.y, ">", quiet);
+                        canvas.text_scaled(value_at - 22, text_y, "<", quiet, layout.scale);
+                        canvas.text_scaled(after + 12, text_y, ">", quiet, layout.scale);
                     }
                 }
             }
         }
 
-        // The message, and then the keys, at the bottom of whatever room is
-        // left. Drawn last so that a long list pushes them off rather than
-        // drawing over them -- everything here clips.
         let footer = Rect::new(
-            area.x,
-            area.y + area.height.saturating_sub(nexus_ui::LINE_HEIGHT * 2 + 4),
-            area.width,
-            nexus_ui::LINE_HEIGHT * 2 + 4,
+            layout.area.x,
+            layout.area.y + layout.area.height.saturating_sub(layout.footer_height),
+            layout.area.width,
+            layout.footer_height,
+        );
+        canvas.fill(
+            Rect::new(footer.x, footer.y, footer.width, 1),
+            Colour::rgb(220, 227, 239),
         );
         if !self.said.is_empty() {
             let colour = if self.trouble {
-                Colour::rgb(0xE0, 0x80, 0x70)
+                Colour::rgb(176, 54, 61)
             } else {
                 accent
             };
-            canvas.text(footer.x, footer.y, &self.said, colour);
+            canvas.text(footer.x, footer.y + 4, &self.said, colour);
         }
         canvas.text(
             footer.x,
-            footer.y + nexus_ui::LINE_HEIGHT + 4,
+            footer.y + nexus_ui::LINE_HEIGHT + 8,
             nexus_i18n::text("settings.keys"),
             quiet,
         );
+    }
+
+    fn resized(&mut self, width: u32, height: u32) {
+        self.viewport = (width, height);
     }
 
     fn key(&mut self, key: Key) -> bool {
@@ -548,14 +903,11 @@ impl App for Settings {
                 let Some(row) = self.row() else {
                     return false;
                 };
-                if !row.choices.is_empty() {
+                if !row.choices.is_empty() || row.fixed.is_some() {
                     return false;
                 }
-                // Editing starts from what is there, so that changing one digit
-                // of a colour does not mean typing all six.
                 let current = self.shown(row);
-                let typed = self.editing.get_or_insert(current);
-                typed.push(character);
+                self.editing.get_or_insert(current).push(character);
                 true
             }
             Key::Backspace => match &mut self.editing {
@@ -567,7 +919,7 @@ impl App for Settings {
                     let Some(row) = self.row() else {
                         return false;
                     };
-                    if !row.choices.is_empty() {
+                    if !row.choices.is_empty() || row.fixed.is_some() {
                         return false;
                     }
                     let mut current = self.shown(row);
@@ -578,17 +930,16 @@ impl App for Settings {
             },
             Key::Enter => {
                 let Some(typed) = self.editing.take() else {
-                    return false;
+                    return self.apply_all();
                 };
                 let Some(row) = self.row() else {
                     return false;
                 };
+                if row.fixed.is_some() {
+                    return false;
+                }
                 let (key, colour) = (row.key, row.colour);
                 if colour && nexus_look::Colour::parse(&typed).is_none() {
-                    // Kept, not thrown away. Somebody who mistyped one digit of
-                    // a colour wants to fix that digit, and a field that
-                    // emptied itself on a refusal would make them type the
-                    // other five again.
                     self.editing = Some(typed);
                     self.complain(nexus_i18n::text("settings.notacolour"));
                     return true;
@@ -596,17 +947,78 @@ impl App for Settings {
                 self.save(key, &typed);
                 true
             }
-            Key::Escape => {
-                if self.editing.take().is_some() {
-                    return true;
-                }
-                false
-            }
-            // The interface language changed under this window, so every label
-            // in it is now the wrong words.
+            Key::Escape => self.editing.take().is_some(),
             Key::Language => true,
             _ => false,
         }
+    }
+
+    fn click(&mut self, x: u32, y: u32) -> bool {
+        let layout = UiLayout::new(Rect::new(0, 0, self.viewport.0, self.viewport.1));
+        if layout.apply_button().contains(x, y) {
+            return self.apply_all();
+        }
+
+        if x >= layout.outer.x && x < layout.outer.x + layout.sidebar {
+            let mut item_y = layout.outer.y + 10;
+            for (index, item) in self.items.iter().enumerate() {
+                if let Item::Heading(_) = item {
+                    if y >= item_y && y < item_y + 40 {
+                        if let Some(target) = self.next_row(index + 1, 1) {
+                            self.cursor = target;
+                            self.editing = None;
+                            return true;
+                        }
+                    }
+                    item_y += 48;
+                }
+            }
+            return false;
+        }
+
+        let section = self.items[..=self.cursor]
+            .iter()
+            .rposition(|item| matches!(item, Item::Heading(_)))
+            .unwrap_or(0);
+        let end = self
+            .items
+            .iter()
+            .enumerate()
+            .skip(section + 1)
+            .find(|(_, item)| matches!(item, Item::Heading(_)))
+            .map_or(self.items.len(), |(index, _)| index);
+        if y < layout.list_y {
+            return false;
+        }
+        let stride = layout.row_height + layout.row_gap;
+        let offset = ((y - layout.list_y) / stride) as usize;
+        let row_y = layout.list_y + offset as u32 * stride;
+        if y >= row_y + layout.row_height {
+            return false;
+        }
+        let visible = layout.visible_rows();
+        let start = (section + 1).max(self.cursor.saturating_sub(visible - 1));
+        let target_idx = start + offset;
+        if target_idx >= end {
+            return false;
+        }
+        if let Some(Item::Row(row)) = self.items.get(target_idx) {
+            let line_x = layout.area.x;
+            let value_at = layout.value_x(line_x, layout.area.width);
+            if self.cursor == target_idx {
+                if !row.choices.is_empty() {
+                    return self.step(if x < value_at { -1 } else { 1 });
+                }
+            } else {
+                self.cursor = target_idx;
+                self.editing = None;
+                if !row.choices.is_empty() && x >= value_at {
+                    return self.step(1);
+                }
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -648,6 +1060,29 @@ impl Settings {
 ///
 /// A short read is an error for the same reason. Half a settings file parses
 /// perfectly well and is missing half the settings.
+fn report_value<'a>(report: &'a str, key: &str) -> Option<&'a str> {
+    report.lines().find_map(|line| {
+        let (name, value) = line.split_once('=')?;
+        (name == key).then_some(value)
+    })
+}
+
+fn format_hardware_status(value: Option<&str>) -> String {
+    let Some(value) = value else {
+        return nexus_i18n::text("settings.device.unavailable").to_string();
+    };
+    if value == "none" {
+        return nexus_i18n::text("settings.device.none").to_string();
+    }
+    let Some((device, id)) = value.split_once('|') else {
+        return nexus_i18n::text("settings.device.unavailable").to_string();
+    };
+    nexus_i18n::format(
+        "settings.device.present",
+        &[("device", &device), ("id", &id)],
+    )
+}
+
 fn read_text(directory: Handle, name: &str) -> Result<Option<String>, String> {
     let file = match nexus_user::open(directory, name) {
         Ok(file) => file,
@@ -710,16 +1145,6 @@ fn write_text(directory: Handle, name: &str, text: &str) -> Result<(), String> {
     }
     nexus_user::close(file).ok();
     Ok(())
-}
-
-/// Part of the way from one colour to another; `amount` is 0..=255.
-fn blend(from: Colour, to: Colour, amount: u32) -> Colour {
-    let mix = |shift: u32| {
-        let one = (from.0 >> shift) & 0xFF;
-        let other = (to.0 >> shift) & 0xFF;
-        (one * (255 - amount) + other * amount) / 255
-    };
-    Colour(mix(16) << 16 | mix(8) << 8 | mix(0))
 }
 
 /// Whether anything has gone wrong, for the status this program exits with.

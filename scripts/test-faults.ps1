@@ -155,7 +155,7 @@ foreach ($case in $Cases) {
 
     Push-Location $RepoRoot
     try {
-        & cargo +nightly kernel --features $case.Feature | Out-Null
+        & cargo +nightly kernel --release --features $case.Feature | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "kernel build failed for $($case.Feature)" }
     } finally {
         Pop-Location
@@ -163,8 +163,8 @@ foreach ($case in $Cases) {
 
     # Through the same staging the build script uses, so these runs boot the
     # same shape of image the build produces and differ only in the feature.
-    Publish-Esp -BootEfi (Join-Path $RepoRoot 'target\x86_64-unknown-uefi\debug\nexus-boot.efi') `
-        -KernelElf (Join-Path $RepoRoot 'target\x86_64-nexus\debug\nexus-kernel') `
+    Publish-Esp -BootEfi (Join-Path $RepoRoot 'target\x86_64-unknown-uefi\release\nexus-boot.efi') `
+        -KernelElf (Join-Path $RepoRoot 'target\x86_64-nexus\release\nexus-kernel') `
         -EspDir $EspDir | Out-Null
 
     # A fresh variable store per case, so a previous run's boot entries cannot
@@ -252,8 +252,8 @@ foreach ($case in $Cases) {
 Write-Host ''
 Write-Host '==> Restoring the default kernel build' -ForegroundColor Cyan
 Push-Location $RepoRoot
-try { & cargo +nightly kernel | Out-Null } finally { Pop-Location }
-Publish-EspKernel -KernelElf (Join-Path $RepoRoot 'target\x86_64-nexus\debug\nexus-kernel') `
+try { & cargo +nightly kernel --release | Out-Null } finally { Pop-Location }
+Publish-EspKernel -KernelElf (Join-Path $RepoRoot 'target\x86_64-nexus\release\nexus-kernel') `
     -EspDir $EspDir | Out-Null
 
 Write-Host ''

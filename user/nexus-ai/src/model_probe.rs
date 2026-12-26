@@ -72,60 +72,86 @@ fn reap(process: Handle, expected: u32) {
 }
 extern "C" fn main() -> ! {
     nexus_user::log("model-probe: pretrained transformer via isolated worker IPC").ok();
-    let (ch, process) = spawn();
     let mut bytes = [0; 256];
-    let n = exchange(ch, b"gen1\x20\x00Once upon a time", &mut bytes);
+    for _ in 0..3 {
+        let (ch, process) = spawn();
+        let n = exchange(ch, b"gen1\x20\x00Once upon a time", &mut bytes);
+        if &bytes[..n] != b"rdy1" {
+            fail();
+        }
+        let mut count = 0;
+        let mut text = [0; 256];
+        let mut len = 0;
+        let mut prefill = 0;
+        let mut ended = false;
+        for _ in 0..64 {
+            let n = exchange(ch, b"next", &mut bytes);
+            if n < 4 {
+                fail();
+            }
+            match &bytes[..4] {
+                b"pre1" => {
+                    if n != 4 {
+                        fail();
+                    }
+                    prefill += 1;
+                }
+                b"tok1" => {
+                    if n < 8
+                        || count >= EXPECTED.len()
+                        || u32::from_le_bytes(bytes[4..8].try_into().unwrap()) != EXPECTED[count]
+                    {
+                        fail();
+                    }
+                    count += 1;
+                    if len + n - 8 > text.len() {
+                        fail();
+                    }
+                    text[len..len + n - 8].copy_from_slice(&bytes[8..n]);
+                    len += n - 8;
+                }
+                b"end1" => {
+                    if n != 5 || bytes[4] != 1 {
+                        fail();
+                    }
+                    ended = true;
+                    break;
+                }
+                _ => fail(),
+            }
+        }
+        if !ended || count != 32 || prefill != 4 || &text[..len] != TEXT {
+            fail();
+        }
+        joined(ch, process, 0);
+        nexus_user::log("model-probe: 32 generated token IDs and text match upstream C oracle")
+            .ok();
+        // The fixed public test output may be logged. The worker never logs prompts.
+        nexus_user::log(core::str::from_utf8(&text[..len]).unwrap_or_else(|_| fail())).ok();
+    }
+    // Largest IPC prompt with byte-fallback text and maximum output allowance:
+    // 250 unmerged bytes + BOS/space + 256 output tokens => 508 KV slots.
+    // Allocation and one forward pass must fit the worker heap before cancel.
+    let (ch, process) = spawn();
+    let mut largest = [1u8; 256];
+    largest[..6].copy_from_slice(b"gen1\x00\x01");
+    let n = exchange(ch, &largest, &mut bytes);
     if &bytes[..n] != b"rdy1" {
         fail();
     }
-    let mut count = 0;
-    let mut text = [0; 256];
-    let mut len = 0;
-    let mut prefill = 0;
-    let mut ended = false;
-    for _ in 0..64 {
-        let n = exchange(ch, b"next", &mut bytes);
-        if n < 4 {
-            fail();
-        }
-        match &bytes[..4] {
-            b"pre1" => {
-                if n != 4 {
-                    fail();
-                }
-                prefill += 1;
-            }
-            b"tok1" => {
-                if n < 8
-                    || count >= EXPECTED.len()
-                    || u32::from_le_bytes(bytes[4..8].try_into().unwrap()) != EXPECTED[count]
-                {
-                    fail();
-                }
-                count += 1;
-                if len + n - 8 > text.len() {
-                    fail();
-                }
-                text[len..len + n - 8].copy_from_slice(&bytes[8..n]);
-                len += n - 8;
-            }
-            b"end1" => {
-                if n != 5 || bytes[4] != 1 {
-                    fail();
-                }
-                ended = true;
-                break;
-            }
-            _ => fail(),
-        }
+    let n = exchange(ch, b"next", &mut bytes);
+    if &bytes[..n] != b"pre1" {
+        fail();
     }
-    if !ended || count != 32 || prefill != 4 || &text[..len] != TEXT {
+    let n = exchange(ch, b"stop", &mut bytes);
+    if &bytes[..n] != b"can1" {
         fail();
     }
     joined(ch, process, 0);
-    nexus_user::log("model-probe: 32 generated token IDs and text match upstream C oracle").ok();
-    // The fixed public test output may be logged. The worker never logs prompts.
-    nexus_user::log(core::str::from_utf8(&text[..len]).unwrap_or_else(|_| fail())).ok();
+    nexus_user::log(
+        "model-probe: maximum IPC prompt and output capacity allocated, advanced and cancelled",
+    )
+    .ok();
     let (ch, process) = spawn();
     let n = exchange(ch, b"gen1\x20\x00hello", &mut bytes);
     if &bytes[..n] != b"rdy1" {

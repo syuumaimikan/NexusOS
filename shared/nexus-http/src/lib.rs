@@ -270,6 +270,11 @@ fn tidy(path: &str) -> String {
     out
 }
 
+pub enum Method<'a> {
+    Get,
+    Post(&'a [u8]),
+}
+
 /// Write the request for a URL.
 ///
 /// `Host` because HTTP/1.1 requires it and because a server with several sites
@@ -277,23 +282,42 @@ fn tidy(path: &str) -> String {
 /// client does not reuse connections, and saying so lets the server end the
 /// body by ending the connection.
 #[must_use]
-pub fn request(url: &Url) -> Vec<u8> {
+pub fn request(url: &Url, method: Method) -> Vec<u8> {
     let host = if url.port == DEFAULT_PORT {
         url.host.clone()
     } else {
         format!("{}:{}", url.host, url.port)
     };
-    format!(
-        "GET {} HTTP/1.1\r\n\
-         Host: {host}\r\n\
-         User-Agent: NexusOS\r\n\
-         Accept: text/html, text/plain, */*\r\n\
-         Accept-Language: en, ja\r\n\
-         Connection: close\r\n\
-         \r\n",
-        url.path
-    )
-    .into_bytes()
+    match method {
+        Method::Get => format!(
+            "GET {} HTTP/1.1\r\n\
+             Host: {host}\r\n\
+             User-Agent: NexusOS\r\n\
+             Accept: text/html, text/plain, */*\r\n\
+             Accept-Language: en, ja\r\n\
+             Connection: close\r\n\
+             \r\n",
+            url.path
+        )
+        .into_bytes(),
+        Method::Post(body) => {
+            let mut req = format!(
+                "POST {} HTTP/1.1\r\n\
+                 Host: {host}\r\n\
+                 User-Agent: NexusOS\r\n\
+                 Accept: application/json\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\
+                 \r\n",
+                url.path,
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(body);
+            req
+        }
+    }
 }
 
 /// How the body's length is known.
@@ -740,7 +764,11 @@ mod tests {
         let base = parse("https://example.com/a/").expect("usable");
         assert!(!resolve(&base, "http://plain.test/").expect("usable").secure);
         let base = parse("http://example.com/a/").expect("usable");
-        assert!(resolve(&base, "https://secure.test/").expect("usable").secure);
+        assert!(
+            resolve(&base, "https://secure.test/")
+                .expect("usable")
+                .secure
+        );
     }
 
     #[test]
@@ -807,14 +835,14 @@ mod tests {
     #[test]
     fn the_request_says_who_it_is_talking_to() {
         let url = parse("http://example.com/page").expect("usable");
-        let text = String::from_utf8(request(&url)).expect("text");
+        let text = String::from_utf8(request(&url, Method::Get)).expect("text");
         assert!(text.starts_with("GET /page HTTP/1.1\r\n"));
         assert!(text.contains("Host: example.com\r\n"));
         assert!(text.contains("Connection: close\r\n"));
         assert!(text.ends_with("\r\n\r\n"));
         // A non-default port belongs in the Host header too.
         let other = parse("http://example.com:8080/").expect("usable");
-        let text = String::from_utf8(request(&other)).expect("text");
+        let text = String::from_utf8(request(&other, Method::Get)).expect("text");
         assert!(text.contains("Host: example.com:8080\r\n"));
     }
 

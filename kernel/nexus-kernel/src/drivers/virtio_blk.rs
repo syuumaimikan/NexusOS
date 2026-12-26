@@ -105,6 +105,22 @@ mod request {
     pub const READ: u32 = 0;
     /// Write from memory to the disk.
     pub const WRITE: u32 = 1;
+    /// Everything already written is on the medium before this answers.
+    pub const FLUSH: u32 = 4;
+}
+
+/// Features this driver understands.
+mod feature {
+    /// The device takes a flush request, and says when it has finished one.
+    ///
+    /// The only optional feature claimed here, and the reason is not speed for
+    /// its own sake. A device that is not asked for this is a device its host
+    /// dare not give a write-back cache to -- there would be no way for the
+    /// guest to say "this much must survive", so every write has to be treated
+    /// as if it were that point. QEMU does exactly that: it runs the drive
+    /// write-through, and a fresh eight-gigabyte NexusFS takes half a minute
+    /// because every four-kilobyte write waits for a real disk.
+    pub const FLUSH: u32 = 1 << 9;
 }
 
 /// What the device writes into the status byte.
@@ -112,6 +128,24 @@ const STATUS_OK: u8 = 0;
 
 /// Bytes in a disk sector, as virtio defines it regardless of the medium.
 pub const SECTOR_SIZE: usize = 512;
+
+/// Sectors one request may carry.
+///
+/// Eight, which is four kilobytes, which is one filesystem block. That is the
+/// number that matters: every read and write above this driver is a block, and
+/// at one sector per request each of them cost eight round trips to the device
+/// and eight waits for an interrupt. Formatting an eight-gigabyte NexusFS
+/// writes sixteen thousand blocks of inode table, and at eight requests apiece
+/// it did not finish.
+pub const MAX_TRANSFER_SECTORS: usize = 8;
+
+/// Frames the scratch region takes, as an order: two pages.
+const SCRATCH_ORDER: usize = 1;
+/// And how many bytes that is.
+const SCRATCH_BYTES: usize = 4096 << SCRATCH_ORDER;
+/// Where the data begins inside it. The second page, so that the header and the
+/// status byte in the first are nowhere near what the device may overwrite.
+const SCRATCH_DATA: u64 = 4096;
 
 /// One entry of the descriptor table.
 #[repr(C)]
@@ -143,8 +177,11 @@ pub enum BlockError {
     OutOfMemory,
     /// The device reported a queue this driver cannot fit.
     QueueTooLarge(u16),
-    /// The request named a sector past the end of the disk.
+    /// The request named a sector past the end of the disk, or ran off it.
     OutOfRange,
+    /// The buffer was not a whole number of sectors, or was more of them than
+    /// one request carries.
+    BadLength,
     /// The device never completed the request.
     Timeout,
     /// The device reported a failure.
@@ -163,6 +200,10 @@ impl core::fmt::Display for BlockError {
             Self::OutOfMemory => f.write_str("out of memory for the virtqueue"),
             Self::QueueTooLarge(size) => write!(f, "the device wants a queue of {size}"),
             Self::OutOfRange => f.write_str("the sector is past the end of the disk"),
+            Self::BadLength => write!(
+                f,
+                "a request carries between one and {MAX_TRANSFER_SECTORS} whole sectors"
+            ),
             Self::Timeout => f.write_str("the device never completed the request"),
             Self::Failed(status) => write!(f, "the device reported status {status}"),
         }
@@ -192,6 +233,8 @@ struct Disk {
     /// Where each part of the queue starts, as an offset from its base.
     available_offset: usize,
     used_offset: usize,
+    /// Whether the device agreed to take flush requests.
+    flushes: bool,
 }
 
 // SAFETY: every field is a plain number, and all access goes through the lock
@@ -229,6 +272,30 @@ static INTERRUPT_LINE: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Sectors read and written, for diagnostics.
 static SECTORS_READ: AtomicU64 = AtomicU64::new(0);
 static SECTORS_WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Flushes asked for since boot.
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
+static POLL_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+static WAIT_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+
+/// Aggregate request paths; a wait attempt can return without sleeping when
+/// an interrupt has already advanced the wait queue's generation.
+#[derive(Clone, Copy, Debug)]
+pub struct WaitStatistics {
+    pub requests: u64,
+    pub poll_completions: u64,
+    pub wait_attempts: u64,
+}
+
+/// A diagnostic snapshot, without logging in the request path.
+#[must_use]
+pub fn wait_statistics() -> WaitStatistics {
+    WaitStatistics {
+        requests: REQUESTS.load(Ordering::Relaxed),
+        poll_completions: POLL_COMPLETIONS.load(Ordering::Relaxed),
+        wait_attempts: WAIT_ATTEMPTS.load(Ordering::Relaxed),
+    }
+}
 
 /// Bring up the first virtio block device on the bus.
 ///
@@ -248,6 +315,9 @@ pub unsafe fn init(devices: &[Device]) -> Result<u64, BlockError> {
     // SAFETY: the device answered enumeration, so its configuration space is
     // readable, and this is the only driver touching it.
     unsafe { device.enable() };
+    // And this one does wait on its interrupt, so it asks for it back.
+    // SAFETY: this is that device's driver and its handler is installed.
+    unsafe { device.take_interrupts() };
 
     // SAFETY: as above.
     let port = match unsafe { device.base_address(0) } {
@@ -269,12 +339,27 @@ pub unsafe fn init(devices: &[Device]) -> Result<u64, BlockError> {
             status::ACKNOWLEDGE | status::DRIVER,
         );
 
-        // No optional feature is claimed. Every one of them changes the layout
-        // or the semantics of something, and a driver that accepted a feature
-        // it did not implement would be agreeing to a protocol it does not
-        // speak. The bare device does what this needs.
+        // One optional feature is claimed, and only one. Every other one
+        // changes the layout or the semantics of something, and a driver that
+        // accepted a feature it did not implement would be agreeing to a
+        // protocol it does not speak.
+        //
+        // `FLUSH` is claimed because refusing it is not free. A host cannot
+        // give a write-back cache to a guest with no way to ask for a barrier,
+        // so it stops caching instead and every single write goes to the
+        // medium. That is not a theory: this driver claimed nothing for months
+        // and a fresh eight-gigabyte format took thirty-three seconds, which
+        // `cache=unsafe` -- a host told to ignore flushes -- did in two.
+        //
+        // And it is claimed only if offered. A driver that assumed a feature
+        // and sent a request the device does not know is a driver waiting for
+        // an answer that is not coming.
         let offered = inl(port + register::DEVICE_FEATURES);
-        outl(port + register::DRIVER_FEATURES, 0);
+        let flushes = offered & feature::FLUSH != 0;
+        outl(
+            port + register::DRIVER_FEATURES,
+            if flushes { feature::FLUSH } else { 0 },
+        );
 
         // Queue zero is the only one a block device has.
         outw(port + register::QUEUE_SELECT, 0);
@@ -296,16 +381,20 @@ pub unsafe fn init(devices: &[Device]) -> Result<u64, BlockError> {
             1usize << (order + 12),
         );
 
-        // One page for the request header, the sector, and the status byte.
-        // Contiguous because the device reads it by physical address, and one
-        // page is ample: a header is sixteen bytes and a sector five hundred
-        // and twelve.
-        let Some(scratch_physical) = memory::allocate_frame() else {
+        // Two pages for the request header, the data and the status byte.
+        // Contiguous because the device reads it by physical address, and two
+        // rather than one because the second is entirely data: a request may
+        // carry eight sectors, which is one filesystem block.
+        let Some(scratch_physical) = memory::allocate_block(SCRATCH_ORDER) else {
             memory::free_block(queue_physical, order);
             outb(port + register::DEVICE_STATUS, status::FAILED);
             return Err(BlockError::OutOfMemory);
         };
-        core::ptr::write_bytes(layout::phys_to_virt(scratch_physical) as *mut u8, 0, 4096);
+        core::ptr::write_bytes(
+            layout::phys_to_virt(scratch_physical) as *mut u8,
+            0,
+            SCRATCH_BYTES,
+        );
 
         // The device is told the queue's *page number*, which is the whole
         // reason the queue has to be page aligned.
@@ -333,6 +422,7 @@ pub unsafe fn init(devices: &[Device]) -> Result<u64, BlockError> {
             capacity,
             available_offset,
             used_offset,
+            flushes,
         });
 
         INTERRUPT_LINE.store(u64::from(device.interrupt_line), Ordering::Release);
@@ -344,6 +434,11 @@ pub unsafe fn init(devices: &[Device]) -> Result<u64, BlockError> {
             capacity * SECTOR_SIZE as u64 / (1024 * 1024),
             queue_size
         );
+        if flushes {
+            kprintln!("[blk ] the disk takes a flush, so the host may cache what is written");
+        } else {
+            kprintln!("[blk ] this disk offers no flush; every write will wait for the medium");
+        }
 
         Ok(capacity)
     }
@@ -383,21 +478,96 @@ fn order_for(bytes: usize) -> usize {
 
 /// Read one sector into `buffer`.
 pub fn read_sector(sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+    let length = buffer.len().min(SECTOR_SIZE);
+    let mut copy = [0u8; SECTOR_SIZE];
+    read_sectors(sector, &mut copy)?;
+    buffer[..length].copy_from_slice(&copy[..length]);
+    Ok(())
+}
+
+/// Read `buffer.len() / 512` consecutive sectors into `buffer`.
+///
+/// # Errors
+///
+/// [`BlockError::BadLength`] unless the buffer is a whole number of sectors and
+/// no more than [`MAX_TRANSFER_SECTORS`] of them; otherwise as the device says.
+pub fn read_sectors(sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+    let count = check_length(buffer.len())?;
     transfer(request::READ, sector, buffer)?;
-    SECTORS_READ.fetch_add(1, Ordering::Relaxed);
+    SECTORS_READ.fetch_add(count as u64, Ordering::Relaxed);
     Ok(())
 }
 
 /// Write one sector from `buffer`.
 pub fn write_sector(sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
-    // The scratch page is filled here rather than inside `transfer`, which does
-    // not know which direction it is going.
     let mut copy = [0u8; SECTOR_SIZE];
     let length = buffer.len().min(SECTOR_SIZE);
     copy[..length].copy_from_slice(&buffer[..length]);
-    transfer(request::WRITE, sector, &mut copy)?;
-    SECTORS_WRITTEN.fetch_add(1, Ordering::Relaxed);
+    write_sectors(sector, &copy)
+}
+
+/// Write `buffer.len() / 512` consecutive sectors from `buffer`.
+///
+/// # Errors
+///
+/// As [`read_sectors`].
+pub fn write_sectors(sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
+    let count = check_length(buffer.len())?;
+    // Copied into a buffer of this function's own rather than handed over,
+    // because the device is given a physical address and the caller's slice is
+    // wherever the caller put it. `transfer` takes it by exclusive reference
+    // because a read fills it; nothing is read back here.
+    let mut copy = [0u8; MAX_TRANSFER_SECTORS * SECTOR_SIZE];
+    copy[..buffer.len()].copy_from_slice(buffer);
+    transfer(request::WRITE, sector, &mut copy[..buffer.len()])?;
+    SECTORS_WRITTEN.fetch_add(count as u64, Ordering::Relaxed);
     Ok(())
+}
+
+/// Everything written before this call is on the medium when it returns.
+///
+/// The barrier the journal is built on. Without it a filesystem that writes its
+/// intention, then the change, then the record that the change is done has no
+/// way to stop a host from reordering those three -- and a journal whose
+/// entries can arrive out of order is a journal that describes a disk that
+/// never existed.
+///
+/// Returns `Ok(())` and does nothing on a device that did not offer the
+/// feature, which is not a lie by omission: such a device was never given a
+/// write-back cache in the first place, so everything already written is
+/// already where a flush would have put it.
+///
+/// # Errors
+///
+/// [`BlockError::NoDevice`] if there is no disk, [`BlockError::Failed`] if the
+/// device refused, [`BlockError::Timeout`] if it never answered.
+pub fn flush() -> Result<(), BlockError> {
+    let flushes = {
+        let guard = DISK.lock();
+        guard.as_ref().ok_or(BlockError::NoDevice)?.flushes
+    };
+    if !flushes {
+        return Ok(());
+    }
+
+    acquire();
+    let result = one_flush();
+    release();
+    if result.is_ok() {
+        FLUSHES.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
+
+/// How many sectors a buffer of `bytes` is, if it is a legal size.
+fn check_length(bytes: usize) -> Result<usize, BlockError> {
+    if bytes == 0
+        || !bytes.is_multiple_of(SECTOR_SIZE)
+        || bytes > MAX_TRANSFER_SECTORS * SECTOR_SIZE
+    {
+        return Err(BlockError::BadLength);
+    }
+    Ok(bytes / SECTOR_SIZE)
 }
 
 /// Sectors on the disk, or zero if there is none.
@@ -415,11 +585,27 @@ pub fn statistics() -> (u64, u64) {
     )
 }
 
+/// Flushes asked for since boot, and whether the device takes them at all.
+#[must_use]
+pub fn flush_statistics() -> (u64, bool) {
+    let flushes = DISK.lock().as_ref().is_some_and(|disk| disk.flushes);
+    (FLUSHES.load(Ordering::Relaxed), flushes)
+}
+
 /// Spins waiting for the device before giving up.
 ///
 /// Generous enough that a busy host does not look like a broken device, and
 /// bounded so that a broken device does not look like a hang.
 const COMPLETION_SPINS: u32 = 50_000_000;
+
+/// Spins before giving up on the device answering straight away.
+///
+/// Sized by what it is waiting for rather than by feel: a virtio request to an
+/// emulated disk is tens of microseconds, and this is a few hundred thousand
+/// spins, which is the same order. Too small and every request pays for a
+/// context switch; too large and a thread waiting on a genuinely slow device
+/// holds a processor that something else could be using.
+const HANDOFF_SPINS: u32 = 400_000;
 
 /// Do one request, in whichever direction.
 fn transfer(kind: u32, sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
@@ -469,18 +655,24 @@ fn one_transfer(kind: u32, sector: u64, buffer: &mut [u8]) -> Result<(), BlockEr
         *guard.as_ref().ok_or(BlockError::NoDevice)?
     };
 
-    if sector >= disk.capacity {
+    // The *last* sector the request touches, not the first. Checking only the
+    // first would let a request that starts inside the disk run off the end of
+    // it, which is the whole reason a multi-sector request needs a check the
+    // single-sector one did not.
+    let count = (buffer.len() / SECTOR_SIZE) as u64;
+    if sector >= disk.capacity || count == 0 || disk.capacity - sector < count {
         return Err(BlockError::OutOfRange);
     }
 
     let queue = layout::phys_to_virt(disk.queue_physical);
     let scratch = layout::phys_to_virt(disk.scratch_physical);
 
-    // The scratch page, laid out: header, then the sector, then one byte for
-    // the device to report on. Kept apart because the device is told each one's
-    // address separately and writes only the last.
+    // The scratch region, laid out: the header and the status byte in the first
+    // page, the data in the second. Kept apart because the device is told each
+    // one's address separately, and the data is given a page of its own so that
+    // a full eight-sector transfer has room without reaching the status byte.
     let header_physical = disk.scratch_physical;
-    let data_physical = disk.scratch_physical + 512;
+    let data_physical = disk.scratch_physical + SCRATCH_DATA;
     let status_physical = disk.scratch_physical + 1024;
 
     // SAFETY: the scratch page is mapped through the direct map, owned by this
@@ -497,8 +689,8 @@ fn one_transfer(kind: u32, sector: u64, buffer: &mut [u8]) -> Result<(), BlockEr
         if kind == request::WRITE {
             core::ptr::copy_nonoverlapping(
                 buffer.as_ptr(),
-                (scratch + 512) as *mut u8,
-                buffer.len().min(SECTOR_SIZE),
+                (scratch + SCRATCH_DATA) as *mut u8,
+                buffer.len(),
             );
         }
     }
@@ -526,7 +718,7 @@ fn one_transfer(kind: u32, sector: u64, buffer: &mut [u8]) -> Result<(), BlockEr
         });
         descriptors.add(1).write_volatile(Descriptor {
             address: data_physical,
-            length: SECTOR_SIZE as u32,
+            length: buffer.len() as u32,
             flags: descriptor::NEXT | data_flags,
             next: 2,
         });
@@ -546,18 +738,17 @@ fn one_transfer(kind: u32, sector: u64, buffer: &mut [u8]) -> Result<(), BlockEr
             .add(2 + (index % disk.queue_size) as usize)
             .write_volatile(0);
 
+        // Sample completion state before publishing the request. The device
+        // can consume an available entry before the notify port is written.
+        let before = used.add(1).read_volatile();
+        let generation = DONE.generation();
+        REQUESTS.fetch_add(1, Ordering::Relaxed);
+
         // The device must see the descriptors and the ring entry before it sees
         // the new index, or it will follow a chain that is not there yet.
         fence(Ordering::SeqCst);
         available.add(1).write_volatile(index.wrapping_add(1));
         fence(Ordering::SeqCst);
-
-        let before = used.add(1).read_volatile();
-
-        // Read *before* the notify. The device may complete and its interrupt
-        // may run before this line returns, and a waiter that read the counter
-        // afterwards would miss the wake-up that had already happened.
-        let generation = DONE.generation();
 
         outw(disk.port + register::QUEUE_NOTIFY, 0);
         (before, generation)
@@ -578,10 +769,94 @@ fn one_transfer(kind: u32, sector: u64, buffer: &mut [u8]) -> Result<(), BlockEr
 
         if kind == request::READ {
             core::ptr::copy_nonoverlapping(
-                (scratch + 512) as *const u8,
+                (scratch + SCRATCH_DATA) as *const u8,
                 buffer.as_mut_ptr(),
-                buffer.len().min(SECTOR_SIZE),
+                buffer.len(),
             );
+        }
+    }
+
+    Ok(())
+}
+
+/// A flush, with the gate already held.
+///
+/// Two descriptors rather than three, and that is the whole difference from a
+/// transfer. A flush carries nothing: the header says what to do and the status
+/// byte says how it went, and a data descriptor of length zero is not the same
+/// thing as no data descriptor -- the specification describes this request as
+/// header and status, and a device is within its rights to refuse the other
+/// shape.
+fn one_flush() -> Result<(), BlockError> {
+    let disk = {
+        let guard = DISK.lock();
+        *guard.as_ref().ok_or(BlockError::NoDevice)?
+    };
+
+    let queue = layout::phys_to_virt(disk.queue_physical);
+    let scratch = layout::phys_to_virt(disk.scratch_physical);
+    let header_physical = disk.scratch_physical;
+    let status_physical = disk.scratch_physical + 1024;
+
+    // SAFETY: the scratch page is mapped through the direct map and the gate
+    // makes this caller the only one touching it. The sector field is unused by
+    // a flush and is written zero rather than left as whatever the last request
+    // put there, because a device is allowed to look.
+    unsafe {
+        (scratch as *mut RequestHeader).write_volatile(RequestHeader {
+            kind: request::FLUSH,
+            reserved: 0,
+            sector: 0,
+        });
+        status_slot(scratch).write_volatile(0xFF);
+    }
+
+    let used = (queue + disk.used_offset as u64) as *const u16;
+
+    // SAFETY: as in `one_transfer` -- the queue is mapped through the direct
+    // map and is large enough for two descriptors.
+    let (before, generation) = unsafe {
+        let descriptors = queue as *mut Descriptor;
+        descriptors.write_volatile(Descriptor {
+            address: header_physical,
+            length: 16,
+            flags: descriptor::NEXT,
+            next: 1,
+        });
+        descriptors.add(1).write_volatile(Descriptor {
+            address: status_physical,
+            length: 1,
+            flags: descriptor::WRITE,
+            next: 0,
+        });
+
+        let available = (queue + disk.available_offset as u64) as *mut u16;
+        let index = available.add(1).read_volatile();
+        available
+            .add(2 + (index % disk.queue_size) as usize)
+            .write_volatile(0);
+
+        let before = used.add(1).read_volatile();
+        let generation = DONE.generation();
+        REQUESTS.fetch_add(1, Ordering::Relaxed);
+
+        fence(Ordering::SeqCst);
+        available.add(1).write_volatile(index.wrapping_add(1));
+        fence(Ordering::SeqCst);
+
+        outw(disk.port + register::QUEUE_NOTIFY, 0);
+        (before, generation)
+    };
+
+    wait_for_completion(used, before, generation)?;
+
+    // SAFETY: the device has published a used entry, so it has finished with
+    // the status byte.
+    unsafe {
+        fence(Ordering::SeqCst);
+        let status = status_slot(scratch).read_volatile();
+        if status != STATUS_OK {
+            return Err(BlockError::Failed(status));
         }
     }
 
@@ -591,18 +866,44 @@ fn one_transfer(kind: u32, sector: u64, buffer: &mut [u8]) -> Result<(), BlockEr
 /// Wait for the device to publish a used entry past `before`.
 ///
 /// Blocking where the interrupt has proved itself, spinning where it has not.
-/// The spin is bounded and reports rather than hanging; the block cannot be
-/// bounded the same way and does not need to be, because it is only ever
-/// entered once an interrupt has been seen to arrive.
+/// The spin is bounded; the blocking path currently has no deadline. A past
+/// interrupt proves routing, not future device health. Returning a timeout
+/// safely requires quiescing the device before another request can reuse its
+/// descriptor chain and DMA scratch memory.
 fn wait_for_completion(used: *const u16, before: u16, generation: u64) -> Result<(), BlockError> {
+    // A short spin first, however this is going to wait.
+    //
+    // An emulated disk answers in microseconds, and going to sleep for that
+    // costs two context switches and the latency of being picked again -- which
+    // measured at milliseconds, not microseconds. Formatting an eight-gigabyte
+    // NexusFS is sixteen thousand block writes, and at a millisecond each that
+    // is a boot that never finishes. This catches the ordinary case without
+    // sleeping at all; the block below is still there for the request that
+    // really is slow, so nothing is busy-waiting on a disk that is thinking.
+    for _ in 0..HANDOFF_SPINS {
+        // SAFETY: the used ring is mapped through the direct map and this is
+        // its index field, written by the device and read here.
+        if unsafe { used.add(1).read_volatile() } != before {
+            POLL_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+
     if BLOCKING.load(Ordering::Relaxed) && crate::sched::current_id().is_some() {
         let mut generation = generation;
+        let mut attempted_wait = false;
         loop {
             // SAFETY: the used ring is mapped through the direct map and this
             // is its index field, written by the device and read here.
             if unsafe { used.add(1).read_volatile() } != before {
+                if !attempted_wait {
+                    POLL_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+                }
                 return Ok(());
             }
+            attempted_wait = true;
+            WAIT_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
             DONE.wait_if_unchanged(generation);
             generation = DONE.generation();
         }
@@ -612,6 +913,7 @@ fn wait_for_completion(used: *const u16, before: u16, generation: u64) -> Result
     loop {
         // SAFETY: as above.
         if unsafe { used.add(1).read_volatile() } != before {
+            POLL_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
         spins += 1;
@@ -632,8 +934,6 @@ fn wait_for_completion(used: *const u16, before: u16, generation: u64) -> Result
 ///
 /// Call only as the handler for this device's vector.
 pub unsafe fn on_interrupt() {
-    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
-
     let port = {
         let guard = DISK.lock();
         match guard.as_ref() {
@@ -644,7 +944,13 @@ pub unsafe fn on_interrupt() {
 
     // SAFETY: the window belongs to this device, and reading this register is
     // how the protocol says to acknowledge.
-    let _reason = unsafe { crate::arch::io::inb(port + register::ISR) };
+    let reason = unsafe { crate::arch::io::inb(port + register::ISR) };
+    if reason == 0 {
+        // Another device raised this shared line. It cannot prove that our
+        // completion interrupt works or wake a disk request.
+        return;
+    }
+    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
 
     // Everyone, not one. There is a single request in flight, so there is at
     // most one thread to wake -- but a spurious wake costs a re-read of a

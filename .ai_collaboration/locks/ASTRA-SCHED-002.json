@@ -1,0 +1,9 @@
+{
+  "agent": "gpt6_astra",
+  "task": "ASTRA-SCHED-002",
+  "paths": [
+    "kernel/nexus-kernel/src/arch/percpu.rs"
+  ],
+  "created_at": "2026-09-16T07:47:46+00:00",
+  "heartbeat_at": "2026-09-16T07:47:46+00:00"
+}

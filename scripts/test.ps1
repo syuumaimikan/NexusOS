@@ -46,7 +46,8 @@
 #>
 [CmdletBinding()]
 param(
-    [switch]$SkipFaults
+    [switch]$SkipFaults,
+    [string]$Only = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,6 +76,7 @@ function Invoke-Native {
 
 function Invoke-Step {
     param([string]$Name, [scriptblock]$Body)
+    if ($Only -and $Name -notmatch $Only) { return }
     Write-Host ''
     Write-Host "==> $Name" -ForegroundColor Cyan
     try {
@@ -103,20 +105,32 @@ $HostLibraries = @(
     'nexus-abi', 'nexus-ai-core', 'nexus-config', 'nexus-crypto', 'nexus-dns', 'nexus-font',
     'nexus-html', 'nexus-http', 'nexus-i18n', 'nexus-image', 'nexus-ime', 'nexus-index',
     'nexus-inflate', 'nexus-json', 'nexus-look', 'nexus-machine', 'nexus-mm', 'nexus-net',
-    'nexus-netclient', 'nexus-pkg', 'nexus-shellwords', 'nexus-time', 'nexus-tls', 'nexus-update',
-    'nexus-user', 'nexus-window'
+    'nexus-netclient', 'nexus-nvidia', 'nexus-pkg', 'nexus-shellwords', 'nexus-time', 'nexus-tls', 'nexus-update',
+    'nexus-user', 'nexus-utf8', 'nexus-window', 'nexus-lang', 'nexus-archive', 'nexus-render3d', 'nexus-netscan',
+    'nexus-spirv', 'nexus-virgl'
 )
 
 # Programs that run on the development machine rather than on Nexus: the package
 # signer, and the example guest binary.
 $HostTools = @('nexus-pack', 'nexus-collab', 'nexus-roots', 'nexus-linux-example')
 
+# Programs built for *Linux*, run by the compatibility layer. Their own target
+# and their own `core`, so they are linted separately from everything else --
+# and they have to be, because `cargo clippy` for one target cannot also check
+# a crate built for another.
+$GuestPrograms = @('nexus-guest', 'nexus-probe')
+# And the i386 one, which is a third target again.
+$Guest32Programs = 'nexus-guest32'
+
 # Programs that run on Nexus, built for the user target.
 $Programs = @(
     'nexus-ai', 'nexus-assist', 'nexus-browser', 'nexus-client', 'nexus-compositor',
-    'nexus-edit', 'nexus-find', 'nexus-hello', 'nexus-idle', 'nexus-init', 'nexus-install',
-    'nexus-launch', 'nexus-settings', 'nexus-setup', 'nexus-shell', 'nexus-store',
-    'nexus-term', 'nexus-ui', 'nexus-updater', 'nexus-view', 'nexus-wall'
+    'nexus-edit', 'nexus-files', 'nexus-find', 'nexus-hello', 'nexus-idle', 'nexus-init', 'nexus-install',
+    'nexus-api', 'nexus-count', 'nexus-solid', 'nexus-netool', 'nexus-launch', 'nexus-control', 'nexus-ls', 'nexus-nex', 'nexus-settings',
+    'nexus-setup', 'nexus-shell', 'nexus-store', 'nexus-term', 'nexus-text', 'nexus-ui',
+    'nexus-unpack', 'nexus-updater', 'nexus-view', 'nexus-wall', 'nexus-game', 'nexus-steam',
+    'nexus-taskmgr', 'nexus-calc', 'nexus-cube', 'nexus-devmgr',
+    'nexus-music', 'nexus-paint', 'nexus-archiver'
 )
 
 # The two that stand alone, each with its own target.
@@ -128,7 +142,8 @@ $Kernel = 'nexus-kernel'
     Fail if any workspace crate is on none of the lists above, or on two.
 #>
 function Assert-EveryCrateLinted {
-    $covered = @($HostLibraries) + @($HostTools) + @($Programs) + @($Bootloader) + @($Kernel)
+    $covered = @($HostLibraries) + @($HostTools) + @($Programs) + @($Bootloader) + @($Kernel) +
+    @($GuestPrograms) + @($Guest32Programs)
 
     $twice = $covered | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name }
     if ($twice) {
@@ -162,12 +177,12 @@ Invoke-Step 'clippy' {
         # error in test code failed nothing here until a stray `--all-targets`
         # run turned two of them up, and test code is code -- this suite's own
         # reliability rests on it.
-        $arguments = @('+nightly', 'clippy')
+        $arguments = @('+nightly', 'clippy', '--release')
         foreach ($crate in $HostLibraries) { $arguments += @('-p', $crate) }
         $arguments += @('--lib', '--tests', '--', '-D', 'warnings')
         Invoke-Native 'cargo' $arguments 'clippy (libraries)'
 
-        $arguments = @('+nightly', 'clippy')
+        $arguments = @('+nightly', 'clippy', '--release')
         foreach ($crate in $HostTools) { $arguments += @('-p', $crate) }
         $arguments += @('--', '-D', 'warnings')
         Invoke-Native 'cargo' $arguments 'clippy (tools)'
@@ -175,12 +190,30 @@ Invoke-Step 'clippy' {
         # The bootloader is a UEFI binary. It was on the library list with
         # `--lib`, which matched its small library and quietly checked none of
         # `main.rs` -- five findings, in the file that runs first.
-        Invoke-Native 'cargo' @('+nightly', 'clippy', '-p', $Bootloader, '--',
+        Invoke-Native 'cargo' @('+nightly', 'clippy', '--release', '-p', $Bootloader, '--',
             '-D', 'warnings') 'clippy (boot)'
+
+        # The programs built for Linux, which need Linux's target and `core`
+        # rebuilt for it. Linted here rather than with the host tools because a
+        # `#![no_std]` crate for another target cannot be checked in the same
+        # invocation as one for this machine.
+        $arguments = @('+nightly', 'clippy', '--release')
+        foreach ($crate in $GuestPrograms) { $arguments += @('-p', $crate) }
+        $arguments += @('--target', 'x86_64-unknown-linux-gnu',
+            '-Zbuild-std=core,compiler_builtins,alloc',
+            '-Zbuild-std-features=compiler-builtins-mem',
+            '--', '-D', 'warnings')
+        Invoke-Native 'cargo' $arguments 'clippy (linux guests)'
+
+        Invoke-Native 'cargo' @('+nightly', 'clippy', '--release', '-p', $Guest32Programs,
+            '--target', 'i686-unknown-linux-gnu',
+            '-Zbuild-std=core,compiler_builtins',
+            '-Zbuild-std-features=compiler-builtins-mem',
+            '--', '-D', 'warnings') 'clippy (i386 guest)'
 
         # The kernel, which needs its own target and core rebuilt for it, and so
         # was left out until it had accumulated a dozen findings nobody had seen.
-        Invoke-Native 'cargo' @('+nightly', 'clippy', '-p', $Kernel,
+        Invoke-Native 'cargo' @('+nightly', 'clippy', '--release', '-p', $Kernel,
             '--target', 'targets/x86_64-nexus.json',
             '-Zbuild-std=core,compiler_builtins,alloc',
             '-Zbuild-std-features=compiler-builtins-mem',
@@ -191,7 +224,7 @@ Invoke-Step 'clippy' {
         # one finding when it was first checked together, which is the good news
         # -- but linting by hand is a habit, and a habit is one bad afternoon
         # from lapsing.
-        $arguments = @('+nightly', 'clippy')
+        $arguments = @('+nightly', 'clippy', '--release')
         foreach ($crate in $Programs) { $arguments += @('-p', $crate) }
         $arguments += @('--target', 'targets/x86_64-nexus-user.json',
             '-Zbuild-std=core,compiler_builtins,alloc',
@@ -213,7 +246,10 @@ Invoke-Step 'host unit tests' {
         # nexus-ui is a program rather than a library, but its tests run on the
         # host and it is the drawing code every window goes through, so it runs
         # here too.
-        $arguments = @('+nightly', 'test')
+        # Optimised like everything else, but with debug assertions left in: a
+        # test that no longer noticed a broken assumption would be a worse test.
+        $arguments = @('+nightly', 'test', '--release',
+            '--config', 'profile.release.debug-assertions=true')
         foreach ($crate in $HostLibraries) { $arguments += @('-p', $crate) }
         $arguments += @('-p', $Bootloader, '-p', 'nexus-ui', '--lib')
         Invoke-Native 'cargo' $arguments 'unit tests'
@@ -232,6 +268,9 @@ Invoke-Step 'the collaboration tool' {
 Invoke-Step 'boot test' {
     # With the filesystem's destructive checks on. This is the one place they
     # belong: a disk that exists to be tested, in a run somebody is watching.
+    # A fresh disk is required for the first-run wizard on initial boot.
+    $disk = Join-Path $BuildDir 'nexus-disk.img'
+    if (Test-Path $disk) { Remove-Item $disk -Force }
     Invoke-Native 'powershell' @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'build.ps1'), '-DeepSelfTest') 'build'
     # One boot, on the disk the build just made, with somebody at the keyboard.
     #
@@ -603,8 +642,14 @@ Invoke-Step 'boot test' {
     if (-not ($output -match 'disk (\d+) sectors, (\d+) read, (\d+) written')) {
         throw 'the kernel never reported what it did with the disk'
     }
-    if ([int]$Matches[1] -ne 131072) {
-        throw "the disk reports $($Matches[1]) sectors, expected 131072"
+    # Asked for rather than written down. This said 131072 -- the sixty-four
+    # megabyte disk -- for as long as it took somebody to enlarge the disk to
+    # eight gigabytes and not think to look here, and then it failed a boot that
+    # was perfectly healthy. `Get-NexusDiskSizes` is the one place that knows.
+    . (Join-Path $PSScriptRoot 'qemu.ps1')
+    $wantSectors = [long](Get-NexusDiskSizes).SizeMiB * 1MB / 512
+    if ([long]$Matches[1] -ne $wantSectors) {
+        throw "the disk reports $($Matches[1]) sectors, expected $wantSectors"
     }
     if ([int]$Matches[2] -lt 1 -or [int]$Matches[3] -lt 1) {
         throw 'the disk was found but never read or written'
@@ -780,6 +825,54 @@ Invoke-Step 'the wallpaper' {
         (Join-Path $PSScriptRoot 'configure-disk.ps1')) 'first-run setup'
     Invoke-Native 'powershell' @('-NoProfile', '-File',
         (Join-Path $PSScriptRoot 'test-wallpaper.ps1')) 'wallpaper tests'
+}
+
+Invoke-Step 'the language' {
+    # Needs a desktop to type a program into.
+    Invoke-Native 'powershell' @('-NoProfile', '-File',
+        (Join-Path $PSScriptRoot 'configure-disk.ps1')) 'first-run setup'
+    Invoke-Native 'powershell' @('-NoProfile', '-File',
+        (Join-Path $PSScriptRoot 'test-nex.ps1')) 'Nex tests'
+    Invoke-Native 'powershell' @('-NoProfile', '-File',
+        (Join-Path $PSScriptRoot 'test-dev.ps1')) 'developer tools'
+}
+
+Invoke-Step 'kanji conversion' {
+    # Needs a desktop to type into.
+    Invoke-Native 'powershell' @('-NoProfile', '-File',
+        (Join-Path $PSScriptRoot 'configure-disk.ps1')) 'first-run setup'
+    Invoke-Native 'powershell' @('-NoProfile', '-File',
+        (Join-Path $PSScriptRoot 'test-kanji.ps1')) 'kanji conversion tests'
+}
+
+Invoke-Step 'the GPU' {
+    # No desktop needed: the driver comes up during bring-up and draws into its
+    # own scanout, which is a different display from the one the desktop is on.
+    Invoke-Native 'powershell' @('-NoProfile', '-File',
+        (Join-Path $PSScriptRoot 'test-gpu.ps1')) 'GPU tests'
+}
+
+Invoke-Step 'sound' {
+    # No desktop needed: the chime plays during bring-up, before anything draws.
+    Invoke-Native 'powershell' @('-NoProfile', '-File',
+        (Join-Path $PSScriptRoot 'test-sound.ps1')) 'sound tests'
+}
+
+Invoke-Step 'standard output' {
+    # Needs a desktop to open a terminal in.
+    Invoke-Native 'powershell' @('-NoProfile', '-File',
+        (Join-Path $PSScriptRoot 'configure-disk.ps1')) 'first-run setup'
+    Invoke-Native 'powershell' @('-NoProfile', '-File',
+        (Join-Path $PSScriptRoot 'test-stdout.ps1')) 'standard output tests'
+}
+
+Invoke-Step 'the Linux translation' {
+    # No desktop needed: the three translated programs are run by `init`, long
+    # before anything draws. The last of them writes a file, and the script
+    # looks for that file in the host's copy of the disk -- which is the check
+    # a layer that accepted every byte and kept none would fail.
+    Invoke-Native 'powershell' @('-NoProfile', '-File',
+        (Join-Path $PSScriptRoot 'test-linux.ps1')) 'Linux translation tests'
 }
 
 Invoke-Step 'the launcher' {

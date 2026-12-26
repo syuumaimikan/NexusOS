@@ -54,6 +54,7 @@
 //! created by asking whoever is allowed to answer, not by a system call that
 //! trusts the asker.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -218,15 +219,62 @@ pub enum Personality {
     Nexus,
     /// Linux's, translated above it by `compat::linux`.
     Linux,
+    /// Linux's *thirty-two bit* interface, which is a different one.
+    ///
+    /// Not a narrower version of the same thing. `write` is call number 1 at
+    /// sixty-four bits and 4 at thirty-two; the arguments are in different
+    /// registers; and the call arrives through `int 0x80` rather than through
+    /// the `syscall` instruction. See `compat::linux32`.
+    Linux32,
+    /// Windows NT 64-bit native interface, translated by `compat::win32`.
+    WinNt,
+}
+
+/// The image actually installed by the loader, independently of its interpreter.
+#[derive(Default, Clone)]
+pub struct Image {
+    pub path: String,
+    pub file: Option<Arc<crate::fs::store::Node>>,
+    pub arguments: (u64, u64),
+    pub environment: (u64, u64),
+}
+
+/// An open view of a process's initial argument or environment memory.
+/// Duplicated handles share the cursor; no reference back to the process is
+/// retained, so a process holding its own information cannot form an Arc cycle.
+pub struct ProcessData {
+    pub owner: ProcessId,
+    pub view: ProcessView,
+    pub position: crate::sync::IrqSpinLock<u64>,
+    pub nonblocking: AtomicBool,
+}
+
+/// Which current-process proc file an open descriptor reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessView {
+    Arguments,
+    Environment,
+    Stat,
+    CpuInfo,
 }
 
 pub struct Process {
     pub id: ProcessId,
     pub name: String,
+    /// Monotonic milliseconds since boot when this process was created.
+    pub started_at_ms: u64,
     /// Which interface its system calls are read as.
     pub personality: Personality,
     /// The page tables its threads run on.
     pub address_space: Arc<AddressSpace>,
+    /// Native shared mappings keep their frames alive after handles are moved
+    /// or closed. Dropped after the address-space field during final teardown.
+    pub memory_mappings: crate::sync::IrqSpinLock<BTreeMap<u64, Arc<crate::ipc::MemoryObject>>>,
+    pub image: crate::sync::IrqSpinLock<Image>,
+    /// The actual directory held by the process, rather than a cached pathname.
+    /// None starts at the compatibility root without requiring a mounted disk
+    /// while this process is constructed. Threads share their process's cwd.
+    pub working_directory: crate::sync::IrqSpinLock<Option<Arc<crate::fs::store::Node>>>,
     /// The objects it may name, and what it may do with them.
     pub handles: HandleTable,
     /// Where its ending is recorded, and who is waiting for it.
@@ -254,14 +302,52 @@ impl Process {
         address_space: Arc<AddressSpace>,
         personality: Personality,
     ) -> Arc<Self> {
+        let handles = match personality {
+            Personality::Nexus | Personality::WinNt => HandleTable::new(),
+            Personality::Linux | Personality::Linux32 => {
+                HandleTable::starting_at(crate::compat::linux_files::FIRST_HANDLE)
+            }
+        };
+        Self::with_handles(name, address_space, personality, handles)
+    }
+
+    /// Make a child process with a private address space and inherited open
+    /// objects. The caller supplies an address space already isolated from the
+    /// parent's; cwd and image metadata are copied with the descriptor table.
+    #[must_use]
+    pub fn forked(parent: &Process, address_space: Arc<AddressSpace>) -> Arc<Self> {
+        let child = Self::with_handles(
+            &parent.name,
+            address_space,
+            parent.personality,
+            parent.handles.fork_clone(),
+        );
+        *child.working_directory.lock() = parent.working_directory.lock().clone();
+        *child.image.lock() = parent.image.lock().clone();
+        child
+    }
+
+    fn with_handles(
+        name: &str,
+        address_space: Arc<AddressSpace>,
+        personality: Personality,
+        handles: HandleTable,
+    ) -> Arc<Self> {
         CREATED.fetch_add(1, Ordering::Relaxed);
         let id = ProcessId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
         Arc::new(Self {
             id,
             name: String::from(name),
+            started_at_ms: crate::arch::time::uptime_ms(),
             personality,
             address_space,
-            handles: HandleTable::new(),
+            memory_mappings: crate::sync::IrqSpinLock::new(BTreeMap::new()),
+            image: crate::sync::IrqSpinLock::new(Image::default()),
+            working_directory: crate::sync::IrqSpinLock::new(None),
+            // A Linux process's handles start at three, because its handles
+            // are its file descriptors and nought, one and two are spoken for.
+            // See `compat::linux_files`.
+            handles,
             completion: Arc::new(Completion {
                 id,
                 name: String::from(name),
@@ -285,6 +371,23 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         DESTROYED.fetch_add(1, Ordering::Relaxed);
+        // Here rather than in the exit path, so that a process which was killed
+        // is forgotten as thoroughly as one that ended by asking to. What is
+        // dropped is a handful of file positions; leaving them would be a map
+        // that grows by one entry for every file every translated program has
+        // ever opened, for as long as the machine is up.
+        if matches!(self.personality, Personality::Linux | Personality::Linux32) {
+            crate::compat::linux_fork::forget_parent(self.id.0);
+            crate::compat::linux_files::forget(self.id.0);
+            crate::compat::linux_files::forget_memfds(self.id.0);
+            crate::compat::linux_memory::forget(self.id.0);
+            crate::compat::linux_threads::forget(self.id.0);
+            crate::compat::linux_display::forget(self.id.0);
+            crate::compat::linux_more::forget(self.id.0);
+            crate::compat::linux_poll::forget(self.id.0);
+            crate::compat::linux_socket::forget(self.id.0);
+            crate::compat::linux_signal::forget(self.id.0);
+        }
     }
 }
 

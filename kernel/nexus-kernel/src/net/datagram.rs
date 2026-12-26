@@ -35,7 +35,7 @@ use crate::sync::IrqSpinLock;
 ///
 /// A bound rather than a policy: each port holds a queue, and a table that grew
 /// on request would be unbounded kernel memory driven by a program.
-const MAX_PORTS: usize = 8;
+const MAX_PORTS: usize = 16;
 
 /// How many datagrams one port will hold before the oldest is dropped.
 ///
@@ -89,9 +89,27 @@ pub fn statistics() -> (u64, u64, u64) {
 
 /// Take a port, and say which.
 pub fn bind() -> Option<u16> {
+    bind_at(0)
+}
+
+/// Bind a requested port, or choose an ephemeral one when `wanted` is zero.
+///
+/// Linux `bind` needs fixed ports for servers; clients leave the port at zero
+/// and use the same bounded ephemeral range as the native network service.
+pub fn bind_at(wanted: u16) -> Option<u16> {
     let mut bound = BOUND.lock();
     if bound.len() >= MAX_PORTS {
         return None;
+    }
+    if wanted != 0 {
+        if bound.iter().any(|holder| holder.port == wanted) {
+            return None;
+        }
+        bound.push(Bound {
+            port: wanted,
+            arrived: VecDeque::new(),
+        });
+        return Some(wanted);
     }
     for _ in 0..(LAST_PORT - FIRST_PORT) as u32 {
         let next = NEXT_PORT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -136,14 +154,7 @@ pub fn send(from: u16, to: Ipv4, port: u16, payload: &[u8]) -> Result<(), &'stat
     let interface = super::interface();
     let mut packet = alloc::vec![0u8; wire::UDP_HEADER + payload.len()];
     packet[wire::UDP_HEADER..].copy_from_slice(payload);
-    wire::udp(
-        &mut packet,
-        interface.ip,
-        to,
-        from,
-        port,
-        wire::UDP_HEADER + payload.len(),
-    );
+    wire::udp(&mut packet, interface.ip, to, from, port, payload.len());
     super::send_ipv4(to, wire::protocol::UDP, &packet)
         .map_err(|_| "that address could not be reached")?;
     SENT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -159,6 +170,26 @@ pub fn take(port: u16) -> Option<Option<(Ipv4, u16, Vec<u8>)>> {
     let mut bound = BOUND.lock();
     let holder = bound.iter_mut().find(|holder| holder.port == port)?;
     Some(holder.arrived.pop_front())
+}
+
+/// Whether a bound port has a datagram waiting to be read.
+#[must_use]
+pub fn readable(port: u16) -> bool {
+    BOUND
+        .lock()
+        .iter()
+        .any(|holder| holder.port == port && !holder.arrived.is_empty())
+}
+
+/// Size in bytes of the next datagram waiting on a bound port, or zero.
+#[must_use]
+pub fn next_size(port: u16) -> usize {
+    BOUND
+        .lock()
+        .iter()
+        .find(|holder| holder.port == port)
+        .and_then(|holder| holder.arrived.front())
+        .map_or(0, |(_, _, payload)| payload.len())
 }
 
 /// A datagram arrived for one of this machine's ports.

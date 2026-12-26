@@ -1,0 +1,5 @@
+{
+  "agent": "claude_code",
+  "at": "2026-09-15T12:05:15+00:00",
+  "what": "Claude: USB mass storage works -- xHCI, enumeration, bulk-only transport and SCSI. The kernel reads and writes an external drive's blocks and the bytes reach the host's image file. Next: a block device handle so a program can reach it."
+}

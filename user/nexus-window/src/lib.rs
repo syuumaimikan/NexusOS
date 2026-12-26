@@ -215,6 +215,37 @@ pub trait App {
         let _ = (width, height);
     }
 
+    /// The memory the surface is, as a handle: once before the first frame,
+    /// and again after every resize, which replaces it.
+    ///
+    /// For a program that has something other than the processor fill its
+    /// window -- the GPU, through `nexus_user::gpu3d`, which can take this as
+    /// the backing of a render target and write a frame straight into it.
+    /// The handle stays this crate's: borrow it, do not close it.
+    fn surface(&mut self, handle: Handle, width: u32, height: u32) {
+        let _ = (handle, width, height);
+    }
+
+    /// A decoration requested closing. Editors can decline while data is dirty.
+    fn close_requested(&mut self) -> bool {
+        true
+    }
+
+    /// Called when a mouse click occurs in the window's client content area.
+    /// `x` and `y` are relative to the client content area.
+    /// Returns whether anything on screen changed.
+    fn click(&mut self, x: u32, y: u32) -> bool {
+        let _ = (x, y);
+        false
+    }
+
+    /// A compositor extension with no transferred handles. Ordinary apps
+    /// ignore it; the command bar can consume window metadata.
+    fn message(&mut self, bytes: &[u8]) -> bool {
+        let _ = bytes;
+        false
+    }
+
     /// How long to wait before being woken anyway, in milliseconds.
     ///
     /// `None` — the default — means wait until something happens, which is what
@@ -526,6 +557,7 @@ impl Window {
         let mut sent_at: Option<u64> = None;
         let mut drawn = 0u32;
         let mut ended = Ended::OutOfPatience;
+        app.surface(self.surface, self.width, self.height);
 
         for _ in 0..PATIENCE {
             if !app.running() {
@@ -642,6 +674,14 @@ impl Window {
         };
         let bytes = &message[..received.bytes];
 
+        if bytes == b"close" {
+            return if app.close_requested() {
+                Heard::Gone
+            } else {
+                Heard::Changed
+            };
+        }
+
         if bytes == wire::SHOWN {
             return Heard::Shown;
         }
@@ -668,12 +708,23 @@ impl Window {
             self.width = width;
             self.height = height;
             app.resized(self.width, self.height);
+            app.surface(self.surface, self.width, self.height);
             return Heard::Changed;
+        }
+
+        if received.handles == 0 && bytes.len() >= 12 && bytes.starts_with(b"mclk") {
+            let x = read_u32(bytes, 4);
+            let y = read_u32(bytes, 8);
+            if app.click(x, y) {
+                return Heard::Changed;
+            }
         }
 
         match Key::of(bytes) {
             Some(key) if app.key(key) => Heard::Changed,
-            _ => Heard::Nothing,
+            Some(_) => Heard::Nothing,
+            None if received.handles == 0 && app.message(bytes) => Heard::Changed,
+            None => Heard::Nothing,
         }
     }
 }

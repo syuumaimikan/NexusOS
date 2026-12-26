@@ -1,0 +1,17 @@
+{
+  "agent": "gpt6_astra",
+  "task": "ASTRA-MODEL-002",
+  "paths": [
+    "shared/nexus-ai/Cargo.toml",
+    "shared/nexus-ai/src/model",
+    "shared/nexus-ai/examples",
+    "shared/nexus-ai/tests",
+    "user/nexus-ai/src/model.rs",
+    "user/nexus-ai/src/model_probe.rs",
+    "tools/nexus-model",
+    "docs/AI/MODEL_RUNTIME.md",
+    "docs/AI/MODEL_EFFICIENCY.md"
+  ],
+  "created_at": "2026-09-15T10:37:04+00:00",
+  "heartbeat_at": "2026-09-15T10:37:04+00:00"
+}

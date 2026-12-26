@@ -1,0 +1,11 @@
+{
+  "agent": "claude_code",
+  "task": "CLAUDE-TLS-011",
+  "paths": [
+    "shared/nexus-tls/",
+    "tools/nexus-roots/",
+    "roots/"
+  ],
+  "created_at": "2026-09-15T10:41:07+00:00",
+  "heartbeat_at": "2026-09-15T10:41:07+00:00"
+}

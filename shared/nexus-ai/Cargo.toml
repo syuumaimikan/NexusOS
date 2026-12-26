@@ -16,3 +16,7 @@ libm = { version = "=0.2.16", optional = true }
 [[example]]
 name = "infer"
 required-features = ["model"]
+
+[[example]]
+name = "efficiency"
+required-features = ["model"]

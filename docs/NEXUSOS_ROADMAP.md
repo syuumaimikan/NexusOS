@@ -1461,27 +1461,114 @@ An unimplemented call answers `-ENOSYS` and says so in the log, which is what
 Linux itself does and what a real program is required to handle. It is not a
 stub: nothing pretends to have succeeded.
 
-Still to do: `brk` and `mmap` so a program can have a heap, file descriptors
-that reach the real filesystem, `clone` and futexes, enough of the auxiliary
-vector for a dynamic loader, and then a libc — at which point ordinary Linux
-software becomes the test. Windows is untouched.
+**Files, and a vector a real program survives.** Two of the things on that list
+are done. `mmap` gives a program a heap, and descriptors now reach the real
+filesystem: `openat`, `read`, `write`, `lseek`, `fstat`, `getdents64` and a
+dozen more walk the machine's own store, rooted at `linux/` in it.
 
-## Phase 16 — Gaming ⬜
+A Linux descriptor *is* a Nexus handle — the node goes into the process's
+ordinary handle table and the handle number is the descriptor, so the rights
+check is the same one every Nexus program gets. Which forces one thing into the
+open: handle numbers start at one, and one is standard output, so a Linux
+process starts its handles at three. Without that the first `open` returns the
+descriptor every `printf` writes to, and nothing looks wrong.
+
+The auxiliary vector is no longer empty, and that was not a nicety. `AT_RANDOM`
+is where a stack guard comes from, so a binary built with `-fstack-protector` —
+every distribution's default — follows that pointer before it reaches `main` and
+dies if it is null. `AT_PHDR` is how a libc finds its own `PT_TLS`.
+
+The evidence is a third generated program that writes a file, reads it back and
+checks the bytes, and whose every step exits with its own number when it is
+wrong — and then the file being found in the host's copy of the disk, which a
+layer that kept none of the bytes would fail.
+
+**Software from elsewhere can be installed, and is told what it cannot do.**
+`shared/nexus-archive` reads `tar`, `ar`, `deb` and (with `shared/nexus-inflate`)
+`gzip`, and `user/nexus-unpack` is started from the launcher with two folders and
+nothing else: the downloads folder read-only, a `SOFTWARE` folder to write. It
+unpacks a real Debian package built by the reference tools, and then reads each
+unpacked ELF's `PT_INTERP` and says, by name, which loader is missing:
+
+```
+unpack: usr/bin/demo cannot run here: it asks for
+        /lib64/ld-linux-x86-64.so.2, which this machine does not have
+```
+
+That last line is the point of the exercise rather than an apology at the end of
+it. See [installing.md](installing.md). Only `gzip` is read; `xz` and `zstd` are
+refused by name, which is something a person can act on.
+
+Still to do: `clone` and futexes, `PT_INTERP` and a dynamic loader, sockets,
+and then a libc — at which point ordinary Linux software becomes the test.
+(The first two of those are being worked on by another agent as this is written;
+their state is theirs to report, not mine.) `docs/linux-software.md` has the whole list, including what
+Steam would need and why none of it is close. Windows is untouched.
+
+## Phase 16 — Gaming 🚧
 
 Vulkan, GPU drivers, controllers, HDR, VRR, shader cache, frame pacing.
 
-Nothing here is started, and it is worth saying why rather than leaving the box
-unticked. Every item on this list stands on a GPU driver: Vulkan is an interface
-to one, a shader cache caches what one compiles, HDR and VRR are things one
-negotiates with a display. The framebuffer this system draws into came from the
-firmware and is a rectangle of memory with no device behind it that can be asked
-for anything.
+**A GPU driver is done**, and the entry that used to be here was wrong about
+why it could not be. It said every item on this list stands on a GPU driver and
+that the framebuffer came from the firmware with no device behind it — both
+true — and concluded that a GPU driver was out of reach, which was not. Two
+different things were being called by one name.
+
+A **display driver** is finding the device, negotiating with it, allocating a
+framebuffer, telling the device that framebuffer is a scanout, and handing it
+the rectangles that changed. That is an ordinary driver of about the size of the
+USB stack, and `kernel/nexus-kernel/src/drivers/virtio_gpu.rs` is one. Most of
+it is not graphics: virtio-gpu has no legacy form, so it is the first device
+here to need virtio's **modern transport**, and that meant teaching `pci.rs` to
+walk a capability list, which it could not do.
+
+**3D** is the other thing: a command stream in the device's own instruction set,
+a shader compiler, a memory manager, and an implementation of OpenGL or Vulkan
+above it — a per-vendor ISA and a firmware blob on real hardware, or `virgl`
+and a full GL implementation on virtio. That is still millions of lines and is
+still out of reach, and saying so is still honest. It is a different sentence.
+
+So the box is in progress rather than empty. What the driver does today:
+`GET_DISPLAY_INFO`, a 2D resource, memory attached to it, a scanout set, and
+`TRANSFER_TO_HOST_2D` plus `RESOURCE_FLUSH` for a rectangle. Checked from
+outside the guest: the kernel draws three bands of known colour and the host is
+asked for a picture of *that* display, which is 1280x800 with red at row 133,
+green at 400 and blue at 667. See [gpu.md](gpu.md).
+
+**The GPU is the display now**, and the reason it could not be has been found
+and fixed. The machine runs `-vga none` with a virtio-GPU at 1920x1200 and the
+desktop draws through the driver.
+
+What was in the way was never graphics. PCI INTx is level-triggered and shared,
+and four slots apart is the same line {d} so the GPU raised an interrupt nobody
+acknowledged and the disk's handler was called for ever, 79,513,944 times
+against 38,124 real completions. The fix is at enumeration rather than per
+driver: `pci::silence()` sets the interrupt-disable bit on every device as it is
+found, and the two drivers that wait on a line take theirs back. A fresh NexusFS
+format went from 33 seconds to 3, measured against a `cache=unsafe` floor of 2.3
+to be sure it was not measuring the host. [gpu.md](gpu.md) and
+[disk-barriers.md](disk-barriers.md) have the numbers.
+
+**And there is 3D, in software, which is not Vulkan and does not pretend to be.**
+`shared/nexus-render3d` is a fixed-point rasteriser {d} transform, near-plane
+clip, perspective projection, edge functions, depth buffer {d} and
+`user/nexus-solid` turns an octahedron in a window, 2,278,702 pixels of it
+worked out by the processor. Thirty-three host tests and a self-check on the
+machine. It is a *display* driver underneath, so nothing accelerates any of it,
+and [three-d.md](three-d.md) says so in its first paragraph.
+
+That document is also where the most useful failure in this phase is written
+down: the program's first two self-checks both passed while drawing the solid
+inside out, because the quantity being checked was derived from the thing under
+test. The third compares the winding against the solid's own centre, which the
+face table cannot move.
 
 The one item that does not need a GPU is frame pacing, and the half of it that
 does not need a vertical blank is done — see Phase 9, where it belongs.
 
-Controllers need USB, which is its own phase-sized piece of work and is not on
-this list anywhere. That is an omission in the plan rather than in the system.
+Controllers need USB, which is done since this entry was written — see the
+USB storage work — though nothing yet enumerates a gamepad's HID descriptors.
 
 ## Phase 17 — AI 🚧
 
@@ -1687,7 +1774,7 @@ in the code.
 | What | Size | What it needs |
 | --- | --- | --- |
 | ~~Wallpaper and theming~~ | done | A wallpaper program given the bottom surface; the compositor composites it first and never reads a setting. |
-| ~~Japanese input~~ | kana done | Romaji to kana is a table and it is here. Kanji conversion needs a dictionary and a candidate window, and is not. |
+| ~~Japanese input~~ | done | Romaji to kana is a table; kana to kanji is a dictionary, and there is one -- 225 readings written out by hand in `shared/nexus-ime/src/dictionary.rs`, against the hundred thousand a real input method ships. The size is stated rather than implied, and the consequence is stated where somebody meets it: a word that is not in the table converts to itself, in kana or katakana, which is a real answer. Space converts and cycles, escape puts the kana back, return commits. The font had to learn 358 kanji at the same time -- conversion produced 漢字 and drew it as a box and a character, because the face carried the second and not the first. See [japanese-input.md](japanese-input.md). |
 | ~~Damage rectangles on a client's frame~~ | done | `damaged` may carry four `u32`s -- x, y, width, height in the client's own surface. Carrying nothing still means all of it, so nothing had to change to keep working. The numbers come from another process and are intersected with the sender's own tile; a client that lies *small* only cheats itself, which is the right way round. The recording wallpaper went from a flat four frames a second to the file's own twelve, because a video frame now costs the picture's area instead of the display. A drifting *pattern* still costs the whole surface, because it really does change all of it. |
 | ~~A package manager window~~ | done | A list of what is in `PKG/`, what each one's signature is worth, and how it compares with what is installed — with Enter bound to the same `install` the updater calls. See [packages.md](packages.md). |
 | ~~A settings window~~ | done | A window with one row per key that something actually reads, given the settings directory and nothing else. See [settings.md](settings.md). |
@@ -1695,9 +1782,11 @@ in the code.
 | ~~Turning the machine off, restarting it, standing it down~~ | done | ACPI's fixed registers, reached through a channel the compositor is lent and hands on. The test's pass condition is that QEMU **exits**. Battery and S3 are both AML, and both absent by name. See [power.md](power.md). |
 | ~~A picture or a recording as the wallpaper~~ | done | `look.picture` names a file in `PICTURES` and `look.fit` says how it meets a screen of a different shape. The wallpaper is lent the disk **read-only** for it. A recording is played the way the viewer plays one -- a table of contents and one frame at a time -- and is capped at four frames a second, because there are still no per-client damage rectangles and a full-screen frame costs a composite of the whole display. It says what it managed. |
 | ~~A text editor~~ | done | `user/nexus-edit`. Lent one directory, read **and write** -- the only window on this machine lent something it may change, and narrowed to a folder rather than to a right. Typing a character repaints one line, which is what the damage rectangles above were for. Tested across two boots: the second one requires the file to come back off the disk with the lines that went in. No selection, clipboard, undo, search or word wrap, and it says so. See [editor.md](editor.md). |
-| Standard output for programs | medium | The thing that would let `ls` stop being built into the terminal. A channel a child inherits, and a pipe. Half done: a *translated* program's `write` and `writev` reach the log (see below), but a Nexus program still has nowhere to write that another program can read. |
-| A real audio card | medium | AC'97 or Intel HD Audio: a DMA engine, a ring of buffers and a mixer. The speaker is one bit and says so. |
+| ~~Standard output for programs~~ | done | `ls` is a program now -- `user/nexus-ls` -- and the terminal reads what it writes off a channel while it runs. The estimate above said three inventions were needed: a directory a child inherits, a standard output and a pipe. It was one line: the spawn service already gave every program a channel and a message could already carry handles, and the service was throwing the caller's handles away. Whatever the asker attaches is now the child's, numbered from two. A pipe is two of those conventions meeting and nothing else. See [standard-output.md](standard-output.md). |
+| ~~A real audio card~~ | done | AC'97: a DMA engine, a descriptor list and a codec, exactly as the estimate said. Sixteen-bit stereo at 48 kHz through `kernel/nexus-kernel/src/drivers/ac97.rs`; the speaker is still there and is what a machine without a card falls back to. Checked without listening to anything: the controller publishes which descriptor it is reading and how much of it is left, those move only because the engine is reading memory, and `tone` returns false when they do not -- so "played the chime **through the sound card**" is a sentence that has the other ending when the driver is wrong. The test machine is given `-audiodev none`, so the card is entirely real to the guest and the samples go nowhere on the host. See [sound-card.md](sound-card.md). |
+| ~~A language that runs on the machine~~ | done | **Nex** -- `shared/nexus-lang` and `user/nexus-nex`. Not Python and not C, and named so nobody arrives expecting either: CPython is six hundred thousand lines of C needing a C library under it, GCC is millions needing an assembler, a linker and a target description, and a thing called "Python" that ran a tenth of Python would be worse than nothing. Integers, strings, booleans, variables, `if`/`else`, `while`, functions with recursion, six built-ins, and errors that carry their line. A tree-walking interpreter with 35 tests on the host, plus writing a program in the shell and running it there. See [nex.md](nex.md). |
 | Loadable drivers | large | The kernel has no module loader, no driver ABI and no way to revoke one. Doing it badly is worse than not doing it. |
+| ~~An interface programs write against~~ | done | `user/nexus-api`: starting a program, walking a path of several components, asking what the machine is doing. Asked for as "a Nexus API like the Windows API", and deliberately not that shape -- `CreateProcess` is something any process may call because it is a process, and here `Spawn::start` takes a spawn-service handle that a program was either lent or was not. A convenience over the handing, never a way around it. The terminal uses it, which is the only thing that makes it an API rather than a claim. See [nexus-api.md](nexus-api.md). |
 
 * **~~A vertical seam at the screen's midpoint.~~** Investigated and **not
   reproducible**; the original diagnosis was wrong. Every one of the thirteen
@@ -1753,6 +1842,18 @@ in the code.
   allocate clusters, and a write that corrupted somebody's stick would be worse
   than one that did not happen. No interrupts, no hubs, no hot-plug. See
   [usb.md](usb.md).
+* **~~Writing files to a USB drive.~~** Done, and so is the file manager that
+  was the reason to want it: one window over the store and every removable
+  drive, and `F2` copies a file between them. The FAT32 writer under it
+  allocates and frees clusters, updates every copy of the table rather than one,
+  and orders each operation so that stopping part-way loses space and never
+  data. Checked from outside the guest: after the copy, the file's directory
+  entry is in the host's image.
+* **~~Files, for a program built for Linux.~~** Done. Sixteen more calls
+  translated, a root at `linux/` in the store, and an auxiliary vector with the
+  entries a C library reads before `main`. See
+  [linux-software.md](linux-software.md), which also says what Steam would need
+  and why none of it is close.
 
 ### What "everyday use" means here
 

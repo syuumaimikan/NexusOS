@@ -12,12 +12,19 @@ members = [
     "shared/nexus-image",
     "shared/nexus-index",
     "shared/nexus-net",
+    "shared/nexus-netscan",
     "shared/nexus-time",
     "shared/nexus-config",
     "shared/nexus-update",
     "shared/nexus-netclient",
     "shared/nexus-shellwords",
+    "shared/nexus-utf8",
+    "shared/nexus-archive",
+    "shared/nexus-render3d",
+    "shared/nexus-virgl",
+    "shared/nexus-spirv",
     "shared/nexus-look",
+    "shared/nexus-nvidia",
     "shared/nexus-ime",
     "shared/nexus-dns",
     "shared/nexus-http",
@@ -29,6 +36,9 @@ members = [
     "tools/nexus-collab",
     "tools/nexus-roots",
     "tools/nexus-linux-example",
+    "tools/nexus-guest",
+    "tools/nexus-probe",
+    "tools/nexus-guest32",
     "boot/nexus-boot",
     "kernel/nexus-mm",
     "kernel/nexus-kernel",
@@ -50,10 +60,30 @@ members = [
     "user/nexus-store",
     "user/nexus-view",
     "user/nexus-launch",
+    "user/nexus-control",
     "user/nexus-edit",
+    "user/nexus-files",
+    "user/nexus-ls",
+    "user/nexus-count",
+    "user/nexus-text",
+    "user/nexus-api",
+    "shared/nexus-lang",
+    "user/nexus-nex",
+    "user/nexus-unpack",
+    "user/nexus-solid",
+    "user/nexus-netool",
     "user/nexus-assist",
     "user/nexus-setup",
     "user/nexus-idle",
+    "user/nexus-game",
+    "user/nexus-steam",
+    "user/nexus-taskmgr",
+    "user/nexus-calc",
+    "user/nexus-cube",
+    "user/nexus-devmgr",
+    "user/nexus-music",
+    "user/nexus-paint",
+    "user/nexus-archiver",
 ]
 
 [workspace.package]
@@ -68,10 +98,13 @@ opt-level = 1
 debug = true
 overflow-checks = true
 
+# What the scripts build. No debug information: it made this as large as the
+# dev profile, and what is staged is stripped anyway. `overflow-checks` stays on,
+# so arithmetic that goes wrong still stops rather than wrapping.
 [profile.release]
 panic = "abort"
 opt-level = 2
-debug = true
+debug = false
 lto = false
 codegen-units = 1
 overflow-checks = true

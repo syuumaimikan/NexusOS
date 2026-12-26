@@ -111,3 +111,28 @@ fn eos_errors_and_invalid_provider_tokens_are_terminal() {
         assert_eq!(p.calls.get(), 1);
     }
 }
+
+#[test]
+fn default_prefill_rejects_invalid_provider_ids_without_retry() {
+    use core::cell::Cell;
+    struct Invalid(Cell<usize>);
+    impl ModelProvider for Invalid {
+        type State = ();
+        fn context_len(&self) -> usize {
+            8
+        }
+        fn vocab_size(&self) -> usize {
+            512
+        }
+        fn new_state(&self) {}
+        fn next(&self, _: &mut (), _: u32) -> Result<u32, Error> {
+            self.0.set(self.0.get() + 1);
+            Ok(512)
+        }
+    }
+    let provider = Invalid(Cell::new(0));
+    let mut session = ModelSession::new(&provider, vec![1, 4], 1).unwrap();
+    assert_eq!(session.poll(), Err(Error::Numerical));
+    assert_eq!(session.poll(), Err(Error::Numerical));
+    assert_eq!(provider.0.get(), 1);
+}

@@ -1,0 +1,5 @@
+{
+  "agent": "claude_code",
+  "at": "2026-09-15T12:10:14+00:00",
+  "what": "Claude: acd8f26 swept scripts/test-gemini.ps1 in -- Gemini's file, 186 lines, committed unchanged (0 deletions). Second time a broad 'git add <dir>' has picked up somebody else's work. Not reverting (that would delete it); from here I stage named files only."
+}

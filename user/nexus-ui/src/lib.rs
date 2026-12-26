@@ -38,6 +38,9 @@
 
 extern crate alloc;
 
+pub mod glass;
+pub mod raster3d;
+
 use alloc::vec::Vec;
 
 pub use nexus_font as font;
@@ -132,6 +135,7 @@ pub struct Canvas {
     /// labels in different faces would be a window nobody asked for.
     face: font::Face,
     antialias: bool,
+    layer: bool,
     /// Pixels per row. Equal to the width for a packed surface, and not equal
     /// for a framebuffer whose scanlines the hardware padded.
     stride: u32,
@@ -151,8 +155,9 @@ impl Canvas {
             width,
             height,
             stride: width,
-            face: font::Face::Crisp,
-            antialias: false,
+            face: font::Face::Smooth,
+            antialias: true,
+            layer: false,
         }
     }
 
@@ -168,8 +173,9 @@ impl Canvas {
             width,
             height,
             stride,
-            face: font::Face::Crisp,
-            antialias: false,
+            face: font::Face::Smooth,
+            antialias: true,
+            layer: false,
         }
     }
 
@@ -184,6 +190,13 @@ impl Canvas {
     pub const fn set_text_style(&mut self, face: font::Face, antialias: bool) {
         self.face = face;
         self.antialias = antialias;
+    }
+
+    /// Draw a transparent overlay. Zero clears it; RGB colours are opaque and
+    /// explicit ARGB colours retain their coverage, including rounded/text edges.
+    /// Other canvases retain the ordinary opaque framebuffer pixel format.
+    pub const fn set_layer(&mut self, enabled: bool) {
+        self.layer = enabled;
     }
 
     /// What the text style is now.
@@ -222,7 +235,12 @@ impl Canvas {
         // SAFETY: the constructor's contract says this range is mapped and
         // writable, and the bounds check above keeps the offset inside it.
         unsafe {
-            core::ptr::write_volatile((self.base + offset) as *mut u32, colour.0);
+            let pixel = if self.layer && colour.0 != 0 && colour.0 >> 24 == 0 {
+                colour.0 | 0xff00_0000
+            } else {
+                colour.0
+            };
+            core::ptr::write_volatile((self.base + offset) as *mut u32, pixel);
         }
     }
 
@@ -249,6 +267,12 @@ impl Canvas {
     /// `alpha` is how much of the new colour to use, 0 to 255. Fully opaque
     /// skips the read, because the common case should not pay for the rare one.
     pub fn blend(&mut self, x: u32, y: u32, colour: Colour, alpha: u8) {
+        if self.layer {
+            if let Some(under) = self.get(x, y) {
+                self.set(x, y, Colour(glass::over(under.0, colour.0, alpha)));
+            }
+            return;
+        }
         match alpha {
             0 => {}
             255 => self.set(x, y, colour),
@@ -278,13 +302,13 @@ impl Canvas {
     pub fn fill_rounded(&mut self, rect: Rect, radius: u32, colour: Colour) {
         let radius = radius.min(rect.width / 2).min(rect.height / 2);
         if radius == 0 {
-            self.fill(rect, colour);
+            self.paint_rect(rect, colour);
             return;
         }
 
         // The middle band and the two side bands are square, so they are filled
         // outright; only the four corner squares need sampling.
-        self.fill(
+        self.paint_rect(
             Rect::new(
                 rect.x + radius,
                 rect.y,
@@ -293,11 +317,11 @@ impl Canvas {
             ),
             colour,
         );
-        self.fill(
+        self.paint_rect(
             Rect::new(rect.x, rect.y + radius, radius, rect.height - radius * 2),
             colour,
         );
-        self.fill(
+        self.paint_rect(
             Rect::new(
                 rect.x + rect.width - radius,
                 rect.y + radius,
@@ -335,6 +359,19 @@ impl Canvas {
                     let alpha = corner_coverage(from_x, from_y, radius);
                     self.blend(corner_x + across, corner_y + down, colour, alpha);
                 }
+            }
+        }
+    }
+
+    /// Compose the fully covered bands just like the sampled rounded edges.
+    fn paint_rect(&mut self, rect: Rect, colour: Colour) {
+        if !self.layer {
+            self.fill(rect, colour);
+            return;
+        }
+        for row in 0..rect.height {
+            for column in 0..rect.width {
+                self.blend(rect.x + column, rect.y + row, colour, 255);
             }
         }
     }
@@ -383,6 +420,123 @@ impl Canvas {
         }
     }
 
+    /// Draw an anti-aliased line using Xiaolin Wu's algorithm.
+    pub fn line_aa(&mut self, mut x0: i32, mut y0: i32, mut x1: i32, mut y1: i32, colour: Colour) {
+        let steep = (y1 - y0).abs() > (x1 - x0).abs();
+        if steep {
+            core::mem::swap(&mut x0, &mut y0);
+            core::mem::swap(&mut x1, &mut y1);
+        }
+        if x0 > x1 {
+            core::mem::swap(&mut x0, &mut x1);
+            core::mem::swap(&mut y0, &mut y1);
+        }
+
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let gradient = if dx == 0 {
+            0i64
+        } else {
+            ((dy as i64) << 16) / dx as i64
+        };
+
+        let mut intery = (y0 as i64) << 16;
+
+        for x in x0..=x1 {
+            let y = (intery >> 16) as i32;
+            let fpart = ((intery & 0xffff) >> 8) as u8;
+            let rfpart = 255 - fpart;
+
+            if steep {
+                if y >= 0 && x >= 0 {
+                    self.blend(y as u32, x as u32, colour, rfpart);
+                    self.blend((y + 1) as u32, x as u32, colour, fpart);
+                }
+            } else if x >= 0 && y >= 0 {
+                self.blend(x as u32, y as u32, colour, rfpart);
+                self.blend(x as u32, (y + 1) as u32, colour, fpart);
+            }
+            intery += gradient;
+        }
+    }
+
+    /// Draw a smooth anti-aliased circle outline with subpixel sampling.
+    pub fn circle_aa(&mut self, cx: i32, cy: i32, radius: u32, colour: Colour) {
+        if radius == 0 {
+            if cx >= 0 && cy >= 0 {
+                self.blend(cx as u32, cy as u32, colour, 255);
+            }
+            return;
+        }
+        let r = radius as i32;
+        let r_min = (r - 1).max(0);
+        let r_max = r + 1;
+        for dy in -r_max..=r_max {
+            for dx in -r_max..=r_max {
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq >= (r_min - 1) * (r_min - 1) && dist_sq <= (r_max + 1) * (r_max + 1) {
+                    let mut hits = 0u32;
+                    let target_sub_r = r * 4;
+                    for sy in 0..4 {
+                        let sub_y = dy * 4 + sy - 2;
+                        for sx in 0..4 {
+                            let sub_x = dx * 4 + sx - 2;
+                            let sub_dist_sq = sub_x * sub_x + sub_y * sub_y;
+                            let diff = (sub_dist_sq - target_sub_r * target_sub_r).abs();
+                            if diff < target_sub_r * 4 {
+                                hits += 1;
+                            }
+                        }
+                    }
+                    if hits > 0 {
+                        let alpha = ((hits * 255) / 16) as u8;
+                        let px = cx + dx;
+                        let py = cy + dy;
+                        if px >= 0 && py >= 0 {
+                            self.blend(px as u32, py as u32, colour, alpha);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draw a filled anti-aliased disk with subpixel supersampling.
+    pub fn fill_circle_aa(&mut self, cx: i32, cy: i32, radius: u32, colour: Colour) {
+        let r = radius as i32;
+        let r_sq_inner = (r - 1) * (r - 1);
+        let r_sq_outer = (r + 1) * (r + 1);
+        for dy in -r - 1..=r + 1 {
+            for dx in -r - 1..=r + 1 {
+                let dist_sq = dx * dx + dy * dy;
+                let px = cx + dx;
+                let py = cy + dy;
+                if px < 0 || py < 0 {
+                    continue;
+                }
+                if dist_sq <= r_sq_inner {
+                    self.set(px as u32, py as u32, colour);
+                } else if dist_sq <= r_sq_outer {
+                    let mut hits = 0u32;
+                    let target_sub_sq = (r * 4) * (r * 4);
+                    for sy in 0..4 {
+                        let sub_y = dy * 4 + sy - 2;
+                        for sx in 0..4 {
+                            let sub_x = dx * 4 + sx - 2;
+                            if sub_x * sub_x + sub_y * sub_y <= target_sub_sq {
+                                hits += 1;
+                            }
+                        }
+                    }
+                    if hits > 0 {
+                        let alpha = ((hits * 255) / 16) as u8;
+                        self.blend(px as u32, py as u32, colour, alpha);
+                    }
+                }
+            }
+        }
+    }
+
     /// Draw one glyph with its top-left corner at `x`, `y`, and say how far to
     /// advance.
     ///
@@ -427,10 +581,8 @@ impl Canvas {
 
     /// Draw a glyph with every pixel drawn as a `scale` by `scale` block.
     ///
-    /// Nearest-neighbour, which for a bitmap face is not a compromise: the
-    /// glyphs *are* pixels, and doubling them is what the face would look like
-    /// on a display with half the resolution. Smoothing them would invent
-    /// detail the face does not have.
+    /// Smooth text resamples coverage at output pixel centres. With smoothing
+    /// disabled, pixel faces retain their exact nearest-neighbour blocks.
     ///
     /// There is one face and one size in this system, which was fine while
     /// everything it drew was a label in a small window. A screen two thousand
@@ -447,6 +599,40 @@ impl Canvas {
     ) -> u32 {
         let scale = scale.max(1);
         let glyph = font::glyph_of(self.face, character);
+        // Filter the coverage mask at output pixel centres. Repeating one
+        // alpha value over a whole block made enlarged smooth text stair-step.
+        if self.antialias && scale > 1 {
+            let width = glyph.advance.saturating_mul(scale);
+            let height = font::CELL_HEIGHT.saturating_mul(scale);
+            let ink = |column: i64, row: i64| -> u32 {
+                if column < 0
+                    || column >= glyph.advance as i64
+                    || row < 0
+                    || row >= font::CELL_HEIGHT as i64
+                {
+                    0
+                } else {
+                    glyph.alpha(column as u32, row as u32) as u32
+                }
+            };
+            for down in 0..height.min(self.height.saturating_sub(y)) {
+                let sy = ((down as u64 * 256 + 128) / scale as u64) as i64 - 128;
+                let row = sy.div_euclid(256);
+                let fy = sy.rem_euclid(256) as u32;
+                for across in 0..width.min(self.width.saturating_sub(x)) {
+                    let sx = ((across as u64 * 256 + 128) / scale as u64) as i64 - 128;
+                    let column = sx.div_euclid(256);
+                    let fx = sx.rem_euclid(256) as u32;
+                    let top = ink(column, row) * (256 - fx) + ink(column + 1, row) * fx;
+                    let bottom = ink(column, row + 1) * (256 - fx) + ink(column + 1, row + 1) * fx;
+                    let alpha = ((top * (256 - fy) + bottom * fy + 32768) / 65536) as u8;
+                    if alpha != 0 {
+                        self.blend(x + across, y + down, colour, alpha);
+                    }
+                }
+            }
+            return width;
+        }
         for row in 0..font::CELL_HEIGHT {
             for column in 0..glyph.advance {
                 let alpha = glyph.alpha(column, row);
@@ -520,7 +706,47 @@ pub const LINE_HEIGHT: u32 = font::CELL_HEIGHT;
 /// which depends on a font -- and the compositor draws no text on purpose. The
 /// cost of them drifting apart is fourteen pixels of overlap, which is the
 /// trade being made knowingly rather than by accident.
-pub const TITLE_BAR: u32 = 14;
+pub const TITLE_BAR: u32 = 32;
+
+/// Sample a resized packed image at output pixel centres. The callback keeps
+/// shared/volatile memory access with its owner; no aliased slice is created.
+pub fn resample_pixel(
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    x: u32,
+    y: u32,
+    mut read: impl FnMut(u32, u32) -> u32,
+) -> u32 {
+    if [sw, sh, dw, dh]
+        .iter()
+        .any(|&size| size == 0 || size > 16384)
+        || x >= dw
+        || y >= dh
+    {
+        return 0;
+    }
+    let sx = ((x as u64 * 2 + 1) * sw as u64 * 128 / dw as u64) as i64 - 128;
+    let sy = ((y as u64 * 2 + 1) * sh as u64 * 128 / dh as u64) as i64 - 128;
+    let column = sx.div_euclid(256);
+    let row = sy.div_euclid(256);
+    let fx = sx.rem_euclid(256) as u32;
+    let fy = sy.rem_euclid(256) as u32;
+    let x0 = column.clamp(0, sw as i64 - 1) as u32;
+    let x1 = (column + 1).clamp(0, sw as i64 - 1) as u32;
+    let y0 = row.clamp(0, sh as i64 - 1) as u32;
+    let y1 = (row + 1).clamp(0, sh as i64 - 1) as u32;
+    let samples = [read(x0, y0), read(x1, y0), read(x0, y1), read(x1, y1)];
+    let mut pixel = 0;
+    for shift in [0, 8, 16, 24] {
+        let top = ((samples[0] >> shift) & 255) * (256 - fx) + ((samples[1] >> shift) & 255) * fx;
+        let bottom =
+            ((samples[2] >> shift) & 255) * (256 - fx) + ((samples[3] >> shift) & 255) * fx;
+        pixel |= ((top * (256 - fy) + bottom * fy + 32768) / 65536) << shift;
+    }
+    pixel
+}
 
 /// A stack of things laid out one under another.
 ///
@@ -582,20 +808,45 @@ fn corner_coverage(x: u32, y: u32, radius: u32) -> u8 {
     if x > radius || y > radius {
         return 0;
     }
-    const SAMPLES: u32 = 4;
-    let limit = (radius * SAMPLES) * (radius * SAMPLES);
+    const SAMPLES: u32 = 8;
+    let scale = SAMPLES * 2;
+    let limit = (radius as u64 * scale as u64).pow(2);
     let mut inside = 0;
     for down in 0..SAMPLES {
         for across in 0..SAMPLES {
-            // The centre of each sub-pixel, in quarter-pixel units.
-            let sample_x = (x - 1) * SAMPLES + across * 2 / 2 + 1;
-            let sample_y = (y - 1) * SAMPLES + down * 2 / 2 + 1;
-            if sample_x * sample_x + sample_y * sample_y <= limit {
+            // Sixty-four sample centres, represented in sixteenth-pixel units.
+            let sample_x = (x - 1) * scale + across * 2 + 1;
+            let sample_y = (y - 1) * scale + down * 2 + 1;
+            if sample_x as u64 * sample_x as u64 + sample_y as u64 * sample_y as u64 <= limit {
                 inside += 1;
             }
         }
     }
     (inside * 255 / (SAMPLES * SAMPLES)) as u8
+}
+
+/// Sixty-four-sample coverage for a rounded rectangle, including off-shape pixels.
+/// Shared by client panels and compositor decorations for matching edges.
+#[must_use]
+pub fn rounded_coverage(x: u32, y: u32, width: u32, height: u32, radius: u32) -> u8 {
+    if x >= width || y >= height {
+        return 0;
+    }
+    let radius = radius.min(width / 2).min(height / 2).min(4096);
+    if radius == 0 || (x >= radius && x < width - radius) || (y >= radius && y < height - radius) {
+        return 255;
+    }
+    let dx = if x < radius {
+        radius - x
+    } else {
+        x - (width - radius) + 1
+    };
+    let dy = if y < radius {
+        radius - y
+    } else {
+        y - (height - radius) + 1
+    };
+    corner_coverage(dx, dy, radius)
 }
 
 /// Break text into lines that fit a width.
@@ -663,6 +914,21 @@ pub fn wrap(text: &str, width: u32) -> Vec<&str> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn layered_rounded_panels_compose_bands_and_edges_consistently() {
+        let mut pixels = [0xcaf6f4ffu32; 32 * 32];
+        let mut canvas = unsafe { Canvas::packed(pixels.as_mut_ptr() as usize, 32, 32) };
+        canvas.set_layer(true);
+        canvas.fill_rounded(Rect::new(0, 0, 32, 32), 8, Colour(0x55ffffff));
+        assert_eq!(
+            pixels[16 * 32 + 16],
+            glass::over(0xcaf6f4ff, 0x55ffffff, 255)
+        );
+        assert_eq!(pixels[7 * 32 + 7], pixels[16 * 32 + 16]);
+        assert_eq!(pixels[0], 0xcaf6f4ff);
+        assert!(pixels[3 * 32 + 3] >> 24 >= 0xca);
+    }
+
     /// The corner is a quarter-circle, so the pixel at the very tip of the
     /// curve is mostly outside it and the one against the straight edge is
     /// wholly inside. Getting this backwards draws a notch instead of a corner,
@@ -675,7 +941,7 @@ mod tests {
         // Hard against the middle of the shape: wholly inside.
         assert_eq!(corner_coverage(1, 1, RADIUS), 255);
         // On the curve itself, somewhere in between.
-        let edge = corner_coverage(RADIUS, 1, RADIUS);
+        let edge = corner_coverage(RADIUS, 4, RADIUS);
         assert!(edge > 0 && edge < 255, "edge coverage was {edge}");
     }
 
@@ -696,9 +962,84 @@ mod tests {
     }
 
     #[test]
+    fn rounded_edges_are_symmetric_and_have_partial_coverage() {
+        let mut partial = 0;
+        for y in 0..24 {
+            for x in 0..40 {
+                let coverage = rounded_coverage(x, y, 40, 24, 10);
+                assert_eq!(coverage, rounded_coverage(39 - x, y, 40, 24, 10));
+                assert_eq!(coverage, rounded_coverage(x, 23 - y, 40, 24, 10));
+                if coverage > 0 && coverage < 255 {
+                    partial += 1;
+                }
+            }
+        }
+        assert!(partial > 0);
+        assert_eq!(rounded_coverage(20, 12, 40, 24, 10), 255);
+        assert_eq!(rounded_coverage(40, 12, 40, 24, 10), 0);
+        assert_eq!(rounded_coverage(0, 0, 0, 0, 10), 0);
+    }
+
+    #[test]
     fn a_pixel_outside_the_radius_is_never_covered() {
         assert_eq!(corner_coverage(9, 1, 8), 0);
         assert_eq!(corner_coverage(1, 9, 8), 0);
+    }
+
+    #[test]
+    fn large_corner_math_and_scaled_glyphs_preserve_bounds() {
+        assert_eq!(corner_coverage(1, 1, 4096), 255);
+        assert_eq!(corner_coverage(4096, 4096, 4096), 0);
+        let mut pixels = [0x12345678u32; 32 * 52 + 2];
+        let end = pixels.len() - 1;
+        pixels[1..end].fill(0);
+        let mut canvas = unsafe { Canvas::packed(pixels.as_mut_ptr().add(1) as usize, 32, 52) };
+        canvas.set_text_style(font::Face::Smooth, true);
+        canvas.glyph_scaled(0, 0, 'A', Colour(0xffffff), 3);
+        assert!(pixels[1..end]
+            .iter()
+            .any(|&pixel| pixel > 0 && pixel < 0xffffff));
+        assert_eq!(pixels[0], 0x12345678);
+        assert_eq!(pixels[end], 0x12345678);
+        canvas.glyph_scaled(31, 51, 'A', Colour(0xffffff), 3);
+        assert_eq!(pixels[0], 0x12345678);
+        assert_eq!(pixels[end], 0x12345678);
+    }
+
+    #[test]
+    fn image_resampling_preserves_centres_edges_and_refuses_bad_shapes() {
+        let pixels = [0xff000000, 0xffff0000, 0xff00ff00, 0xff0000ff];
+        for y in 0..2 {
+            for x in 0..2 {
+                assert_eq!(
+                    resample_pixel(2, 2, 2, 2, x, y, |sx, sy| pixels[(sy * 2 + sx) as usize]),
+                    pixels[(y * 2 + x) as usize]
+                );
+            }
+        }
+        assert_eq!(
+            resample_pixel(2, 2, 1, 1, 0, 0, |sx, sy| pixels[(sy * 2 + sx) as usize]),
+            0xff404040
+        );
+        for y in 0..19 {
+            for x in 0..11 {
+                assert_eq!(
+                    resample_pixel(4, 7, 11, 19, x, y, |sx, sy| {
+                        assert!(sx < 4 && sy < 7);
+                        0xa5137bef
+                    }),
+                    0xa5137bef
+                );
+            }
+        }
+        assert_eq!(
+            resample_pixel(0, 2, 2, 2, 0, 0, |_, _| panic!("invalid source read")),
+            0
+        );
+        assert_eq!(
+            resample_pixel(2, 2, 2, 2, 2, 0, |_, _| panic!("invalid destination read")),
+            0
+        );
     }
 
     /// A quarter-circle of radius r has area pi*r*r/4. Summing the coverage of

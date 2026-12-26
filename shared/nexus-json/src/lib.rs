@@ -35,10 +35,10 @@
 #![no_std]
 
 extern crate alloc;
-
-use alloc::fmt::Write as _;
-use alloc::string::{String, ToString as _};
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+
+use core::fmt::Write as _;
 
 /// How deeply values may nest.
 ///
@@ -139,7 +139,9 @@ impl Value {
     #[must_use]
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Self::Number(value) if value.is_finite() && (*value as i64 as f64 == *value) => Some(*value as i64),
+            Self::Number(value) if (*value as i64) as f64 == *value && value.is_finite() => {
+                Some(*value as i64)
+            }
             _ => None,
         }
     }
@@ -299,7 +301,7 @@ fn newline(out: &mut String, indent: Option<usize>, depth: usize) {
 
 /// Whole numbers without a decimal point, because `3` is what a count is.
 fn write_number(out: &mut String, value: f64) {
-    if value.is_finite() && (value as i64 as f64 == value) && value.abs() < 9.0e15 {
+    if value.is_finite() && (value as i64) as f64 == value && value.abs() < 9.0e15 {
         let _ = write!(out, "{}", value as i64);
     } else if value.is_finite() {
         let _ = write!(out, "{value}");

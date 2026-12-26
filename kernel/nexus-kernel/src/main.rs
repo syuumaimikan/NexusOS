@@ -18,12 +18,15 @@
 
 extern crate alloc;
 
+use alloc::string::String;
+
 mod acpi;
 mod arch;
 mod compat;
 mod crash;
 mod display;
 mod drivers;
+mod event;
 mod framebuffer;
 mod fs;
 mod i18n;
@@ -33,6 +36,7 @@ mod machine;
 mod memory;
 mod net;
 mod panic;
+mod pipe;
 mod power;
 mod removable;
 
@@ -41,6 +45,7 @@ mod random;
 mod sched;
 mod selftest;
 mod serial;
+mod socket;
 mod sound;
 mod sync;
 mod user;
@@ -205,6 +210,16 @@ fn kernel_main(boot_info: &BootInfo) -> ! {
     // SAFETY: called once, before anything drives a device.
     let devices = unsafe { drivers::pci::enumerate() };
     drivers::pci::report(&devices);
+    drivers::amdvi::discover(acpi_info.as_ref());
+    // Native Blackwell discovery reads identity only; firmware scanout is kept
+    // until the native GPU command and memory drivers can take over.
+    // SAFETY: enumeration finished and no driver has claimed these BARs.
+    unsafe { drivers::nvidia::probe(&devices) };
+    // Before any driver runs. Taking an interrupt is something a driver asks
+    // for; leaving one raised by a device nobody listens to is what jams the
+    // line everybody else shares.
+    // SAFETY: no driver has started.
+    unsafe { drivers::pci::silence(&devices) };
 
     // The disk. Not fatal if there is none: everything else works without it,
     // and saying so beats refusing to boot a machine that has no storage the
@@ -232,6 +247,34 @@ fn kernel_main(boot_info: &BootInfo) -> ! {
         Err(error) => kprintln!("[net ] no network card: {error}"),
     }
 
+    // The GPU, on the same terms. A machine without one keeps the framebuffer
+    // the firmware handed over, which is what every boot before this used.
+    // SAFETY: called once, after enumeration, with the allocators and the
+    // kernel's page tables running.
+    if unsafe { drivers::virtio_gpu::init(&devices) } {
+        // And prove it displays, rather than merely that it answered. The host
+        // can be asked for a picture of what this device is showing, and three
+        // bands of known colour are not something that appears by accident.
+        drivers::virtio_gpu::self_test();
+    } else {
+        kprintln!(
+            "[gpu ] no virtio GPU on this machine; the firmware's framebuffer is what there is"
+        );
+    }
+    // And the 3D path, when the host offers one -- on the display's device or
+    // on a second one that only renders: a triangle rendered on the host's
+    // GPU through virgl and read back. Says plainly when there is none, which
+    // is the ordinary virtio-gpu-pci case.
+    drivers::virtio_gpu::virgl_self_test();
+
+    // The sound card, on the same terms. A machine with none keeps the speaker,
+    // which is one bit and says so; a machine with one gets sixteen-bit stereo
+    // through a codec, and `sound.rs` prefers it without either caller knowing.
+    // SAFETY: called once, after enumeration, with the frame allocator running.
+    if !unsafe { drivers::ac97::init(&devices) } {
+        kprintln!("[snd ] no AC'97 card on this machine; the speaker is what there is");
+    }
+
     // The USB host controller, on the same terms again. A machine with nothing
     // plugged in is the ordinary case and is reported rather than treated as a
     // failure -- and so is a machine whose USB controller is an older kind this
@@ -249,6 +292,12 @@ fn kernel_main(boot_info: &BootInfo) -> ! {
         }
         Err(error) => kprintln!("[usb ] the USB controller would not start: {error}"),
     }
+
+    // Pinned NVIDIA bootstrap files may be on the disk or a physical USB
+    // boot medium. Preparation keeps firmware scanout and submits no work.
+    drivers::nvidia::prepare_firmware();
+    #[cfg(feature = "amdvi-dma-test")]
+    drivers::amdvi::self_test(&devices);
 
     // The display comes up only now, after the heap: translated strings are
     // built at runtime by substituting into templates, so drawing anything
@@ -272,9 +321,38 @@ fn kernel_main(boot_info: &BootInfo) -> ! {
         i18n::locale_count()
     );
 
-    // SAFETY: the bootloader mapped the framebuffer through the direct map, and
-    // this is the only place the kernel adopts it.
-    unsafe { display::init(&boot_info.framebuffer) };
+    // The screen: the firmware's framebuffer where there is one, and the GPU's
+    // scanout where there is not.
+    //
+    // Which it gets is a property of the machine and not a preference. This
+    // firmware has no driver for a virtio GPU, so a machine given one and no
+    // other display is handed no framebuffer at all -- `no usable framebuffer`
+    // from the bootloader, and every pixel after that would have gone nowhere.
+    // The kernel's own driver is then the only thing that can put anything on
+    // the screen, which is also the tidiest arrangement of the two: there is no
+    // handover, and no moment when the firmware and the kernel are both driving
+    // one device.
+    //
+    // Nothing above this line learns which it got. `display::flush` is called
+    // either way and does nothing on the firmware's, because a firmware
+    // framebuffer *is* the screen.
+    let screen = if boot_info.framebuffer.phys_addr == 0 {
+        drivers::virtio_gpu::framebuffer().unwrap_or(boot_info.framebuffer)
+    } else {
+        boot_info.framebuffer
+    };
+    if screen.phys_addr != boot_info.framebuffer.phys_addr {
+        kprintln!(
+            "[disp] the firmware gave no framebuffer; taking the GPU's {}x{}",
+            screen.width,
+            screen.height
+        );
+    }
+
+    // SAFETY: the bootloader mapped the framebuffer through the direct map, or
+    // the GPU driver allocated it out of the same physical memory; this is the
+    // only place the kernel adopts one.
+    unsafe { display::init(&screen) };
 
     // The scheduler. The context that got us here becomes thread #0 and keeps
     // running; from this point on it is preemptible like any other thread.
@@ -290,6 +368,8 @@ fn kernel_main(boot_info: &BootInfo) -> ! {
     display::progress(1, BOOT_STEPS);
 
     self_test();
+    fs::cache::reset_statistics();
+    publish_hardware_inventory(&devices);
     display::progress(2, BOOT_STEPS);
     inject_fault_if_requested();
 
@@ -304,6 +384,92 @@ fn kernel_main(boot_info: &BootInfo) -> ! {
     // else is runnable.
     kprintln!("[boot] boot thread retiring; the system is now scheduler-driven");
     sched::exit()
+}
+
+/// Make the PCI and USB radios found this boot visible to the settings window.
+/// The text is generated from bus descriptors, so it reports presence without
+/// claiming that a driver can scan or connect yet.
+fn publish_hardware_inventory(devices: &[drivers::pci::Device]) {
+    let wifi = devices
+        .iter()
+        .find(|device| device.vendor == 0x14c3 && device.device == 0x0616)
+        .map(|_| String::from("MediaTek RZ616|14c3:0616"))
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|device| device.class == 0x02 && device.subclass == 0x80)
+                .map(|device| {
+                    alloc::format!(
+                        "wireless PCI device|{:04x}:{:04x}",
+                        device.vendor,
+                        device.device
+                    )
+                })
+        })
+        .unwrap_or_else(|| String::from("none"));
+
+    let attached = drivers::usb::ATTACHED.lock();
+    let bluetooth = attached
+        .iter()
+        .find(|attached| attached.device.vendor == 0x0e8d && attached.device.product == 0x0616)
+        .map(|_| String::from("MediaTek RZ616|0e8d:0616"))
+        .or_else(|| {
+            attached
+                .iter()
+                .find(|attached| attached.device.class == 0xe0 && attached.device.subclass == 0x01)
+                .map(|attached| {
+                    alloc::format!(
+                        "Bluetooth USB device|{:04x}:{:04x}",
+                        attached.device.vendor,
+                        attached.device.product
+                    )
+                })
+        })
+        .unwrap_or_else(|| String::from("none"));
+    drop(attached);
+
+    let graphics = devices
+        .iter()
+        .find(|device| device.vendor == 0x10de && device.device == 0x2d05)
+        .map(|_| String::from("GeForce RTX 5060|10de:2d05"))
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|device| device.class == 0x03)
+                .map(|device| {
+                    alloc::format!(
+                        "display adapter|{:04x}:{:04x}",
+                        device.vendor,
+                        device.device
+                    )
+                })
+        })
+        .unwrap_or_else(|| String::from("none"));
+
+    // Whether the GPU's 3D path rendered and read back at boot, and on what:
+    // `virgl|<host renderer>`, or `none`.
+    let gpu3d = drivers::virtio_gpu::renderer().map_or_else(
+        || String::from("none"),
+        |name| alloc::format!("virgl|{name}"),
+    );
+    let report =
+        alloc::format!("wifi={wifi}\nbluetooth={bluetooth}\ngraphics={graphics}\ngpu3d={gpu3d}\n");
+    match fs::store::replace("system", "hardware.txt", report.as_bytes()) {
+        Ok(()) => {
+            kprintln!("[hw  ] Wi-Fi: {wifi}");
+            kprintln!("[hw  ] Bluetooth: {bluetooth}");
+            // Acceleration means what was measured at boot: the host's GPU
+            // rendering through virgl and reading back correctly. That is
+            // QEMU's paravirtual 3D, not a native driver for a physical card.
+            match drivers::virtio_gpu::renderer() {
+                Some(name) => kprintln!(
+                    "[hw  ] Graphics: {graphics}; 3D through virgl on the host's {name} (paravirtual, not a native driver)"
+                ),
+                None => kprintln!("[hw  ] Graphics: {graphics}; acceleration unavailable"),
+            }
+        }
+        Err(error) => kprintln!("[hw  ] could not save the device inventory: {error}"),
+    }
 }
 
 /// How many steps of bring-up the line under the logo is divided into.
@@ -473,6 +639,24 @@ fn monitor_thread(_argument: usize) {
                     drivers::virtio_blk::capacity(),
                     if blocking { "block" } else { "spin" }
                 );
+                // How the requests actually waited, and whether the device is
+                // being asked for barriers. Both were counted and neither was
+                // printed, which cost a day: "requests block" says blocking is
+                // *enabled*, not that any request blocked, and a driver that
+                // sends no flush is a driver whose host quietly stops caching.
+                let waits = drivers::virtio_blk::wait_statistics();
+                let (flushes, takes_flushes) = drivers::virtio_blk::flush_statistics();
+                kprintln!(
+                    "[mon ] disk {} requests, {} finished on the poll, {} slept,              {flushes} flushes{}",
+                    waits.requests,
+                    waits.poll_completions,
+                    waits.wait_attempts,
+                    if takes_flushes {
+                        ""
+                    } else {
+                        " (this disk takes none, so every write waits for the medium)"
+                    }
+                );
                 let pending = fs::store::pending_removals();
                 if pending > 0 {
                     // Names taken away from files somebody still holds. A number that
@@ -488,9 +672,9 @@ fn monitor_thread(_argument: usize) {
             }
         }
         if drivers::mouse::is_present() {
-            let (bytes, packets, desynchronised, overflows) = drivers::mouse::statistics();
+            let (bytes, packets, desynchronised, overflows, late) = drivers::mouse::statistics();
             kprintln!(
-                "[mon ] pointer {packets} packets from {bytes} bytes,              {desynchronised} resynchronised, {overflows} overflowed"
+                "[mon ] pointer {packets} packets from {bytes} bytes,              {desynchronised} resynchronised, {overflows} overflowed, {late} late"
             );
         }
         // Anything a fault left behind. Written from here rather than from the
@@ -553,9 +737,10 @@ fn monitor_thread(_argument: usize) {
             }
             let (notes, hushed) = sound::statistics();
             let (tones, speaker) = drivers::speaker::statistics();
-            if notes > 0 || hushed > 0 || tones > 0 {
+            let (card_tones, card_samples) = drivers::ac97::statistics();
+            if notes > 0 || hushed > 0 || tones > 0 || card_tones > 0 {
                 kprintln!(
-                    "[mon ] sound {notes} notes played, {hushed} refused,              {tones} tones on the speaker{}",
+                    "[mon ] sound {notes} notes played, {hushed} refused,              {tones} tones on the speaker{}, {card_tones} through the card ({card_samples} samples)",
                     if speaker { "" } else { " (never used)" }
                 );
                 let (asked, denied) = machine::statistics();
@@ -589,15 +774,62 @@ fn monitor_thread(_argument: usize) {
         }
         let (served, turned_away) = removable::statistics();
         if served > 0 || turned_away > 0 {
+            kprintln!("[mon ] removable {served} requests answered, {turned_away} refused");
+        }
+        let (gpu_commands, gpu_flushes) = drivers::virtio_gpu::statistics();
+        if gpu_commands > 0 {
             kprintln!(
-                "[mon ] removable {served} requests answered, {turned_away} refused"
+                "[mon ] gpu {gpu_commands} commands answered, {gpu_flushes} rectangles flushed{}",
+                if drivers::virtio_gpu::is_present() {
+                    ""
+                } else {
+                    " (the device has stopped)"
+                }
             );
         }
         let (translated, refused, mapped) = compat::linux::statistics();
+        let open = compat::linux_files::open_count();
         if translated > 0 || refused > 0 {
             kprintln!(
-                "[mon ] linux {translated} calls translated, {refused} answered ENOSYS,                  {mapped} pages mapped"
+                "[mon ] linux {translated} calls translated, {refused} answered ENOSYS,                  {mapped} pages mapped, {open} files open"
             );
+            let (threads, waits, wakes) = compat::linux_threads::statistics();
+            if threads > 0 || waits > 0 {
+                kprintln!(
+                    "[mon ] linux {threads} threads cloned, {waits} futex waits, {wakes} wakes"
+                );
+            }
+            let (frames, events) = compat::linux_display::statistics();
+            if frames > 0 {
+                kprintln!("[mon ] linux {frames} frames presented, {events} events delivered");
+            }
+            let (blocked, immediate) = compat::linux_poll::statistics();
+            let (pipes, carried) = pipe::statistics();
+            if blocked > 0 || pipes > 0 {
+                kprintln!(
+                    "[mon ] linux {blocked} waits blocked, {immediate} answered at once,                      {pipes} pipes carrying {carried} bytes"
+                );
+            }
+            let (connections, accepted, passed) = socket::statistics();
+            let (sockets, listening) = compat::linux_socket::statistics();
+            if sockets > 0 {
+                kprintln!(
+                    "[mon ] linux {sockets} sockets, {listening} names bound,                      {connections} connections ({accepted} accepted), {passed} handles passed"
+                );
+            }
+            let (translated32, refused32) = compat::linux32::statistics();
+            if translated32 > 0 || refused32 > 0 {
+                kprintln!(
+                    "[mon ] linux32 {translated32} i386 calls translated, {refused32} answered ENOSYS"
+                );
+            }
+            let (handlers, signals) = compat::linux_signal::statistics();
+            let replaced = compat::linux_exec::statistics();
+            if handlers > 0 || replaced > 0 {
+                kprintln!(
+                    "[mon ] linux {handlers} signal handlers installed, {signals} delivered,                      {replaced} programs replaced themselves"
+                );
+            }
         }
         let (calls, unknown) = arch::syscall::statistics();
         let (entered, returned) = arch::syscall::yield_statistics();
@@ -605,8 +837,31 @@ fn monitor_thread(_argument: usize) {
             kprintln!("[mon ] {entered} yields begun, {returned} returned");
         }
         let from_user = arch::idt::entries_from_user();
+        // And how many of them nobody owned. A spurious interrupt is the local
+        // APIC saying a line was raised by a device whose handler it could not
+        // find, and a count that climbs is a device holding a pin that nothing
+        // releases. It has been counted since the APIC was written and printed
+        // nowhere, which is the same blind spot the disk's wait counters were
+        // in -- a number that exists and is never looked at is a number that
+        // does not exist.
+        let spurious = arch::apic::spurious_count();
         kprintln!(
-            "[mon ] {calls} system calls ({unknown} unimplemented),              {from_user} interrupts taken from ring 3"
+            "[mon ] {calls} system calls ({unknown} unimplemented),              {from_user} interrupts taken from ring 3, {spurious} spurious"
+        );
+        // And which line they arrived on. Without this the only numbers are a
+        // total and the disk's own, and the difference between those two
+        // belongs to nobody -- which is exactly where a million and a half
+        // interrupts were hiding.
+        let mut sources = alloc::string::String::new();
+        for (name, count) in arch::interrupts::counts() {
+            if count > 0 {
+                use core::fmt::Write as _;
+                let _ = write!(sources, " {name} {count},");
+            }
+        }
+        kprintln!(
+            "[mon ] interrupts by line:{}",
+            sources.trim_end_matches(',')
         );
     }
 }
@@ -657,6 +912,22 @@ fn adopt_local_apic(info: &acpi::AcpiInfo) {
                 // The system-call boundary, which needs both the descriptor
                 // table and per-CPU state and so cannot be opened before here.
                 arch::syscall::init();
+
+                // And the floating-point and vector registers. Nothing in this
+                // kernel uses them and nothing built for this system does
+                // either -- but a program built for Linux is built against an
+                // ABI that *is* SSE, and until this runs its first `xorps`
+                // raises invalid opcode. See `arch::fpu`.
+                arch::fpu::enable();
+            }
+            if arch::fpu::enabled() {
+                kprintln!(
+                    "[fpu ] x87, MMX and SSE enabled for ring 3;                      512 bytes of state saved per thread"
+                );
+            } else {
+                kprintln!(
+                    "[fpu ] the vector unit could not be enabled; foreign programs will fault"
+                );
             }
             arch::syscall::report();
         }
@@ -965,6 +1236,10 @@ fn self_test() {
     // repository's history. One of them did it once in seven boots.
     for (name, run) in [
         ("memory", memory_self_test as fn()),
+        (
+            "private address snapshot",
+            memory::address_snapshot::self_test,
+        ),
         ("the heap", heap_self_test),
         ("the scheduler", scheduler_self_test),
         ("TLB shootdown", tlb_self_test),
@@ -1087,6 +1362,11 @@ fn nexusfs_self_test() {
 #[cfg(feature = "deep-selftest")]
 fn deep_filesystem_checks() {
     use fs::store;
+
+    match store::symlink_self_test() {
+        Ok(verdict) => kprintln!("[test] {verdict}"),
+        Err(error) => kprintln!("[test] FAILED: symlinks: {error}"),
+    }
 
     match store::self_test() {
         Ok(verdict) => kprintln!("[test] {verdict}"),
@@ -1335,6 +1615,14 @@ fn seed_packages() {
             || name.ends_with(".AVI")
         {
             "PICTURES"
+        } else if name.ends_with(".DEB") || name.ends_with(".TGZ") || name.ends_with(".TAR") {
+            // Software written for somewhere else, which arrives the way
+            // anything arrives here -- as a file. The downloads folder is where
+            // a browser puts what it fetched, and a demonstration package
+            // travelling on the image belongs in the same place for the same
+            // reason a demonstration picture belongs in PICTURES: it is an
+            // example of the thing, sitting where the real thing would sit.
+            "DOWNLOAD"
         } else if name.ends_with(".NXR") {
             // The root certificate store. It travels the same way and for the
             // same reason as everything else here: a machine that had to fetch

@@ -1,3 +1,4 @@
+use super::matrix::{Matrix, Reader};
 use super::{Error, ModelProvider};
 use alloc::{vec, vec::Vec};
 
@@ -17,26 +18,31 @@ impl Config {
     }
 }
 struct Weights {
-    emb: Vec<f32>,
+    emb: Matrix,
     att: Vec<f32>,
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    o: Vec<f32>,
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    o: Matrix,
     ffn: Vec<f32>,
-    w1: Vec<f32>,
-    w2: Vec<f32>,
-    w3: Vec<f32>,
+    w1: Matrix,
+    w2: Matrix,
+    w3: Matrix,
     norm: Vec<f32>,
-    cls: Option<Vec<f32>>,
+    cls: Option<Matrix>,
 }
 pub struct Llama {
     c: Config,
     w: Weights,
+    rope_denominators: Vec<f32>,
 }
 pub struct State {
     config: Config,
     pos: usize,
+    capacity: usize,
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
+    logits_valid: bool,
     x: Vec<f32>,
     xb: Vec<f32>,
     xb2: Vec<f32>,
@@ -50,10 +56,19 @@ pub struct State {
 }
 
 impl Llama {
-    /// Checked little-endian legacy llama2.c f32 checkpoint, capped at 16 MiB.
+    /// Checked legacy llama2.c f32 or group-32 NQ81 checkpoint, capped at 16 MiB.
     /// Reject unsupported geometry and nonfinite weights before inference.
     pub fn load(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() < 28 || bytes.len() > 16 * 1024 * 1024 {
+            return Err(Error::InvalidModel);
+        }
+        let quantized = bytes.starts_with(b"NQ81");
+        let bytes = if quantized {
+            bytes.get(4..).ok_or(Error::InvalidModel)?
+        } else {
+            bytes
+        };
+        if bytes.len() < 28 {
             return Err(Error::InvalidModel);
         }
         let mut fields = [0i32; 7];
@@ -90,6 +105,39 @@ impl Llama {
             return Err(Error::InvalidModel);
         }
         let (d, h, l, kv) = (c.dim, c.hidden, c.layers, c.kv());
+        let rope_denominators = (0..d / c.heads)
+            .step_by(2)
+            .map(|i| libm::powf(10000., i as f32 / (d / c.heads) as f32))
+            .collect();
+        if quantized {
+            let mut r = Reader { bytes, at: 28 };
+            let w = Weights {
+                emb: r.matrix(c.vocab, d)?,
+                att: r.floats(l * d)?,
+                q: r.matrix(l * d, d)?,
+                k: r.matrix(l * kv, d)?,
+                v: r.matrix(l * kv, d)?,
+                o: r.matrix(l * d, d)?,
+                ffn: r.floats(l * d)?,
+                w1: r.matrix(l * h, d)?,
+                w2: r.matrix(l * d, h)?,
+                w3: r.matrix(l * h, d)?,
+                norm: r.floats(d)?,
+                cls: if fields[5] < 0 {
+                    Some(r.matrix(c.vocab, d)?)
+                } else {
+                    None
+                },
+            };
+            if r.at != bytes.len() {
+                return Err(Error::InvalidModel);
+            }
+            return Ok(Self {
+                c,
+                w,
+                rope_denominators,
+            });
+        }
         let count = c.vocab * d
             + 2 * l * d
             + 2 * l * d * d
@@ -122,16 +170,16 @@ impl Llama {
             result
         };
         let w = Weights {
-            emb: take(c.vocab * d),
+            emb: Matrix::F32(take(c.vocab * d)),
             att: take(l * d),
-            q: take(l * d * d),
-            k: take(l * d * kv),
-            v: take(l * d * kv),
-            o: take(l * d * d),
+            q: Matrix::F32(take(l * d * d)),
+            k: Matrix::F32(take(l * d * kv)),
+            v: Matrix::F32(take(l * d * kv)),
+            o: Matrix::F32(take(l * d * d)),
             ffn: take(l * d),
-            w1: take(l * d * h),
-            w2: take(l * d * h),
-            w3: take(l * d * h),
+            w1: Matrix::F32(take(l * d * h)),
+            w2: Matrix::F32(take(l * d * h)),
+            w3: Matrix::F32(take(l * d * h)),
             norm: take(d),
             cls: None,
         };
@@ -150,22 +198,13 @@ impl Llama {
         };
         Ok(Self {
             c,
-            w: Weights { cls, ..w },
+            w: Weights {
+                cls: cls.map(Matrix::F32),
+                ..w
+            },
+            rope_denominators,
         })
     }
-}
-fn mat(out: &mut [f32], x: &[f32], w: &[f32]) -> Result<(), Error> {
-    for (i, y) in out.iter_mut().enumerate() {
-        let mut sum = 0.;
-        for (j, &v) in x.iter().enumerate() {
-            sum += w[i * x.len() + j] * v;
-        }
-        if !sum.is_finite() {
-            return Err(Error::Numerical);
-        }
-        *y = sum;
-    }
-    Ok(())
 }
 fn norm(out: &mut [f32], x: &[f32], w: &[f32]) -> Result<(), Error> {
     let mut sum = 0.;
@@ -211,23 +250,70 @@ impl ModelProvider for Llama {
         self.c.vocab
     }
     fn new_state(&self) -> State {
+        self.state_with_capacity(self.c.seq)
+    }
+    fn new_state_for(&self, context: usize) -> Result<State, Error> {
+        if context == 0 || context > self.c.seq {
+            return Err(Error::Limit);
+        }
+        Ok(self.state_with_capacity(context))
+    }
+    fn prefill(&self, s: &mut State, token: u32) -> Result<(), Error> {
+        self.forward(s, token, false)
+    }
+    fn next(&self, s: &mut State, token: u32) -> Result<u32, Error> {
+        self.forward(s, token, true)?;
+        let mut best = 0;
+        for i in 1..self.c.vocab {
+            if s.logits[i] > s.logits[best] {
+                best = i;
+            }
+        }
+        Ok(best as u32)
+    }
+}
+impl State {
+    /// Logits exist only after a successful output projection, not prefill.
+    pub fn logits(&self) -> Option<&[f32]> {
+        self.logits_valid.then_some(&self.logits)
+    }
+    pub fn kv_bytes(&self) -> usize {
+        (self.k.len() + self.v.len()) * 4
+    }
+}
+impl Llama {
+    pub fn weight_bytes(&self) -> usize {
+        let w = &self.w;
+        [&w.emb, &w.q, &w.k, &w.v, &w.o, &w.w1, &w.w2, &w.w3]
+            .iter()
+            .map(|m| m.bytes())
+            .sum::<usize>()
+            + (w.att.len() + w.ffn.len() + w.norm.len() + self.rope_denominators.len()) * 4
+            + w.cls.as_ref().map_or(0, Matrix::bytes)
+    }
+    fn state_with_capacity(&self, capacity: usize) -> State {
         let c = self.c;
         State {
             config: c,
             pos: 0,
+            capacity,
+            rope_cos: vec![0.; c.dim / c.heads / 2],
+            rope_sin: vec![0.; c.dim / c.heads / 2],
+            logits_valid: false,
             x: vec![0.; c.dim],
             xb: vec![0.; c.dim],
             xb2: vec![0.; c.dim],
             h: vec![0.; c.hidden],
             h2: vec![0.; c.hidden],
             q: vec![0.; c.dim],
-            k: vec![0.; c.layers * c.seq * c.kv()],
-            v: vec![0.; c.layers * c.seq * c.kv()],
-            att: vec![0.; c.seq],
+            k: vec![0.; c.layers * capacity * c.kv()],
+            v: vec![0.; c.layers * capacity * c.kv()],
+            att: vec![0.; capacity],
             logits: vec![0.; c.vocab],
         }
     }
-    fn next(&self, s: &mut State, token: u32) -> Result<u32, Error> {
+    fn forward(&self, s: &mut State, token: u32, project: bool) -> Result<(), Error> {
+        s.logits_valid = false;
         let c = self.c;
         let w = &self.w;
         if s.config != c {
@@ -237,20 +323,24 @@ impl ModelProvider for Llama {
         if token as usize >= c.vocab {
             return Err(Error::InvalidRequest);
         }
-        if pos >= c.seq {
+        if pos >= s.capacity {
             return Err(Error::Limit);
         }
-        s.x.copy_from_slice(&w.emb[token as usize * d..(token as usize + 1) * d]);
+        w.emb.row(token as usize, &mut s.x);
+        for (i, &denominator) in self.rope_denominators.iter().enumerate() {
+            let angle = pos as f32 / denominator;
+            s.rope_cos[i] = libm::cosf(angle);
+            s.rope_sin[i] = libm::sinf(angle);
+        }
         for l in 0..c.layers {
             norm(&mut s.xb, &s.x, &w.att[l * d..(l + 1) * d])?;
-            let lo = l * c.seq * kv;
+            let lo = l * s.capacity * kv;
             let at = lo + pos * kv;
-            mat(&mut s.q, &s.xb, &w.q[l * d * d..])?;
-            mat(&mut s.k[at..at + kv], &s.xb, &w.k[l * d * kv..])?;
-            mat(&mut s.v[at..at + kv], &s.xb, &w.v[l * d * kv..])?;
+            w.q.mat(&mut s.q, &s.xb, l * d)?;
+            w.k.mat(&mut s.k[at..at + kv], &s.xb, l * kv)?;
+            w.v.mat(&mut s.v[at..at + kv], &s.xb, l * kv)?;
             for i in (0..d).step_by(2) {
-                let angle = pos as f32 / libm::powf(10000., (i % hs) as f32 / hs as f32);
-                let (co, si) = (libm::cosf(angle), libm::sinf(angle));
+                let (co, si) = (s.rope_cos[(i % hs) / 2], s.rope_sin[(i % hs) / 2]);
                 let (a, b) = (s.q[i], s.q[i + 1]);
                 s.q[i] = a * co - b * si;
                 s.q[i + 1] = a * si + b * co;
@@ -277,34 +367,36 @@ impl ModelProvider for Llama {
                     }
                 }
             }
-            mat(&mut s.xb2, &s.xb, &w.o[l * d * d..])?;
+            w.o.mat(&mut s.xb2, &s.xb, l * d)?;
             for i in 0..d {
                 s.x[i] += s.xb2[i];
             }
             norm(&mut s.xb, &s.x, &w.ffn[l * d..(l + 1) * d])?;
-            mat(&mut s.h, &s.xb, &w.w1[l * d * h..])?;
-            mat(&mut s.h2, &s.xb, &w.w3[l * d * h..])?;
+            w.w1.mat(&mut s.h, &s.xb, l * h)?;
+            w.w3.mat(&mut s.h2, &s.xb, l * h)?;
             for i in 0..h {
                 s.h[i] *= 1. / (1. + libm::expf(-s.h[i]));
                 s.h[i] *= s.h2[i];
             }
-            mat(&mut s.xb, &s.h, &w.w2[l * d * h..])?;
+            w.w2.mat(&mut s.xb, &s.h, l * d)?;
             for i in 0..d {
                 s.x[i] += s.xb[i];
             }
         }
-        norm(&mut s.xb, &s.x, &w.norm)?;
-        mat(&mut s.logits, &s.xb, w.cls.as_ref().unwrap_or(&w.emb))?;
-        if s.logits.iter().any(|v| !v.is_finite()) {
+        // Prefill skips the final projection, but must not accept nonfinite
+        // residuals that the projection's normalization would otherwise reject.
+        if s.x.iter().any(|value| !value.is_finite()) {
             return Err(Error::Numerical);
         }
-        let mut best = 0;
-        for i in 1..c.vocab {
-            if s.logits[i] > s.logits[best] {
-                best = i;
-            }
+        if project {
+            norm(&mut s.xb, &s.x, &w.norm)?;
+            w.cls
+                .as_ref()
+                .unwrap_or(&w.emb)
+                .mat(&mut s.logits, &s.xb, 0)?;
+            s.logits_valid = true;
         }
         s.pos += 1;
-        Ok(best as u32)
+        Ok(())
     }
 }

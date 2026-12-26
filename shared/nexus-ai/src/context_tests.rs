@@ -79,6 +79,93 @@ fn secret_markers_omit_whole_entry_case_insensitively() {
 }
 
 #[test]
+fn credential_prefixes_do_not_match_inside_ordinary_words() {
+    for text in [
+        "the task-list has three items",
+        "disk-usage is at 80 percent",
+        "a risk-free change",
+        "ask-me-anything",
+        "desk-side notes",
+    ] {
+        let context = Context::select(&[entry(text)], &policy(), &ByteBpeBudget).unwrap();
+        assert_eq!(context.text(), text);
+        assert_eq!(context.report().redacted, 0);
+        assert_eq!(context.redactions().count(), 0);
+    }
+}
+
+#[test]
+fn credential_prefix_boundaries_preserve_redaction() {
+    for (text, reason) in [
+        ("sk-proj-abc123", RedactionReason::SkPrefix),
+        ("token: SK-example", RedactionReason::SkPrefix),
+        ("\"ghp_xxxx\"", RedactionReason::GhpPrefix),
+        ("\nGITHUB_PAT_example", RedactionReason::GithubPatPrefix),
+        ("鍵：sk-example", RedactionReason::SkPrefix),
+    ] {
+        let context = Context::select(&[entry(text)], &policy(), &ByteBpeBudget).unwrap();
+        assert!(context.text().is_empty());
+        assert_eq!(context.report().redacted, 1);
+        assert_eq!(
+            context.redactions().copied().next(),
+            Some(Redaction {
+                input_index: 0,
+                reason,
+            })
+        );
+        assert!(context.bytes.iter().all(|&b| b == 0));
+    }
+}
+
+#[test]
+fn conservative_word_redaction_exposes_reason_without_values() {
+    let mut unauthorized = entry("PASSWORD=excluded-before-scanning");
+    unauthorized.authorized = false;
+    let mut classified = entry("opaque credential");
+    classified.sensitivity = Sensitivity::Secret;
+    let inputs = [
+        unauthorized,
+        entry("she is the secretary of the committee"),
+        entry("authorization is required for this action"),
+        classified,
+        entry("ordinary notes"),
+    ];
+    let mut context = Context::select(&inputs, &policy(), &ByteBpeBudget).unwrap();
+    assert_eq!(context.text(), "ordinary notes");
+    assert_eq!(
+        context.report(),
+        Report {
+            filtered: 1,
+            redacted: 3,
+            over_budget: 0,
+        }
+    );
+    {
+        let mut reasons = context.redactions().copied();
+        for (input_index, reason) in [
+            (1, RedactionReason::Secret),
+            (2, RedactionReason::Authorization),
+            (3, RedactionReason::ClassifiedSecret),
+        ] {
+            assert_eq!(
+                reasons.next(),
+                Some(Redaction {
+                    input_index,
+                    reason
+                })
+            );
+        }
+        assert_eq!(reasons.next(), None);
+    }
+    context.clear();
+    assert_eq!(context.redactions().count(), 0);
+    assert!(context.redactions.iter().all(Option::is_none));
+    assert!(context.selected.iter().all(Option::is_none));
+    assert!(context.bytes.iter().all(|&b| b == 0));
+    assert_eq!(context.report(), Report::default());
+}
+
+#[test]
 fn remote_disclosure_and_private_access_are_independent() {
     let mut p = policy();
     p.destination = Destination::Remote;

@@ -18,10 +18,13 @@
 
 .PARAMETER Timeout
     How long to wait for the wizard, in seconds.
+.PARAMETER BuildDirectory
+    Build directory containing the ESP and disk. Defaults to build.
 #>
 [CmdletBinding()]
 param(
-    [int]$Timeout = 240
+    [int]$Timeout = 240,
+    [string]$BuildDirectory = 'build'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,7 +33,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'qemu.ps1')
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$BuildDir = Join-Path $RepoRoot 'build'
+$BuildDir = if ([IO.Path]::IsPathRooted($BuildDirectory)) { $BuildDirectory } else { Join-Path $RepoRoot $BuildDirectory }
 $EspDir = Join-Path $BuildDir 'esp'
 $Log = Join-Path $BuildDir 'configure.log'
 
@@ -49,13 +52,52 @@ Copy-Item (Join-Path $QemuDir 'share\edk2-i386-vars.fd') $FirmwareVars -Force
 
 if (Test-Path $Log) { Remove-Item $Log -Force }
 
-$MonitorPort = Get-Random -Minimum 28000 -Maximum 30000
+<#
+.SYNOPSIS
+    A host TCP port nothing is listening on, found by trying to listen on it.
+
+.DESCRIPTION
+    Picking at random and hoping is what this did, and what every other script
+    here does. When the pick collides QEMU exits before it boots, and what is
+    left is a serial log holding nothing but the firmware's clear-screen codes
+    -- which reads exactly like a machine that failed for no reason.
+
+    The guest's HTTP forward matters more than the monitor, because that one
+    has a *fixed* default: `Get-NexusQemuArgs` puts it on 18080 unless told
+    otherwise, so two machines at once always collide on it and the second one
+    says
+
+        Could not set up host forwarding rule 'tcp:127.0.0.1:18080-:80'
+
+    on standard error, which nothing here reads.
+#>
+function Get-FreePort {
+    param([int]$From, [int]$To)
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        $candidate = Get-Random -Minimum $From -Maximum $To
+        $listener = $null
+        try {
+            $listener = New-Object System.Net.Sockets.TcpListener(
+                [System.Net.IPAddress]::Loopback, $candidate)
+            $listener.Start()
+            return $candidate
+        } catch {
+            continue
+        } finally {
+            if ($listener) { $listener.Stop() }
+        }
+    }
+    throw "could not find a free port between $From and $To"
+}
+
+$MonitorPort = Get-FreePort -From 28000 -To 30000
+$HttpPort = Get-FreePort -From 18100 -To 18999
 $arguments = Get-NexusQemuArgs -BuildDir $BuildDir -EspDir $EspDir `
     -FirmwareCode $FirmwareCode -FirmwareVars $FirmwareVars -SerialLog $Log `
-    -MonitorPort $MonitorPort -Headless
+    -MonitorPort $MonitorPort -HostHttpPort $HttpPort -Headless
 
 Write-Host '==> Setting the machine up, so the tests have one to run on' -ForegroundColor Cyan
-$process = Start-Process -FilePath $QemuExe.Source -ArgumentList $arguments -PassThru -NoNewWindow
+$process = Start-NexusQemu -Executable $QemuExe.Source -Arguments $arguments -ErrorLog (Join-Path $BuildDir 'configure-error.log')
 
 function Wait-For {
     param([string]$Text, [int]$Seconds)
@@ -106,6 +148,13 @@ try {
 
     if ($answer -eq 'machine already set up') {
         Write-Host '    already set up; nothing to answer' -ForegroundColor DarkGray
+        try {
+            $client = New-Object System.Net.Sockets.TcpClient('127.0.0.1', $MonitorPort)
+            $writer = New-Object System.IO.StreamWriter($client.GetStream())
+            $writer.AutoFlush = $true
+            $writer.WriteLine('quit')
+            $client.Close()
+        } catch { }
         exit 0
     }
     if ($null -eq $answer) {
@@ -145,15 +194,24 @@ try {
         # when the power went off is a directory that can come back without the
         # entry the wizard had just put in it -- which shows up two tests later
         # as a machine that says it has never been set up.
-        if (-not (Wait-For -Text 'the machine is up to date' -Seconds 120)) {
-            if (-not (Wait-For -Text 'update: installed' -Seconds 30)) {
-                Write-Host '    the updater never finished; carrying on' -ForegroundColor DarkYellow
-            }
+        if ($null -eq (Wait-ForAny -Texts @('the machine is up to date', 'update: installed') -Seconds 150)) {
+            throw "The updater did not finish; see $Log"
         }
         # And let the filesystem finish with all of it before the machine stops.
         Start-Sleep -Seconds 5
-        $writer.WriteLine('quit')
-        Start-Sleep -Milliseconds 500
+        # Asking politely, and it does not matter if the monitor has already
+        # gone: this connection drops from time to time on this host, and by
+        # here the wizard has written its settings and the updater has finished.
+        # Throwing at this point discarded a setup that had *worked*, and the
+        # next thing to run then found a machine that had never been set up --
+        # which is a confusing way to be told about a socket. The machine is
+        # stopped in the `finally` below either way.
+        try {
+            $writer.WriteLine('quit')
+            Start-Sleep -Milliseconds 500
+        } catch {
+            Write-Host '    the monitor went away before it could be asked to stop' -ForegroundColor DarkYellow
+        }
     } finally {
         $client.Close()
     }

@@ -36,6 +36,9 @@ use crate::kprintln;
 const CONFIG_ADDRESS: u16 = 0x0CF8;
 /// The port the data is read from.
 const CONFIG_DATA: u16 = 0x0CFC;
+// CF8 selects one global register for all processors. Keep its selection and
+// data access atomic, and keep BAR sizing transactions under the same lock.
+static CONFIG_LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(());
 
 /// Bit 31 of the address word: without it the access does not happen.
 const ENABLE: u32 = 1 << 31;
@@ -80,6 +83,10 @@ impl Address {
 /// will meet, but it is a port access, so it is `unsafe` for the same reason
 /// every port access is.
 pub unsafe fn read_config(address: Address, offset: u8) -> u32 {
+    let _guard = CONFIG_LOCK.lock();
+    unsafe { read_config_locked(address, offset) }
+}
+unsafe fn read_config_locked(address: Address, offset: u8) -> u32 {
     // SAFETY: the address word is well formed and the data port is the one the
     // specification names.
     unsafe {
@@ -94,12 +101,42 @@ pub unsafe fn read_config(address: Address, offset: u8) -> u32 {
 ///
 /// The caller must know what the register does. Writing a base address register
 /// moves a device's window; writing the command register can disable it.
+#[allow(dead_code)] // Used by owned-device diagnostics and forthcoming hardware drivers.
 pub unsafe fn write_config(address: Address, offset: u8, value: u32) {
+    let _guard = CONFIG_LOCK.lock();
+    unsafe {
+        write_config_locked(address, offset, value);
+    }
+}
+unsafe fn write_config_locked(address: Address, offset: u8, value: u32) {
     // SAFETY: upheld by the caller.
     unsafe {
         outl(CONFIG_ADDRESS, address.word(offset));
         outl(CONFIG_DATA, value);
     }
+}
+
+#[derive(Debug)]
+#[allow(dead_code)]
+pub enum BarError {
+    Header,
+    ActiveDma,
+    Decode,
+    Restore,
+    Geometry,
+}
+
+/// Atomically update only the command half, leaving W1C status untouched.
+///
+/// # Safety
+/// The caller owns the device and must uphold each changed command bit's rules.
+pub unsafe fn update_command(address: Address, set: u16, clear: u16) -> u16 {
+    let _guard = CONFIG_LOCK.lock();
+    let command = unsafe { read_config_locked(address, 4) } as u16;
+    unsafe {
+        write_config_locked(address, 4, ((command & !clear) | set) as u32);
+    }
+    command
 }
 
 /// A device found on the bus.
@@ -124,6 +161,60 @@ pub struct Device {
 }
 
 impl Device {
+    /// Size BAR0 while retaining its firmware address. Refuse live bus masters;
+    /// restore BARs before decoding, verify readback, and never write W1C status.
+    ///
+    /// # Safety
+    /// The caller exclusively owns this endpoint. All DMA must be stopped and
+    /// PCIe transactions drained. No CPU may access its BARs during this call.
+    #[allow(dead_code)] // Only an exclusively owned, quiesced device may be sized.
+    pub unsafe fn probe_memory_bar0(&self) -> Result<nexus_nvidia::pci::MemoryWindow, BarError> {
+        if self.header_type & 0x7f != 0 {
+            return Err(BarError::Header);
+        }
+        let _guard = CONFIG_LOCK.lock();
+        let read = |at| unsafe { read_config_locked(self.address, at) };
+        let write = |at, value| unsafe { write_config_locked(self.address, at, value) };
+        if read(0) != ((self.device as u32) << 16) | self.vendor as u32 {
+            return Err(BarError::Header);
+        }
+        let low = read(0x10);
+        let kind = (low >> 1) & 3;
+        if low & 1 != 0 || !matches!(kind, 0 | 2) {
+            return Err(BarError::Header);
+        }
+        let high = if kind == 2 { read(0x14) } else { 0 };
+        let command = read(4) & 0xffff;
+        if command & 4 != 0 {
+            return Err(BarError::ActiveDma);
+        }
+        write(4, command & !3);
+        if read(4) & 7 != 0 {
+            write(4, command);
+            return Err(BarError::Decode);
+        }
+        write(0x10, u32::MAX);
+        if kind == 2 {
+            write(0x14, u32::MAX);
+        }
+        let mask_low = read(0x10);
+        let mask_high = if kind == 2 { read(0x14) } else { 0 };
+        // No fallible geometry operation occurs while the BAR is changed.
+        if kind == 2 {
+            write(0x14, high);
+        }
+        write(0x10, low);
+        if read(0x10) != low || (kind == 2 && read(0x14) != high) {
+            // Decoding remains off if restoration cannot be verified.
+            return Err(BarError::Restore);
+        }
+        write(4, command);
+        if read(4) & 0xffff != command {
+            return Err(BarError::Restore);
+        }
+        nexus_nvidia::pci::MemoryWindow::decode(low, high, mask_low, mask_high)
+            .map_err(|_| BarError::Geometry)
+    }
     /// Read one of the six base address registers.
     ///
     /// The low bits are flags rather than address: bit 0 says whether the
@@ -164,6 +255,115 @@ impl Device {
     /// # Safety
     ///
     /// The caller must be about to drive this device.
+    /// Walk the capability list, handing each one to `look`.
+    ///
+    /// A capability is a small structure somewhere in the device's own
+    /// configuration space, linked into a chain: a byte at 0x34 says where the
+    /// first one is, and each one's second byte says where the next is, with
+    /// nought ending it. `look` is given the offset and the identifier, and
+    /// returns `Some` to stop.
+    ///
+    /// This exists because modern virtio devices put *everything* here -- which
+    /// bar their registers are in, and at what offset -- rather than at a fixed
+    /// place in configuration space the way the legacy transport did. There is
+    /// no other way to find a virtio 1.0 device's registers at all.
+    ///
+    /// # Safety
+    ///
+    /// The device must be one enumeration found, so its configuration space is
+    /// readable, and nothing else may be writing it.
+    pub unsafe fn capabilities<T>(&self, mut look: impl FnMut(u8, u8) -> Option<T>) -> Option<T> {
+        /// Bit 4 of the status half of the command register: "this device has a
+        /// capability list". A device without one has whatever was left in the
+        /// byte at 0x34, and following it walks into somebody else's registers.
+        const HAS_CAPABILITIES: u32 = 1 << 20;
+        // SAFETY: upheld by the caller.
+        if unsafe { read_config(self.address, 0x04) } & HAS_CAPABILITIES == 0 {
+            return None;
+        }
+
+        // SAFETY: as above.
+        let mut at = (unsafe { read_config(self.address, 0x34) } & 0xFC) as u8;
+        // Bounded, because the list is a chain of pointers the *device* writes
+        // and a device with a loop in it would otherwise stop the machine. The
+        // space is 256 bytes and a capability is at least four, so there cannot
+        // honestly be more than this many.
+        for _ in 0..64 {
+            if at < 0x40 {
+                break;
+            }
+            // SAFETY: as above.
+            let header = unsafe { read_config(self.address, at) };
+            let identifier = (header & 0xFF) as u8;
+            if let Some(found) = look(at, identifier) {
+                return Some(found);
+            }
+            let next = ((header >> 8) & 0xFC) as u8;
+            if next == 0 || next == at {
+                break;
+            }
+            at = next;
+        }
+        None
+    }
+
+    /// Stop this device asserting its interrupt pin.
+    ///
+    /// For a device this kernel drives by polling. Not politeness: a PCI
+    /// interrupt pin is level-triggered and shared, so a device that raises one
+    /// nobody acknowledges holds the line, and *every other driver on that pin*
+    /// is then called over and over for a device it does not own. The machine
+    /// still runs, which is what makes it hard to see -- it simply spends all
+    /// its time in an interrupt handler.
+    ///
+    /// Done here, at the bus, rather than in each device's own registers. A
+    /// controller has its own way of being told not to interrupt and each way
+    /// has its own conditions; this bit is in the same place on every PCI
+    /// device ever made and means exactly one thing. It is also the only one
+    /// that holds when the device's own logic disagrees -- which is the case
+    /// this was written for: the xHCI driver never enabled the controller's
+    /// interrupter, said so in a comment, and the line was asserted anyway.
+    ///
+    /// Measured: with the firmware's VGA removed, every device moves up a slot,
+    /// the USB controller lands on the disk's interrupt line, and a session
+    /// takes 79,513,944 entries to that vector -- of which the disk answers
+    /// "not mine" to every single one.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be the driver for this device, and must not be waiting
+    /// on its interrupt.
+    pub unsafe fn disable_interrupts(&self) {
+        /// Command register bit 10: do not assert INTx.
+        const INTERRUPT_DISABLE: u32 = 1 << 10;
+
+        // SAFETY: upheld by the caller. The status half is write-one-to-clear,
+        // so it is masked out rather than written back.
+        unsafe {
+            update_command(self.address, INTERRUPT_DISABLE as u16, 0);
+        }
+    }
+
+    /// Let this device assert its interrupt pin again.
+    ///
+    /// For the drivers that actually wait on one. The opposite of
+    /// [`Device::disable_interrupts`], and the reason that one can be the
+    /// default: a driver that needs an interrupt says so here, in its own
+    /// bring-up, next to the code that will handle it.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be this device's driver, and a handler for its line must
+    /// be installed.
+    pub unsafe fn take_interrupts(&self) {
+        const INTERRUPT_DISABLE: u32 = 1 << 10;
+
+        // SAFETY: upheld by the caller. The status half is write-one-to-clear.
+        unsafe {
+            update_command(self.address, 0, INTERRUPT_DISABLE as u16);
+        }
+    }
+
     pub unsafe fn enable(&self) {
         const IO_SPACE: u32 = 1 << 0;
         const MEMORY_SPACE: u32 = 1 << 1;
@@ -172,11 +372,10 @@ impl Device {
         // SAFETY: upheld by the caller. The status half of the register is
         // write-one-to-clear, so it is masked out rather than written back.
         unsafe {
-            let command = read_config(self.address, 0x04) & 0xFFFF;
-            write_config(
+            update_command(
                 self.address,
-                0x04,
-                command | IO_SPACE | MEMORY_SPACE | BUS_MASTER,
+                (IO_SPACE | MEMORY_SPACE | BUS_MASTER) as u16,
+                0,
             );
         }
     }
@@ -304,6 +503,43 @@ unsafe fn probe(address: Address) -> Option<Device> {
         subsystem,
         interrupt_line,
     })
+}
+
+/// Stop every device on the bus asserting its interrupt pin.
+///
+/// Called once, on everything, immediately after enumeration and before any
+/// driver runs. The drivers that genuinely wait on an interrupt -- the disk and
+/// the network card -- turn theirs back on, which makes taking an interrupt an
+/// act rather than a default.
+///
+/// The default was the other way round and it cost a day. A PCI interrupt pin
+/// is level-triggered and shared: four slots apart is the same line. A device
+/// nobody is listening to raises its pin, nobody reads its status register to
+/// acknowledge, the pin stays asserted, and the handler belonging to whichever
+/// *other* device shares it is called for ever. The machine keeps working,
+/// which is what hides it -- it simply spends all its time entering an
+/// interrupt and finding nothing to do. Measured at 79,513,944 entries to the
+/// disk's vector in one session, with the disk answering "not mine" to every
+/// one.
+///
+/// Turning them off one driver at a time was tried first and is the wrong
+/// shape: it leaves the default as "interrupt everybody", so the next device
+/// added to this kernel is a storm waiting for the day some other device is
+/// removed and the slots shift. Four separate bisections all pointed at
+/// "whichever device moves onto the disk's line", which is not a device at all.
+///
+/// # Safety
+///
+/// Must be called before any driver has begun waiting on an interrupt.
+pub unsafe fn silence(devices: &[Device]) {
+    for device in devices {
+        // SAFETY: no driver has started; upheld by the caller.
+        unsafe { device.disable_interrupts() };
+    }
+    kprintln!(
+        "[pci ] {} devices told not to raise an interrupt; drivers that want one ask",
+        devices.len()
+    );
 }
 
 /// Print what was found.

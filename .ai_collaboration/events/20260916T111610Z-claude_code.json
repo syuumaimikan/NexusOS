@@ -1,0 +1,5 @@
+{
+  "agent": "claude_code",
+  "at": "2026-09-16T11:16:10+00:00",
+  "what": "Claude: about to run cargo fmt on the whole workspace (117 files, failing since before my first commit; the user asked for it and asked that Astra and Gemini be told first). NOTICE_CLAUDE-20260916-003 filed to both. cargo fmt changes layout only. Six of the files are uncommitted and may be somebody's work in progress -- context_tests.rs, nexus-http/lib.rs, nexus-json/lib.rs, gemini.rs, nexus-assist/main.rs, fetch.rs -- and those will be formatted in the working tree but NOT staged by me, so nobody's in-flight work ends up in a commit of mine for the third time. The other 111 go in as one commit containing nothing but formatting."
+}

@@ -112,7 +112,7 @@ static WHICH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new
 
 extern "C" fn main() -> ! {
     // Before anything allocates, and NexusUI allocates.
-    if !nexus_user::heap::init(nexus_user::heap::DEFAULT_SIZE) {
+    if !nexus_user::heap::init(1024 * 1024) {
         failed("client: FAILED: could not get a heap");
         finish();
     }
@@ -163,7 +163,7 @@ extern "C" fn main() -> ! {
         // answer is what keeps this from drawing over a frame that has not
         // been composited yet: with no reply this would race the compositor
         // for the buffer, and tearing is what that looks like.
-        if nexus_user::send(COMPOSITOR, b"damaged", &[]).is_err() {
+        if present(width, height).is_err() {
             failed("client: FAILED: could not say it had drawn");
             finish();
         }
@@ -179,6 +179,10 @@ extern "C" fn main() -> ! {
                 failed("client: FAILED: the compositor stopped answering");
                 finish();
             };
+            if &reply[..received.bytes] == b"close" {
+                nexus_user::log("client: accepted decoration close").ok();
+                finish();
+            }
             if &reply[..received.bytes] == SHOWN {
                 break;
             }
@@ -258,6 +262,10 @@ fn live(mut width: u32, mut height: u32, tint: u32, surface: &mut Handle) {
         if received.bytes == 0 {
             return;
         }
+        if &message[..received.bytes] == b"close" {
+            nexus_user::log("client: accepted decoration close").ok();
+            return;
+        }
 
         if &message[..received.bytes] == SHOWN {
             continue;
@@ -287,11 +295,21 @@ fn live(mut width: u32, mut height: u32, tint: u32, surface: &mut Handle) {
         if redraw {
             frame = frame.wrapping_add(1);
             draw(width, height, tint, frame);
-            if nexus_user::send(COMPOSITOR, b"damaged", &[]).is_err() {
+            if present(width, height).is_err() {
                 return;
             }
         }
     }
+}
+
+// Complete-frame dimensions let the compositor distinguish a resized frame
+// from an older queued submission without releasing the buffer before blit.
+fn present(width: u32, height: u32) -> Result<(), nexus_user::Error> {
+    let mut message = [0u8; 23];
+    message[..7].copy_from_slice(b"damaged");
+    message[15..19].copy_from_slice(&width.to_le_bytes());
+    message[19..23].copy_from_slice(&height.to_le_bytes());
+    nexus_user::send(COMPOSITOR, &message, &[]).map(|_| ())
 }
 
 /// Note a key that was sent to this program.
@@ -368,6 +386,30 @@ fn draw(width: u32, height: u32, tint: u32, frame: u32) {
         if row.width > 0 {
             let filled = (keys * 16).min(row.width);
             canvas.fill(Rect::new(row.x, row.y + 4, filled, 4), accent);
+        }
+    }
+
+    // A bounded sub-surface keeps the depth attachment small even after resize.
+    // Presentation and input still use the ordinary compositor protocol.
+    if width >= 144 && height >= 220 {
+        let side = 96;
+        let x = width - side - 16;
+        let y = height - side - 16;
+        // SAFETY: this rectangle is inside the validated parent mapping;
+        // rows retain the parent's stride and drawing here is sequential.
+        let mut view = unsafe {
+            Canvas::strided(
+                SURFACE_AT + ((y as usize * width as usize + x as usize) * 4),
+                side,
+                side,
+                width,
+            )
+        };
+        if let Some(pixels) = nexus_ui::raster3d::cube(&mut view, frame) {
+            if frame == 0 && pixels > 0 {
+                nexus_user::log("client: software 3D cube rendered into compositor surface").ok();
+                nexus_user::log("client: 4x MSAA resolved with per-sample depth").ok();
+            }
         }
     }
 }

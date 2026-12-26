@@ -1,0 +1,5 @@
+{
+  "agent": "claude_code",
+  "at": "2026-09-15T11:42:28+00:00",
+  "what": "Claude: 1b3cd51 swept docs/AI/README.md into a docs commit -- Astra's file, under ASTRA-DOCS-002. It was untracked and is committed unchanged (132 insertions, 0 deletions), so nothing was lost; it was still not mine to stage and 'git add docs/' was too wide. Not reverted, because reverting would delete their file from the repository."
+}

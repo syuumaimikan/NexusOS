@@ -1,0 +1,11 @@
+[package]
+name = "nexus-virgl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Command streams for the host's GPU, in virgl's protocol, and the small amount of matrix arithmetic it takes to fill them."
+
+[lib]
+name = "nexus_virgl"
+path = "src/lib.rs"

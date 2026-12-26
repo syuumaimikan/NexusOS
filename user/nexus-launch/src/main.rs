@@ -12,6 +12,9 @@
 //! no directory; it cannot read `BIN/` and would not know what is in it if it
 //! could.
 //!
+//! Existing window names/slots are supplied by the compositor. A selection
+//! sends a checked activation request; it never receives window handles.
+//!
 //! What it does is send four bytes to the compositor saying which of a fixed
 //! set of things somebody chose. The compositor decides whether to do it, which
 //! program that means, and what to lend it — exactly as it already does when
@@ -126,8 +129,83 @@ const ENTRIES: &[Entry] = &[
         grave: false,
     },
     Entry {
+        key: "shell.files",
+        tag: b"file",
+        grave: false,
+    },
+    Entry {
         key: "shell.assist",
         tag: b"asst",
+        grave: false,
+    },
+    Entry {
+        key: "shell.unpack",
+        tag: b"unpk",
+        grave: false,
+    },
+    Entry {
+        key: "shell.solid",
+        tag: b"sold",
+        grave: false,
+    },
+    Entry {
+        key: "shell.game",
+        tag: b"game",
+        grave: false,
+    },
+    Entry {
+        key: "shell.steam",
+        tag: b"stim",
+        grave: false,
+    },
+    Entry {
+        key: "shell.taskmgr",
+        tag: b"task",
+        grave: false,
+    },
+    Entry {
+        key: "shell.calc",
+        tag: b"calc",
+        grave: false,
+    },
+    Entry {
+        key: "shell.cube",
+        tag: b"cube",
+        grave: false,
+    },
+    Entry {
+        key: "shell.devmgr",
+        tag: b"devm",
+        grave: false,
+    },
+    Entry {
+        key: "shell.music",
+        tag: b"musi",
+        grave: false,
+    },
+    Entry {
+        key: "shell.paint",
+        tag: b"pain",
+        grave: false,
+    },
+    Entry {
+        key: "shell.archive",
+        tag: b"arch",
+        grave: false,
+    },
+    Entry {
+        key: "shell.netool",
+        tag: b"netw",
+        grave: false,
+    },
+    Entry {
+        key: "shell.probe",
+        tag: b"prob",
+        grave: false,
+    },
+    Entry {
+        key: "shell.fileprobe",
+        tag: b"fchk",
         grave: false,
     },
     Entry {
@@ -198,29 +276,75 @@ extern "C" fn main() -> ! {
     finish()
 }
 
+fn evaluate_calc(expr: &str) -> Option<i64> {
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return None;
+    }
+    let has_op = expr
+        .chars()
+        .any(|c| c == '+' || c == '-' || c == '*' || c == '/');
+    if !has_op {
+        return None;
+    }
+    for op in ['+', '-', '*', '/'] {
+        if let Some(pos) = expr.rfind(op) {
+            if pos == 0 {
+                continue;
+            }
+            let left_str = expr[..pos].trim();
+            let right_str = expr[pos + 1..].trim();
+            if let (Ok(left), Ok(right)) = (left_str.parse::<i64>(), right_str.parse::<i64>()) {
+                return match op {
+                    '+' => left.checked_add(right),
+                    '-' => left.checked_sub(right),
+                    '*' => left.checked_mul(right),
+                    '/' => {
+                        if right != 0 {
+                            left.checked_div(right)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
 /// The window.
 struct Launcher {
+    windows: Vec<OpenWindow>,
     /// What has been typed.
     typed: String,
     /// Which of the matches is under the cursor.
     at: usize,
-    /// Which entries match, as indices into [`ENTRIES`], best first.
+    /// Matching app indices followed by window indices, best first.
     matching: Vec<usize>,
     /// Still open.
     open: bool,
+    /// A request has been sent and the compositor has not confirmed it yet.
+    awaiting_acceptance: bool,
     /// What the machine looks like. Read once: this window is open for a few
     /// seconds and a person does not change the accent while using it.
     look: nexus_look::Look,
+    /// Calculated result if typed text is a math expression.
+    calc_result: Option<i64>,
 }
 
 impl Launcher {
     fn new() -> Self {
         let mut launcher = Self {
+            windows: Vec::new(),
             typed: String::new(),
             at: 0,
             matching: Vec::new(),
             open: true,
+            awaiting_acceptance: false,
             look: nexus_look::Look::default(),
+            calc_result: None,
         };
         launcher.narrow();
         launcher
@@ -228,6 +352,7 @@ impl Launcher {
 
     /// Work out which entries match what has been typed, best first.
     fn narrow(&mut self) {
+        self.calc_result = evaluate_calc(&self.typed);
         let wanted = self.typed.to_lowercase();
         let mut scored: Vec<(u8, usize)> = Vec::new();
 
@@ -252,6 +377,21 @@ impl Launcher {
             scored.push((rank, index));
         }
 
+        for (index, window) in self.windows.iter().enumerate() {
+            let name = window.name.to_lowercase();
+            let rank = if wanted.is_empty() {
+                1
+            } else if name.starts_with(&wanted) {
+                0
+            } else if name.contains(&wanted) {
+                1
+            } else if is_subsequence(&wanted, &name) {
+                2
+            } else {
+                continue;
+            };
+            scored.push((rank, ENTRIES.len() + index));
+        }
         scored.sort_by_key(|(rank, index)| (*rank, *index));
         self.matching = scored.into_iter().map(|(_, index)| index).collect();
         // The cursor cannot point past the end of a list that has just got
@@ -260,8 +400,26 @@ impl Launcher {
         self.at = self.at.min(self.matching.len().saturating_sub(1));
     }
 
-    /// Ask for whatever is under the cursor, and close.
+    /// Ask for whatever is under the cursor. The compositor closes this
+    /// window with an acknowledgement after it has consumed the request.
     fn choose(&mut self) -> bool {
+        if let Some(window) = self
+            .matching
+            .get(self.at)
+            .and_then(|index| index.checked_sub(ENTRIES.len()))
+            .and_then(|index| self.windows.get(index))
+        {
+            let mut request = [0u8; 8];
+            request[..4].copy_from_slice(b"pick");
+            request[4..].copy_from_slice(&window.slot.to_le_bytes());
+            if nexus_user::send(COMPOSITOR, &request, &[]).is_err() {
+                failed("launch: FAILED: window switch could not be sent");
+            } else {
+                nexus_user::log("launch: asked to switch to an open window").ok();
+            }
+            self.awaiting_acceptance = true;
+            return true;
+        }
         let Some(entry) = self.matching.get(self.at).and_then(|at| ENTRIES.get(*at)) else {
             return false;
         };
@@ -278,7 +436,7 @@ impl Launcher {
         }
         // Closed either way. A launcher that stayed open after choosing would
         // be a launcher sitting on top of the thing it had just started.
-        self.open = false;
+        self.awaiting_acceptance = true;
         true
     }
 
@@ -293,8 +451,15 @@ impl Launcher {
     }
 }
 
-/// Whether every character of `wanted` appears in `name`, in order.
+/// A compositor-supplied window name and slot, without window capabilities.
+struct OpenWindow {
+    slot: u32,
+    name: String,
+    away: bool,
+}
+
 ///
+/// Whether every character of `wanted` appears in `name`, in order.
 /// What makes `tl` find "Terminal". Compares by `char` rather than by byte, so
 /// a Japanese name is matched a character at a time rather than a third of a
 /// character at a time.
@@ -306,49 +471,78 @@ fn is_subsequence(wanted: &str, name: &str) -> bool {
 }
 
 impl App for Launcher {
+    fn message(&mut self, bytes: &[u8]) -> bool {
+        if bytes == b"accepted" && self.awaiting_acceptance {
+            self.open = false;
+            return true;
+        }
+        if bytes == b"wclr" {
+            self.windows.clear();
+            self.narrow();
+            return true;
+        }
+        if bytes.len() >= 9 && bytes.starts_with(b"wrow") {
+            let slot = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            if slot >= 8 {
+                return false;
+            }
+            let Ok(name) = core::str::from_utf8(&bytes[9..]) else {
+                return false;
+            };
+            self.windows.retain(|window| window.slot != slot);
+            self.windows.push(OpenWindow {
+                slot,
+                name: String::from(name),
+                away: bytes[8] != 0,
+            });
+            self.narrow();
+            return true;
+        }
+        false
+    }
     fn draw(&mut self, canvas: &mut Canvas) {
-        canvas.set_text_style(
-            nexus_ui::font::Face::parse(Some(self.look.font.name())),
-            self.look.smooth,
-        );
-        let top = Colour(self.look.top.packed());
-        let bottom = Colour(self.look.bottom.packed());
+        canvas.set_layer(true);
+        canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
         let accent = Colour(self.look.accent.packed());
-        let ink = Colour::rgb(0xE6, 0xEC, 0xF5);
-        let quiet = Colour::rgb(0x8A, 0x9A, 0xB4);
-        let grave = Colour::rgb(0xE0, 0x90, 0x80);
+        let ink = Colour(0x00333c57);
+        let quiet = Colour(0x006c7490);
+        let grave = Colour(0x00b34e68);
 
-        canvas.gradient(canvas.bounds(), top, bottom);
-        let area = canvas.bounds().inset(PAD);
-
-        // The line being typed, with a block for a cursor. A caret drawn as a
-        // thin line would be a caret nobody can see at this size.
-        let field = Rect::new(area.x, area.y, area.width, nexus_ui::LINE_HEIGHT + PAD);
-        canvas.panel(
-            field,
-            5,
-            Colour(
-                self.look
-                    .top
-                    .towards(nexus_look::Colour::new(0, 0, 0), 40)
-                    .packed(),
-            ),
-            accent,
+        canvas.fill(canvas.bounds(), Colour(0xb8f6f4ff));
+        // The compositor owns the first 32 rows for its title decoration.
+        let bounds = canvas.bounds();
+        let area = Rect::new(
+            PAD,
+            32 + PAD,
+            bounds.width.saturating_sub(PAD * 2),
+            bounds.height.saturating_sub(32 + PAD * 2),
         );
-        let baseline = field.y + PAD / 2;
-        let width = canvas.text(field.x + PAD / 2, baseline, &self.typed, ink);
+        let field = Rect::new(area.x, area.y, area.width, 42);
+        canvas.fill_rounded(field, 12, Colour(0xd8ffffff));
+        canvas.fill_rounded(Rect::new(field.x + 12, field.y + 12, 13, 13), 6, quiet);
+        canvas.fill_rounded(
+            Rect::new(field.x + 14, field.y + 14, 9, 9),
+            4,
+            Colour(0x00f7f6ff),
+        );
+        canvas.fill(Rect::new(field.x + 24, field.y + 24, 5, 2), quiet);
+        let baseline = field.y + 13;
+        // Keep the caret inside the field even after a long query.
+        let mut visible = self.typed.as_str();
+        while nexus_ui::measure(visible) > field.width.saturating_sub(58) {
+            let Some(letter) = visible.chars().next() else {
+                break;
+            };
+            visible = &visible[letter.len_utf8()..];
+        }
+        let width = canvas.text(field.x + 38, baseline, visible, ink);
         canvas.fill(
-            Rect::new(
-                field.x + PAD / 2 + width + 1,
-                baseline,
-                8,
-                nexus_ui::LINE_HEIGHT,
-            ),
+            Rect::new(field.x + 38 + width + 1, baseline, 2, nexus_ui::LINE_HEIGHT),
             accent,
         );
         if self.typed.is_empty() {
             canvas.text(
-                field.x + PAD / 2 + 12,
+                field.x + 44,
                 baseline,
                 nexus_i18n::text("launch.hint"),
                 quiet,
@@ -356,32 +550,74 @@ impl App for Launcher {
         }
 
         // The matches, one per row, with the one under the cursor picked out.
-        let row = nexus_ui::LINE_HEIGHT + 8;
+        let row = 38;
         let mut y = field.y + field.height + PAD;
-        for (place, index) in self.matching.iter().enumerate() {
-            if y + row > area.y + area.height {
+        let rows = area.height.saturating_sub(field.height + PAD + 28) / row;
+        let start = self.at.saturating_sub(rows.saturating_sub(1) as usize);
+        if let Some(calc) = self.calc_result {
+            let here = Rect::new(area.x, y, area.width, row);
+            canvas.fill_rounded(here, 10, Colour(0x00f0f4fc));
+            canvas.fill_rounded(
+                Rect::new(here.x + 8, here.y + 7, 24, 24),
+                7,
+                Colour::rgb(70, 150, 230),
+            );
+            canvas.text(here.x + 15, here.y + 11, "=", Colour(0x00ffffff));
+            canvas.text(here.x + 44, here.y + 11, &alloc::format!("= {calc}"), ink);
+            if here.width > 240 {
+                canvas.text(
+                    here.x + here.width.saturating_sub(70),
+                    here.y + 11,
+                    "[Calc]",
+                    quiet,
+                );
+            }
+            y += row;
+        }
+
+        for (place, index) in self.matching.iter().enumerate().skip(start) {
+            if y + row > area.y + area.height.saturating_sub(28) {
                 break;
             }
-            let Some(entry) = ENTRIES.get(*index) else {
+            let (name, dangerous, detail) = if let Some(entry) = ENTRIES.get(*index) {
+                (nexus_i18n::text(entry.key), entry.grave, "")
+            } else if let Some(window) = self.windows.get(index.saturating_sub(ENTRIES.len())) {
+                (
+                    window.name.as_str(),
+                    false,
+                    if window.away {
+                        "Restore window"
+                    } else {
+                        "Open window"
+                    },
+                )
+            } else {
                 continue;
             };
             let here = Rect::new(area.x, y, area.width, row);
             if place == self.at {
-                canvas.fill_rounded(here, 4, accent);
+                canvas.fill_rounded(here, 10, Colour(0x00e2ddfa));
             }
-            let colour = if place == self.at {
-                Colour::rgb(0x08, 0x10, 0x20)
-            } else if entry.grave {
-                grave
-            } else {
-                ink
-            };
+            let colour = if dangerous { grave } else { ink };
+            canvas.fill_rounded(Rect::new(here.x + 8, here.y + 7, 24, 24), 7, accent);
             canvas.text(
-                here.x + PAD / 2,
-                here.y + 4,
-                nexus_i18n::text(entry.key),
-                colour,
+                here.x + 15,
+                here.y + 11,
+                if dangerous { "!" } else { ">" },
+                Colour(0x00ffffff),
             );
+            canvas.text(here.x + 44, here.y + 11, name, colour);
+            if !detail.is_empty() && here.width > 300 {
+                canvas.text(here.x + here.width - 136, here.y + 11, detail, quiet);
+            } else if here.width > 340 {
+                let badge = if dangerous { "[System]" } else { "[App]" };
+                canvas.text(
+                    here.x + here.width.saturating_sub(70),
+                    here.y + 11,
+                    badge,
+                    quiet,
+                );
+            }
             y += row;
         }
 
@@ -405,6 +641,9 @@ impl App for Launcher {
     fn key(&mut self, key: Key) -> bool {
         match key {
             Key::Character(letter) => {
+                if self.typed.chars().count() >= 128 {
+                    return false;
+                }
                 self.typed.push(letter);
                 self.narrow();
                 true

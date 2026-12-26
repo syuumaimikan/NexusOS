@@ -19,6 +19,15 @@ bench = false
 [dependencies]
 nexus-user = { path = "../nexus-user" }
 nexus-ai-core = { path = "../../shared/nexus-ai" }
+nexus-http = { path = "../../shared/nexus-http" }
+nexus-tls = { path = "../../shared/nexus-tls" }
+nexus-json = { path = "../../shared/nexus-json" }
+
+[[bin]]
+name = "nexus-gemini"
+path = "src/gemini.rs"
+test = false
+bench = false
 
 [features]
 model = ["nexus-ai-core/model"]

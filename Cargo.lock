@@ -17,6 +17,9 @@ name = "nexus-ai"
 version = "0.1.0"
 dependencies = [
  "nexus-ai-core",
+ "nexus-http",
+ "nexus-json",
+ "nexus-tls",
  "nexus-user",
 ]
 
@@ -25,6 +28,33 @@ name = "nexus-ai-core"
 version = "0.1.0"
 dependencies = [
  "libm",
+]
+
+[[package]]
+name = "nexus-api"
+version = "0.1.0"
+dependencies = [
+ "nexus-machine",
+ "nexus-user",
+ "nexus-utf8",
+]
+
+[[package]]
+name = "nexus-archive"
+version = "0.1.0"
+dependencies = [
+ "nexus-inflate",
+]
+
+[[package]]
+name = "nexus-archiver"
+version = "0.1.0"
+dependencies = [
+ "nexus-archive",
+ "nexus-i18n",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-window",
 ]
 
 [[package]]
@@ -39,6 +69,7 @@ dependencies = [
  "nexus-look",
  "nexus-machine",
  "nexus-netclient",
+ "nexus-time",
  "nexus-tls",
  "nexus-ui",
  "nexus-update",
@@ -68,6 +99,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-calc"
+version = "0.1.0"
+dependencies = [
+ "nexus-i18n",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-window",
+]
+
+[[package]]
 name = "nexus-client"
 version = "0.1.0"
 dependencies = [
@@ -86,7 +127,14 @@ dependencies = [
 name = "nexus-compositor"
 version = "0.1.0"
 dependencies = [
+ "nexus-config",
+ "nexus-crypto",
+ "nexus-i18n",
+ "nexus-look",
+ "nexus-time",
+ "nexus-ui",
  "nexus-user",
+ "nexus-virgl",
 ]
 
 [[package]]
@@ -94,8 +142,48 @@ name = "nexus-config"
 version = "0.1.0"
 
 [[package]]
+name = "nexus-control"
+version = "0.1.0"
+dependencies = [
+ "nexus-config",
+ "nexus-i18n",
+ "nexus-look",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-window",
+]
+
+[[package]]
+name = "nexus-count"
+version = "0.1.0"
+dependencies = [
+ "nexus-user",
+]
+
+[[package]]
 name = "nexus-crypto"
 version = "0.1.0"
+
+[[package]]
+name = "nexus-cube"
+version = "0.1.0"
+dependencies = [
+ "nexus-i18n",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-virgl",
+ "nexus-window",
+]
+
+[[package]]
+name = "nexus-devmgr"
+version = "0.1.0"
+dependencies = [
+ "nexus-i18n",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-window",
+]
 
 [[package]]
 name = "nexus-dns"
@@ -103,6 +191,16 @@ version = "0.1.0"
 
 [[package]]
 name = "nexus-edit"
+version = "0.1.0"
+dependencies = [
+ "nexus-i18n",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-window",
+]
+
+[[package]]
+name = "nexus-files"
 version = "0.1.0"
 dependencies = [
  "nexus-i18n",
@@ -121,6 +219,28 @@ dependencies = [
 
 [[package]]
 name = "nexus-font"
+version = "0.1.0"
+
+[[package]]
+name = "nexus-game"
+version = "0.1.0"
+dependencies = [
+ "nexus-i18n",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-window",
+]
+
+[[package]]
+name = "nexus-guest"
+version = "0.1.0"
+dependencies = [
+ "nexus-spirv",
+ "nexus-virgl",
+]
+
+[[package]]
+name = "nexus-guest32"
 version = "0.1.0"
 
 [[package]]
@@ -179,7 +299,9 @@ dependencies = [
 name = "nexus-install"
 version = "0.1.0"
 dependencies = [
+ "nexus-api",
  "nexus-pkg",
+ "nexus-update",
  "nexus-user",
 ]
 
@@ -193,13 +315,19 @@ version = "0.1.0"
 dependencies = [
  "nexus-abi",
  "nexus-config",
+ "nexus-crypto",
  "nexus-font",
  "nexus-i18n",
  "nexus-look",
  "nexus-mm",
  "nexus-net",
+ "nexus-nvidia",
  "nexus-time",
 ]
+
+[[package]]
+name = "nexus-lang"
+version = "0.1.0"
 
 [[package]]
 name = "nexus-launch"
@@ -221,6 +349,13 @@ name = "nexus-look"
 version = "0.1.0"
 
 [[package]]
+name = "nexus-ls"
+version = "0.1.0"
+dependencies = [
+ "nexus-user",
+]
+
+[[package]]
 name = "nexus-machine"
 version = "0.1.0"
 
@@ -229,6 +364,16 @@ name = "nexus-mm"
 version = "0.1.0"
 dependencies = [
  "nexus-abi",
+]
+
+[[package]]
+name = "nexus-music"
+version = "0.1.0"
+dependencies = [
+ "nexus-i18n",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-window",
 ]
 
 [[package]]
@@ -243,6 +388,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-netool"
+version = "0.1.0"
+dependencies = [
+ "nexus-i18n",
+ "nexus-netclient",
+ "nexus-netscan",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-window",
+]
+
+[[package]]
+name = "nexus-netscan"
+version = "0.1.0"
+
+[[package]]
+name = "nexus-nex"
+version = "0.1.0"
+dependencies = [
+ "nexus-api",
+ "nexus-lang",
+ "nexus-user",
+]
+
+[[package]]
+name = "nexus-nvidia"
+version = "0.1.0"
+dependencies = [
+ "nexus-crypto",
+]
+
+[[package]]
 name = "nexus-pack"
 version = "0.1.0"
 dependencies = [
@@ -251,11 +428,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-paint"
+version = "0.1.0"
+dependencies = [
+ "nexus-i18n",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-window",
+]
+
+[[package]]
 name = "nexus-pkg"
 version = "0.1.0"
 dependencies = [
  "nexus-crypto",
 ]
+
+[[package]]
+name = "nexus-probe"
+version = "0.1.0"
+
+[[package]]
+name = "nexus-render3d"
+version = "0.1.0"
 
 [[package]]
 name = "nexus-roots"
@@ -306,6 +501,29 @@ name = "nexus-shellwords"
 version = "0.1.0"
 
 [[package]]
+name = "nexus-solid"
+version = "0.1.0"
+dependencies = [
+ "nexus-render3d",
+ "nexus-user",
+]
+
+[[package]]
+name = "nexus-spirv"
+version = "0.1.0"
+
+[[package]]
+name = "nexus-steam"
+version = "0.1.0"
+dependencies = [
+ "nexus-abi",
+ "nexus-i18n",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-window",
+]
+
+[[package]]
 name = "nexus-store"
 version = "0.1.0"
 dependencies = [
@@ -321,9 +539,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-taskmgr"
+version = "0.1.0"
+dependencies = [
+ "nexus-api",
+ "nexus-i18n",
+ "nexus-machine",
+ "nexus-ui",
+ "nexus-user",
+ "nexus-window",
+]
+
+[[package]]
 name = "nexus-term"
 version = "0.1.0"
 dependencies = [
+ "nexus-abi",
+ "nexus-api",
  "nexus-config",
  "nexus-dns",
  "nexus-i18n",
@@ -334,6 +566,13 @@ dependencies = [
  "nexus-shellwords",
  "nexus-time",
  "nexus-ui",
+ "nexus-user",
+]
+
+[[package]]
+name = "nexus-text"
+version = "0.1.0"
+dependencies = [
  "nexus-user",
 ]
 
@@ -353,6 +592,17 @@ name = "nexus-ui"
 version = "0.1.0"
 dependencies = [
  "nexus-font",
+]
+
+[[package]]
+name = "nexus-unpack"
+version = "0.1.0"
+dependencies = [
+ "nexus-abi",
+ "nexus-api",
+ "nexus-archive",
+ "nexus-inflate",
+ "nexus-user",
 ]
 
 [[package]]
@@ -378,6 +628,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-utf8"
+version = "0.1.0"
+
+[[package]]
 name = "nexus-view"
 version = "0.1.0"
 dependencies = [
@@ -388,6 +642,10 @@ dependencies = [
  "nexus-user",
  "nexus-window",
 ]
+
+[[package]]
+name = "nexus-virgl"
+version = "0.1.0"
 
 [[package]]
 name = "nexus-wall"

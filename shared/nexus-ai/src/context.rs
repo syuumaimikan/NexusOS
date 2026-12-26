@@ -109,6 +109,29 @@ pub struct Report {
     pub over_budget: usize,
 }
 
+/// Non-sensitive category only; never retains a matching value or input text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedactionReason {
+    ClassifiedSecret,
+    Password,
+    ApiKey,
+    AccessToken,
+    RefreshToken,
+    Secret,
+    Authorization,
+    Bearer,
+    PrivateKey,
+    SkPrefix,
+    GhpPrefix,
+    GithubPatPrefix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Redaction {
+    pub input_index: usize,
+    pub reason: RedactionReason,
+}
+
 /// Owns only selected text, with no logging, persistence or unbounded history.
 /// Drop/clear overwrite its buffer; this does not erase caller-owned inputs or
 /// compiler/stack copies and is not a cryptographic memory-erasure guarantee.
@@ -119,6 +142,7 @@ pub struct Context {
     count: usize,
     tokens: usize,
     report: Report,
+    redactions: [Option<Redaction>; MAX_ENTRIES],
 }
 
 impl Context {
@@ -145,6 +169,7 @@ impl Context {
             count: 0,
             tokens: 0,
             report: Report::default(),
+            redactions: [None; MAX_ENTRIES],
         };
         let mut order = [0; MAX_ENTRIES];
         let mut eligible = 0;
@@ -162,9 +187,18 @@ impl Context {
                 output.report.filtered += 1;
                 continue;
             }
-            if entry.sensitivity == Sensitivity::Secret || contains_secret(entry.text) {
+            let reason = if entry.sensitivity == Sensitivity::Secret {
+                Some(RedactionReason::ClassifiedSecret)
+            } else {
+                secret_reason(entry.text)
+            };
+            if let Some(reason) = reason {
                 // Omit the WHOLE entry: no partial credential value, prefix or
                 // key survives. Classification remains the primary protection.
+                output.redactions[output.report.redacted] = Some(Redaction {
+                    input_index: i,
+                    reason,
+                });
                 output.report.redacted += 1;
                 continue;
             }
@@ -226,9 +260,20 @@ impl Context {
     pub fn report(&self) -> Report {
         self.report
     }
+    /// Input order, one reason per redacted entry. Earlier policy exclusions
+    /// remain `filtered` and are never scanned for marker diagnostics.
+    pub fn redactions(&self) -> impl Iterator<Item = &Redaction> {
+        self.redactions[..self.report.redacted].iter().flatten()
+    }
     pub fn clear(&mut self) {
-        self.bytes.fill(0);
+        for byte in &mut self.bytes {
+            // SAFETY: byte is a valid, exclusively borrowed byte of our owned
+            // buffer. Volatile prevents removing the write after its last use.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         self.selected.fill(None);
+        self.redactions.fill(None);
         self.len = 0;
         self.count = 0;
         self.tokens = 0;
@@ -242,35 +287,54 @@ impl Drop for Context {
 }
 
 fn rank(entry: &Entry<'_>) -> (u8, u8, u64) {
+    // Newer observations win when priority and relevance are equal.
     (entry.priority, entry.relevance, entry.collected_ms)
 }
 
 /// Defense in depth, deliberately conservative. Not a general secret detector.
 /// Unknown/unlabelled secrets must be marked Secret by the trusted collector.
-fn contains_secret(text: &str) -> bool {
-    const MARKERS: &[&[u8]] = &[
-        b"password",
-        b"passwd",
-        b"api_key",
-        b"api-key",
-        b"apikey",
-        b"access_token",
-        b"refresh_token",
-        b"secret",
-        b"authorization",
-        b"bearer ",
-        b"private key",
-        b"sk-",
-        b"ghp_",
-        b"github_pat_",
-        "パスワード".as_bytes(),
-        "秘密鍵".as_bytes(),
+fn secret_reason(text: &str) -> Option<RedactionReason> {
+    use RedactionReason::*;
+    const WORDS: &[(&[u8], RedactionReason)] = &[
+        (b"password", Password),
+        (b"passwd", Password),
+        (b"api_key", ApiKey),
+        (b"api-key", ApiKey),
+        (b"apikey", ApiKey),
+        (b"access_token", AccessToken),
+        (b"refresh_token", RefreshToken),
+        (b"secret", Secret),
+        (b"authorization", Authorization),
+        (b"bearer ", Bearer),
+        (b"private key", PrivateKey),
+        ("パスワード".as_bytes(), Password),
+        ("秘密鍵".as_bytes(), PrivateKey),
     ];
-    MARKERS.iter().any(|marker| {
-        text.as_bytes()
+    const PREFIXES: &[(&[u8], RedactionReason)] = &[
+        (b"sk-", SkPrefix),
+        (b"ghp_", GhpPrefix),
+        (b"github_pat_", GithubPatPrefix),
+    ];
+    let bytes = text.as_bytes();
+    for &(marker, reason) in WORDS {
+        if bytes
             .windows(marker.len())
             .any(|window| window.eq_ignore_ascii_case(marker))
-    })
+        {
+            return Some(reason);
+        }
+    }
+    for &(marker, reason) in PREFIXES {
+        if bytes.windows(marker.len()).enumerate().any(|(at, window)| {
+            window.eq_ignore_ascii_case(marker)
+                && (at == 0
+                    || !(bytes[at - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[at - 1], b'-' | b'_')))
+        }) {
+            return Some(reason);
+        }
+    }
+    None
 }
 
 /// Constructed only by Runtime after two observations pass verification.

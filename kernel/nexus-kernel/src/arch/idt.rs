@@ -26,6 +26,14 @@ pub const IRQ_BASE: u8 = 32;
 /// Interrupt gates clear `IF` on entry, so a handler does not have to defend
 /// against being re-entered by another device interrupt.
 const INTERRUPT_GATE: u8 = 0x8E;
+/// The same, at privilege level 3: a gate ring 3 may take with `int`.
+///
+/// Every other vector here is either raised by the processor or by a device,
+/// and a program that could invoke one of those with `int` could fabricate a
+/// page fault or a timer tick. This one is different on purpose: `int 0x80` is
+/// how a thirty-two bit Linux program makes a system call, so it has to be
+/// reachable from ring 3 and nothing else does.
+const USER_INTERRUPT_GATE: u8 = 0xEE;
 
 /// One 16-byte IDT entry.
 #[repr(C)]
@@ -58,12 +66,17 @@ impl Entry {
 
     /// Point this entry at `handler`, optionally on IST slot `ist`.
     fn set_handler(&mut self, handler: u64, ist: u16) {
+        self.set_handler_at(handler, ist, INTERRUPT_GATE);
+    }
+
+    /// The same, with the privilege level spelled out.
+    fn set_handler_at(&mut self, handler: u64, ist: u16, flags: u8) {
         self.offset_low = handler as u16;
         self.offset_mid = (handler >> 16) as u16;
         self.offset_high = (handler >> 32) as u32;
         self.selector = KERNEL_CODE_SELECTOR;
         self.ist = (ist & 0x7) as u8;
-        self.flags = INTERRUPT_GATE;
+        self.flags = flags;
         self.reserved = 0;
     }
 }
@@ -91,6 +104,21 @@ impl InterruptDescriptorTable {
     /// push an error code need a handler that takes one.
     pub unsafe fn set_handler(&mut self, vector: u8, handler: *const ()) {
         self.entries[vector as usize].set_handler(handler as u64, 0);
+    }
+
+    /// Install `handler` on `vector`, reachable from ring 3.
+    ///
+    /// For `int 0x80` and nothing else. A vector a program may invoke is a
+    /// vector a program may *fake*, so the only one that should carry this is
+    /// one whose whole purpose is to be invoked deliberately.
+    ///
+    /// # Safety
+    ///
+    /// See [`InterruptDescriptorTable::set_handler`]. The handler must be
+    /// prepared to be entered from ring 3 at any moment, with any register
+    /// state, by a program that is not to be trusted.
+    pub unsafe fn set_user_handler(&mut self, vector: u8, handler: *const ()) {
+        self.entries[vector as usize].set_handler_at(handler as u64, 0, USER_INTERRUPT_GATE);
     }
 
     /// Install `handler` on `vector`, switching to Interrupt Stack Table slot
@@ -194,12 +222,28 @@ impl KernelGs {
         let from_user = frame.code_segment & 3 == 3;
         if from_user {
             FROM_USER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        // NMI can arrive after SWAPGS on exit or while a TLS selector reload
+        // temporarily replaces the active kernel GS base. In both cases CS is
+        // still ring zero. The inactive kernel MSR, rather than CS alone,
+        // identifies the matching swap required for the handler.
+        let swapped = from_user
+            || unsafe {
+                let active = super::syscall::read_msr(0xc000_0101);
+                active >> 63 == 0
+                    && kernel_base_is_inactive(active, super::syscall::read_msr(0xc000_0102))
+            };
+        if swapped {
             // SAFETY: entered from ring 3, so the kernel's base is the
             // inactive one; `Drop` performs the matching swap.
             unsafe { super::percpu::swap_gs() };
         }
-        Self(from_user)
+        Self(swapped)
     }
+}
+
+fn kernel_base_is_inactive(active: u64, inactive: u64) -> bool {
+    active >> 63 == 0 && inactive >> 63 != 0
 }
 
 impl Drop for KernelGs {
@@ -218,6 +262,14 @@ impl Drop for KernelGs {
 /// that triple-faults on the first interrupt with nothing to say about why.
 /// Run at boot rather than under `cargo test`; see [`crate::selftest`].
 pub fn layout_self_test() -> Result<(), &'static str> {
+    let kernel = 0xffff_8000_1234_0000;
+    if !kernel_base_is_inactive(0x1234, kernel)
+        || kernel_base_is_inactive(kernel, 0x1234)
+        || kernel_base_is_inactive(kernel, kernel)
+        || kernel_base_is_inactive(0, 0)
+    {
+        return Err("NMI GS transition detection is inconsistent");
+    }
     if size_of::<Entry>() != 16 || size_of::<InterruptDescriptorTable>() != 16 * 256 {
         return Err("a descriptor or the table is not the size the architecture defines");
     }
