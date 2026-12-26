@@ -1529,6 +1529,18 @@ mod tests {
     }
 
     #[test]
+    fn display_inline_on_a_block_flows_its_spans() {
+        // `display: inline` on a block element marks its spans inline so a
+        // renderer can flow them alongside neighbouring content instead of
+        // giving them a line of their own.
+        let document = parse(r#"<p style="display: inline">flowing <b>text</b></p>"#);
+        assert_eq!(document.blocks.len(), 1);
+        let spans = document.blocks[0].spans();
+        assert!(!spans.is_empty());
+        assert!(spans.iter().all(|s| s.style.display == Some(Display::Inline)));
+    }
+
+    #[test]
     fn inline_style_attribute_overrides_stylesheet() {
         let document = parse(
             "<style>p { color: red }</style>\

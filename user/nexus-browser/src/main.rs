@@ -1880,7 +1880,7 @@ impl Browser {
             return lines;
         }
 
-        for block in &self.document.blocks {
+        'blocks: for block in &self.document.blocks {
             match block {
                 Block::Rule => {
                     lines.push(text_line(
@@ -2174,15 +2174,26 @@ impl Browser {
                     let p = style.padding.unwrap_or(0);
                     let b = style.border.unwrap_or(0);
                     let line_h = nexus_ui::LINE_HEIGHT;
-                    // Top margin, padding, border.
-                    for _ in 0..m / line_h {
-                        lines.push(blank());
-                    }
-                    for _ in 0..p / line_h {
-                        lines.push(blank());
-                    }
-                    if b > 0 {
-                        lines.push(border_line(width, b, border_col));
+                    // A paragraph whose every span is inline flows with the
+                    // content before it instead of starting a new line, when the
+                    // stylesheet asks for `display: inline` on a block element.
+                    // It keeps the vertical stack for everything else.
+                    let is_inline_para = !spans.is_empty()
+                        && spans.iter().all(|s| s.style.display == Some(Display::Inline))
+                        && m == 0
+                        && p == 0
+                        && b == 0;
+                    // Top margin, padding, border (skipped for inline paragraphs).
+                    if !is_inline_para {
+                        for _ in 0..m / line_h {
+                            lines.push(blank());
+                        }
+                        for _ in 0..p / line_h {
+                            lines.push(blank());
+                        }
+                        if b > 0 {
+                            lines.push(border_line(width, b, border_col));
+                        }
                     }
                     // Content: inline spans share a line; block-level spans or a
                     // line that would overflow start a new line.
@@ -2190,6 +2201,68 @@ impl Browser {
                     let mut line_parts: Vec<LinePart> = Vec::new();
                     let mut line_x: u32 = p;
                     let mut line_has_content = false;
+                    // When flowing inline onto the previous line, adopt its parts
+                    // so the text continues where the last line left off.
+                    if is_inline_para {
+                        if let Some(last) = lines.last() {
+                            if last.x == p {
+                                let used = line_used_width(&last.parts);
+                                let remaining = content_w.saturating_sub(used);
+                                // Build this paragraph's parts and check whether
+                                // they all fit on the previous line.
+                                let mut para_parts: Vec<(LinePart, u32)> = Vec::new();
+                                let mut para_w: u32 = 0;
+                                let mut fits = true;
+                                let mut check_links = link_number;
+                                for span in spans {
+                                    let link_prefix = match &span.link {
+                                        Some(href) => {
+                                            check_links += 1;
+                                            if check_links <= MAX_NUMBERED {
+                                                format!("[{check_links}]")
+                                            } else {
+                                                String::new()
+                                            }
+                                        }
+                                        None => String::new(),
+                                    };
+                                    let full_text = if link_prefix.is_empty() {
+                                        span.text.clone()
+                                    } else {
+                                        format!("{link_prefix}{}", span.text)
+                                    };
+                                    let part_w = nexus_ui::measure(&full_text);
+                                    if para_w + part_w > remaining {
+                                        fits = false;
+                                        break;
+                                    }
+                                    para_parts.push((
+                                        LinePart::Text {
+                                            text: full_text,
+                                            scale: 1,
+                                            colour: span
+                                                .style
+                                                .color
+                                                .map(Colour)
+                                                .unwrap_or(col),
+                                            underline: span.style.underline,
+                                        },
+                                        part_w,
+                                    ));
+                                    para_w += part_w;
+                                }
+                                if fits {
+                                    let last_idx = lines.len() - 1;
+                                    for (part, _) in para_parts {
+                                        lines[last_idx].parts.push(part);
+                                    }
+                                    // Nothing more to do for this paragraph: it
+                                    // flowed into the line above.
+                                    continue 'blocks;
+                                }
+                            }
+                        }
+                    }
                     macro_rules! flush_line {
                         () => {
                             if line_has_content {
@@ -2525,6 +2598,16 @@ fn border_line(width: u32, thickness: u32, colour: Colour) -> Line {
     }
 }
 
+/// How much horizontal space a line's parts already occupy, measured from the
+/// line's own `x`. Parts are drawn left to right, so the sum of their widths is
+/// the cursor the next part would start from.
+fn line_used_width(parts: &[LinePart]) -> u32 {
+    parts.iter().map(|part| match part {
+        LinePart::Text { text, scale, .. } => nexus_ui::measure(text) * scale,
+        LinePart::Picture { width, .. } => *width,
+        LinePart::Border { width, .. } => *width,
+    }).sum()
+}
 
 /// The text of every run, joined.
 fn join(spans: &[nexus_html::Span]) -> String {
