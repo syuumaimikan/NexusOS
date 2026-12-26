@@ -61,7 +61,7 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 
 use fetch::{Fetch, Stage};
-use nexus_html::{Block, Document, Style};
+use nexus_html::{Block, Document, Style, Display};
 use nexus_image::{decode, Picture};
 use nexus_netclient as net;
 use nexus_ui::{Canvas, Colour, Rect};
@@ -2066,7 +2066,6 @@ impl Browser {
                     }
                 }
                 Block::Paragraph(spans) => {
-                    let text = self.number(spans, &mut link_number);
                     let mut col = ink;
                     let mut bg = None;
                     let mut ul = false;
@@ -2098,20 +2097,96 @@ impl Browser {
                     if b > 0 {
                         lines.push(border_line(width, b, border_col));
                     }
-                    // Content, indented by horizontal padding and wrapped to the
-                    // content box width.
+                    // Content: inline spans share a line; block-level spans or a
+                    // line that would overflow start a new line.
                     let content_w = width.saturating_sub(p * 2);
-                    for piece in nexus_ui::wrap(&text, content_w) {
-                        lines.push(text_line(
-                            piece.to_string(),
-                            p,
-                            1,
-                            col,
-                            bg,
-                            ul,
-                            line_h,
-                        ));
+                    let mut line_parts: Vec<LinePart> = Vec::new();
+                    let mut line_x: u32 = p;
+                    let mut line_has_content = false;
+                    macro_rules! flush_line {
+                        () => {
+                            if line_has_content {
+                                lines.push(Line {
+                                    parts: core::mem::take(&mut line_parts),
+                                    x: p,
+                                    bg_colour: bg,
+                                    height: line_h,
+                                });
+                                line_x = p;
+                                line_has_content = false;
+                            }
+                        };
                     }
+                    for span in spans {
+                        // Link number, same rules as `number()`: one per link.
+                        let link_prefix = match &span.link {
+                            Some(href) => {
+                                link_number += 1;
+                                if link_number <= MAX_NUMBERED {
+                                    format!("[{link_number}]")
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            None => String::new(),
+                        };
+                        let full_text = if link_prefix.is_empty() {
+                            span.text.clone()
+                        } else {
+                            format!("{link_prefix}{}", span.text)
+                        };
+                        let span_w = nexus_ui::measure(&full_text);
+                        let is_inline = span.style.display == Some(Display::Inline);
+                        if is_inline && line_has_content && line_x + span_w <= content_w {
+                            // Same line.
+                            line_parts.push(LinePart::Text {
+                                text: full_text,
+                                scale: 1,
+                                colour: span
+                                    .style
+                                    .color
+                                    .map(Colour)
+                                    .unwrap_or(col),
+                                underline: span.style.underline,
+                            });
+                            line_x += span_w;
+                            continue;
+                        }
+                        // Flush current line and start a new one.
+                        flush_line!();
+                        // If the text itself is wider than the box, wrap it.
+                        if span_w > content_w {
+                            for piece in nexus_ui::wrap(&full_text, content_w) {
+                                lines.push(text_line(
+                                    piece.to_string(),
+                                    p,
+                                    1,
+                                    span
+                                        .style
+                                        .color
+                                        .map(Colour)
+                                        .unwrap_or(col),
+                                    bg,
+                                    span.style.underline,
+                                    line_h,
+                                ));
+                            }
+                        } else {
+                            line_parts.push(LinePart::Text {
+                                text: full_text,
+                                scale: 1,
+                                colour: span
+                                    .style
+                                    .color
+                                    .map(Colour)
+                                    .unwrap_or(col),
+                                underline: span.style.underline,
+                            });
+                            line_x += span_w;
+                            line_has_content = true;
+                        }
+                    }
+                    flush_line!();
                     // Bottom border, padding, margin.
                     if b > 0 {
                         lines.push(border_line(width, b, border_col));
