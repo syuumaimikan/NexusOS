@@ -968,8 +968,30 @@ impl Browser {
         }
 
         // Pictures the page wants: collected now, fetched one at a time once
-        // this fetch is done. The same address is never fetched twice.
+        // this fetch is done. A picture may appear as a block of its own or
+        // running inline inside a paragraph; both are collected. The same
+        // address is never fetched twice.
         for block in &self.document.blocks {
+            for span in block.spans() {
+                if let Some(src) = &span.image {
+                    match nexus_http::resolve(&url, src) {
+                        Ok(absolute) => {
+                            let text = absolute.to_text();
+                            if !self.images.iter().any(|image| image.src == text)
+                                && !self.image_queue.contains(&text)
+                            {
+                                self.image_queue.push(text);
+                            }
+                        }
+                        Err(error) => {
+                            nexus_user::log(&format!(
+                                "browse: bad picture address {src}: {error}"
+                            ))
+                            .ok();
+                        }
+                    }
+                }
+            }
             if let Block::Image { src, .. } = block {
                 match nexus_http::resolve(&url, src) {
                     Ok(absolute) => {
@@ -2118,6 +2140,62 @@ impl Browser {
                         };
                     }
                     for span in spans {
+                        // A picture running inline with the text around it:
+                        // reserve its box on this line, fetching it first if
+                        // the page has not got it yet.
+                        if let Some(src) = &span.image {
+                            let text_w = nexus_ui::measure(&span.text);
+                            // Every picture on the page was queued when it was
+                            // shown; here it has either arrived or it has not.
+                            let Some(index) = self
+                                .images
+                                .iter()
+                                .position(|image| image.src == src.as_str())
+                            else {
+                                // Not arrived yet, or it failed: the alt text
+                                // stands in for the picture.
+                                flush_line!();
+                                line_parts.push(LinePart::Text {
+                                    text: span.text.clone(),
+                                    scale: 1,
+                                    colour: span
+                                        .style
+                                        .color
+                                        .map(Colour)
+                                        .unwrap_or(col),
+                                    underline: span.style.underline,
+                                });
+                                line_x += text_w;
+                                line_has_content = true;
+                                continue;
+                            };
+                            let picture = &self.images[index];
+                            let (mut picture_w, picture_h) = match &picture.picture {
+                                Some(pic) => {
+                                    let height = span.style.height.unwrap_or(line_h);
+                                    let width = span.style.width.unwrap_or_else(|| {
+                                        pic.width * height / pic.height.max(1)
+                                    });
+                                    (width, height)
+                                }
+                                None => (
+                                    span.style.width.unwrap_or(text_w.max(1)),
+                                    span.style.height.unwrap_or(line_h),
+                                ),
+                            };
+                            picture_w = picture_w.max(1).min(content_w.max(1));
+                            let picture_h = picture_h.max(1);
+                            flush_line!();
+                            line_parts.push(LinePart::Picture {
+                                index,
+                                width: picture_w,
+                                height: picture_h,
+                            });
+                            line_x += picture_w;
+                            line_has_content = true;
+                            continue;
+                        }
+
                         // Link number, same rules as `number()`: one per link.
                         let link_prefix = match &span.link {
                             Some(href) => {

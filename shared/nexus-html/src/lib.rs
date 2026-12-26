@@ -96,6 +96,8 @@ pub struct Span {
     pub class: Option<String>,
     /// The element's `id` attribute, for CSS ID selectors.
     pub id: Option<String>,
+    /// An image to render inline at this position, if `display: inline`.
+    pub image: Option<String>,
 }
 
 /// One thing that is drawn on a line of its own.
@@ -615,10 +617,11 @@ impl Builder {
             .rev()
             .find(|href| !href.is_empty())
             .cloned();
-        let matches = self
-            .spans
-            .last()
-            .is_some_and(|span| span.style == self.style && span.link == link);
+        // A span that carries a picture is not text: never merge the run of
+        // characters that follows it into the picture's span.
+        let matches = self.spans.last().is_some_and(|span| {
+            span.image.is_none() && span.style == self.style && span.link == link
+        });
         if !matches {
             // A leading space in a new run is a space between two runs, which
             // the run before it already carries.
@@ -631,6 +634,7 @@ impl Builder {
                 link,
                 class: self.current_class.clone(),
                 id: self.current_id.clone(),
+                image: None,
             });
         }
         if let Some(span) = self.spans.last_mut() {
@@ -638,6 +642,29 @@ impl Builder {
                 span.text.push(character);
             }
         }
+    }
+
+    /// Add a picture that runs inline with the text around it.
+    ///
+    /// It never merges with the run of text before or after it: a picture is a
+    /// piece of the line, not a run of characters, and its alt text stands in
+    /// until the picture arrives. `alt` is kept as the span's text so that a
+    /// page that never gets its picture still shows what the picture was for.
+    fn push_image(&mut self, src: String, alt: String, style: Style) {
+        let link = self
+            .links
+            .iter()
+            .rev()
+            .find(|href| !href.is_empty())
+            .cloned();
+        self.spans.push(Span {
+            text: alt,
+            style,
+            link,
+            class: self.current_class.clone(),
+            id: self.current_id.clone(),
+            image: Some(src),
+        });
     }
 
     /// Finish the block being built, if there is anything in it.
@@ -648,7 +675,10 @@ impl Builder {
                 last.text.pop();
             }
         }
-        self.spans.retain(|span| !span.text.is_empty());
+        // A picture with no alt text carries nothing but itself, but it is
+        // still content: keep it even though its run of text is empty.
+        self.spans
+            .retain(|span| !span.text.is_empty() || span.image.is_some());
         self.space = true;
 
         if self.spans.is_empty() {
@@ -1026,7 +1056,6 @@ fn apply(builder: &mut Builder, tag: &Tag) {
             }
         }
         "img" => {
-            builder.flush();
             if !tag.closing {
                 let src = tag.attribute("src").unwrap_or("").to_string();
                 let alt = tag.attribute("alt").unwrap_or("").to_string();
@@ -1036,7 +1065,15 @@ fn apply(builder: &mut Builder, tag: &Tag) {
                     if !alt.trim().is_empty() {
                         builder.text(&alt);
                     }
+                } else if builder.style.display == Some(Display::Inline)
+                    && matches!(builder.kind, Pending::Paragraph)
+                    && !builder.spans.is_empty()
+                {
+                    // Inline with the text around it: a span that carries the
+                    // picture, not a block of its own.
+                    builder.push_image(src, alt, builder.style);
                 } else {
+                    builder.flush();
                     builder.document.blocks.push(Block::Image {
                         src,
                         alt,
@@ -1652,6 +1689,23 @@ mod tests {
                 }
             }
         );
+    }
+
+    #[test]
+    fn an_inline_image_flows_with_the_text_around_it() {
+        // `display: inline` mid-paragraph makes the picture a span that shares
+        // a line with the words before and after it instead of a block of its
+        // own. Its alt text stands in as the span's text.
+        let document = parse(
+            "<p>before <img src=\"x.png\" alt=\"a diagram\" style=\"display: inline\"> after</p>",
+        );
+        assert_eq!(document.blocks.len(), 1);
+        let spans = document.blocks[0].spans();
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].text, "before ");
+        assert_eq!(spans[1].image.as_deref(), Some("x.png"));
+        assert_eq!(spans[1].text, "a diagram");
+        assert_eq!(spans[2].text, "after");
     }
 
     #[test]
