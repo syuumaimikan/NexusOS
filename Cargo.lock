@@ -93,6 +93,7 @@ dependencies = [
  "nexus-http",
  "nexus-i18n",
  "nexus-image",
+ "nexus-ime",
  "nexus-netclient",
  "nexus-tls",
  "nexus-ui",

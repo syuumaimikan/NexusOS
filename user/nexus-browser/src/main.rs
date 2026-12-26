@@ -251,6 +251,14 @@ struct Browser {
     /// The text face the compositor last announced: applied to the canvas each
     /// frame so the browser draws in the face the machine is set to.
     text_style: (nexus_ui::font::Face, bool),
+    /// The input script the machine is on now: `Direct`, `Hiragana`, `Katakana`.
+    ///
+    /// The compositor owns the one machine-wide script and announces it on
+    /// `ime `; typing into the address bar follows it, so what the indicator
+    /// shows is what typing produces.
+    ime: nexus_ime::Ime,
+    /// Romaji still being decided, shown in the address bar until it commits.
+    ime_pending: String,
 
     /// The folder this window may save into, if it was lent one.
     ///
@@ -614,6 +622,8 @@ impl Browser {
             fetch_kind: FetchKind::Page,
             status: nexus_i18n::text("browse.ready").to_string(),
             text_style: (nexus_ui::font::Face::Smooth, true),
+            ime: nexus_ime::Ime::new(),
+            ime_pending: String::new(),
             scroll: 0,
             laid_out: 0,
             images: Vec::new(),
@@ -736,6 +746,28 @@ impl Browser {
                     (nexus_ui::font::Face::Crisp, true)
                 };
                 nexus_user::log("browse: text face changed").ok();
+                stale = true;
+                continue;
+            }
+
+            // The compositor announcing the input script: switch at once so
+            // what the address bar produces agrees with the indicator.
+            if bytes.len() >= 8 && bytes.starts_with(b"ime ") {
+                let script = read_u32(bytes, 4);
+                let left = self.ime.set_script(match script {
+                    1 => nexus_ime::Script::Hiragana,
+                    2 => nexus_ime::Script::Katakana,
+                    _ => nexus_ime::Script::Direct,
+                });
+                if !left.is_empty() {
+                    self.typing.push_str(&left);
+                }
+                self.ime_pending.clear();
+                nexus_user::log(&format!(
+                    "browse: input script is now {}",
+                    self.ime.script().name()
+                ))
+                .ok();
                 stale = true;
                 continue;
             }
@@ -1282,16 +1314,47 @@ impl Browser {
         match kind {
             key::CHARACTER => {
                 if let Some(character) = char::from_u32(value) {
+                    // When the machine is typing Japanese, letters become kana
+                    // through the input method instead of appearing as letters.
+                    // The address bar shows what is being decided until it
+                    // commits, so the romaji stays visible under the caret.
+                    if self.ime.script() != nexus_ime::Script::Direct {
+                        let output = self.ime.push(character);
+                        self.typing.push_str(&output.committed);
+                        self.ime_pending = output.pending.clone();
+                        return true;
+                    }
                     self.typing.push(character);
                     return true;
                 }
                 false
             }
             key::BACKSPACE => {
+                // Un-type the romaji being decided before touching what is
+                // already in the bar, which is what every input method does.
+                if self.ime.script() != nexus_ime::Script::Direct {
+                    if self.ime.backspace() {
+                        self.ime_pending.pop();
+                        return true;
+                    }
+                    if self.typing.pop().is_some() {
+                        return true;
+                    }
+                    return false;
+                }
                 self.typing.pop();
                 true
             }
             key::ENTER => {
+                // Commit whatever romaji is still being decided before the
+                // address bar becomes a destination again.
+                if self.ime.script() != nexus_ime::Script::Direct {
+                    let left = self.ime.finish();
+                    if !left.is_empty() {
+                        self.typing.push_str(&left);
+                    }
+                    self.ime_pending.clear();
+                }
                 let address = self.typing.clone();
                 self.forward.clear();
                 self.go(address);
@@ -1299,6 +1362,8 @@ impl Browser {
             }
             key::ESCAPE => {
                 self.editing = false;
+                self.ime.clear();
+                self.ime_pending.clear();
                 self.typing = self
                     .here
                     .as_ref()
@@ -1622,9 +1687,9 @@ impl Browser {
             },
         );
         let shown = if self.editing {
-            format!("{}_", self.typing)
+            format!("{}{}_", self.typing, self.ime_pending)
         } else {
-            self.typing.clone()
+            format!("{}{}", self.typing, self.ime_pending)
         };
         // From the right when it does not fit, because the end of an address is
         // what somebody is typing and the start is what they already know.
