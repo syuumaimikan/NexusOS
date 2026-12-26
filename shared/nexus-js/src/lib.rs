@@ -43,10 +43,6 @@ pub use interpreter::Interpreter;
 pub use value::Value;
 
 /// Anything that went wrong, and where.
-///
-/// One type for all three stages. A person running a program does not care
-/// whether the trouble was found by the lexer or the interpreter; they care
-/// what is wrong and which line it is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trouble {
     pub line: usize,
@@ -54,13 +50,9 @@ pub struct Trouble {
 }
 
 impl Trouble {
-    /// One, at a line.
     #[must_use]
     pub fn at(line: usize, what: impl Into<String>) -> Self {
-        Self {
-            line,
-            what: what.into(),
-        }
+        Self { line, what: what.into() }
     }
 }
 
@@ -71,14 +63,6 @@ impl core::fmt::Display for Trouble {
 }
 
 /// Run a program, collecting everything it prints.
-///
-/// `console` is called with every line the program sends to the console
-/// (`console.log`, `alert`, `document.write`), so the same function serves a
-/// program on this machine and a test on the host.
-///
-/// # Errors
-///
-/// The first thing that went wrong, with its line.
 pub fn run(
     source: &str,
     console: &dyn Fn(&str),
@@ -99,13 +83,6 @@ mod tests {
 
     fn run_src(source: &str) -> Result<Vec<String>, Trouble> {
         run(source, &|_| {})
-    }
-
-    fn out(source: &str) -> Vec<String> {
-        match run_src(source) {
-            Ok(out) => out,
-            Err(t) => panic!("JS error: {t}"),
-        }
     }
 
     #[test]
@@ -137,24 +114,24 @@ mod tests {
 
     #[test]
     fn arithmetic() {
-        assert_eq!(out("console.log(1 + 2 * 3);"), vec!["7".to_string()]);
-        assert_eq!(out("console.log((1 + 2) * 3);"), vec!["9".to_string()]);
-        assert_eq!(out("console.log(10 - 4);"), vec!["6".to_string()]);
-        assert_eq!(out("console.log(6 / 2);"), vec!["3".to_string()]);
-        assert_eq!(out("console.log(7 % 3);"), vec!["1".to_string()]);
+        assert_eq!(run_src("console.log(1 + 2 * 3);").unwrap(), vec!["7".to_string()]);
+        assert_eq!(run_src("console.log((1 + 2) * 3);").unwrap(), vec!["9".to_string()]);
+        assert_eq!(run_src("console.log(10 - 4);").unwrap(), vec!["6".to_string()]);
+        assert_eq!(run_src("console.log(6 / 2);").unwrap(), vec!["3".to_string()]);
+        assert_eq!(run_src("console.log(7 % 3);").unwrap(), vec!["1".to_string()]);
     }
 
     #[test]
     fn unary_operators() {
-        assert_eq!(out("console.log(-5);"), vec!["-5".to_string()]);
-        assert_eq!(out("console.log(!true);"), vec!["false".to_string()]);
-        assert_eq!(out("console.log(!0);"), vec!["true".to_string()]);
+        assert_eq!(run_src("console.log(-5);").unwrap(), vec!["-5".to_string()]);
+        assert_eq!(run_src("console.log(!true);").unwrap(), vec!["false".to_string()]);
+        assert_eq!(run_src("console.log(!0);").unwrap(), vec!["true".to_string()]);
     }
 
     #[test]
     fn variables() {
-        assert_eq!(out("let x = 5; console.log(x);"), vec!["5".to_string()]);
-        assert_eq!(out("var y = 2; y = y * 3; console.log(y);"), vec!["6".to_string()]);
+        assert_eq!(run_src("let x = 5; console.log(x);").unwrap(), vec!["5".to_string()]);
+        assert_eq!(run_src("var y = 2; y = y * 3; console.log(y);").unwrap(), vec!["6".to_string()]);
     }
 
     #[test]
@@ -191,82 +168,70 @@ mod tests {
 
     #[test]
     fn if_else() {
-        assert_eq!(
-            out("let a; if (1 < 2) { a = 1; } else { a = 2; } console.log(a);"),
-            vec!["1".to_string()]
-        );
-        assert_eq!(
-            out("let a; if (2 < 1) { a = 1; } else { a = 2; } console.log(a);"),
-            vec!["2".to_string()]
-        );
+        assert_eq!(run_src("let a; if (1 < 2) { a = 1; } else { a = 2; } console.log(a);").unwrap(), vec!["1".to_string()]);
+        assert_eq!(run_src("let a; if (2 < 1) { a = 1; } else { a = 2; } console.log(a);").unwrap(), vec!["2".to_string()]);
     }
 
     #[test]
     fn while_loop() {
-        assert_eq!(
-            out("let i = 0; let s = 0; while (i < 3) { s = s + 1; i = i + 1; } console.log(s);"),
-            vec!["3".to_string()]
-        );
+        assert_eq!(run_src("let i = 0; let s = 0; while (i < 3) { s = s + 1; i = i + 1; } console.log(s);").unwrap(), vec!["3".to_string()]);
     }
 
     #[test]
     fn for_loop() {
-        assert_eq!(
-            out("let s = 0; for (let i = 0; i < 4; i = i + 1) { s = s + i; } console.log(s);"),
-            vec!["6".to_string()]
-        );
+        assert_eq!(run_src("let s = 0; for (let i = 0; i < 4; i = i + 1) { s = s + i; } console.log(s);").unwrap(), vec!["6".to_string()]);
+    }
+
+    #[test]
+    fn for_of_array() {
+        assert_eq!(run_src("let s = 0; for (let v of [10, 20, 30]) { s = s + v; } console.log(s);").unwrap(), vec!["60".to_string()]);
+    }
+
+    #[test]
+    fn for_of_string() {
+        assert_eq!(run_src("let s = \"\"; for (let ch of \"ab\") { s = s + ch; } console.log(s);").unwrap(), vec!["ab".to_string()]);
     }
 
     #[test]
     fn function_call_and_return() {
-        assert_eq!(
-            out("function add(a, b) { return a + b; } console.log(add(2, 3));"),
-            vec!["5".to_string()]
-        );
+        assert_eq!(run_src("function add(a, b) { return a + b; } console.log(add(2, 3));").unwrap(), vec!["5".to_string()]);
+    }
+
+    #[test]
+    fn arrow_function() {
+        assert_eq!(run_src("let add = (a, b) => a + b; console.log(add(4, 5));").unwrap(), vec!["9".to_string()]);
     }
 
     #[test]
     fn console_log_output() {
-        assert_eq!(
-            out("console.log(1); console.log(2, 3);"),
-            vec!["1".to_string(), "2 3".to_string()]
-        );
+        assert_eq!(run_src("console.log(1); console.log(2, 3);").unwrap(), vec!["1".to_string(), "2 3".to_string()]);
     }
 
     #[test]
     fn alert_and_document() {
-        assert_eq!(
-            out("alert(7); document.title = \"t\"; console.log(document.title);"),
-            vec!["Alert: 7".to_string(), "t".to_string()]
-        );
+        assert_eq!(run_src("alert(7); document.title = \"t\"; console.log(document.title);").unwrap(), vec!["Alert: 7".to_string(), "t".to_string()]);
+    }
+
+    #[test]
+    fn arrays_and_objects() {
+        assert_eq!(run_src("let arr = [1, 2]; console.log(arr[0] + arr[1]);").unwrap(), vec!["3".to_string()]);
+        assert_eq!(run_src("let obj = { a: 1, b: 2 }; console.log(obj.a + obj.b);").unwrap(), vec!["3".to_string()]);
     }
 
     #[test]
     fn comparisons_and_equality() {
-        assert_eq!(
-            out("console.log(2 == 2); console.log(2 == 3);"),
-            vec!["true".to_string(), "false".to_string()]
-        );
-        assert_eq!(
-            out("console.log(1 < 5); console.log(\"a\" < \"b\");"),
-            vec!["true".to_string(), "true".to_string()]
-        );
+        assert_eq!(run_src("console.log(2 == 2); console.log(2 == 3);").unwrap(), vec!["true".to_string(), "false".to_string()]);
+        assert_eq!(run_src("console.log(1 < 5); console.log(\"a\" < \"b\");").unwrap(), vec!["true".to_string(), "true".to_string()]);
     }
 
     #[test]
     fn logical_operators() {
-        assert_eq!(
-            out("console.log(0 || 5); console.log(2 && 3);"),
-            vec!["5".to_string(), "3".to_string()]
-        );
+        assert_eq!(run_src("console.log(0 || 5); console.log(2 && 3);").unwrap(), vec!["5".to_string(), "3".to_string()]);
     }
 
     #[test]
     fn truthiness() {
-        assert_eq!(
-            out("if (0) { console.log(\"zero-true\"); } else { console.log(\"zero-false\"); } if (\"\") { console.log(\"str-true\"); } else { console.log(\"str-false\"); }"),
-            vec!["zero-false".to_string(), "str-false".to_string()]
-        );
+        assert_eq!(run_src("if (0) { console.log(\"zero-true\"); } else { console.log(\"zero-false\"); } if (\"\") { console.log(\"str-true\"); } else { console.log(\"str-false\"); }").unwrap(), vec!["zero-false".to_string(), "str-false".to_string()]);
     }
 
 }

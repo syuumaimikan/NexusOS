@@ -1,678 +1,282 @@
 //! Tokens to a tree.
-//!
-//! Recursive descent: one function per level of the grammar, and the call
-//! order *is* the precedence table. Statements end at a semicolon or at a
-//! closing brace.
-
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
-
 use crate::lexer::{Spanned, Token};
 use crate::Trouble;
-
-/// What a program is.
 pub type Program = Vec<Statement>;
-
 #[derive(Debug, Clone)]
 pub enum Statement {
-    /// An expression on its own, for its effect. A call, in practice.
-    Expr {
-        expression: Expression,
-        line: usize,
-    },
-    /// `let name = value` or `var name = value`.
-    VarDecl {
-        kind: Token,
-        name: String,
-        value: Option<Expression>,
-        line: usize,
-    },
-    /// `name = value` or `obj.prop = value`.
-    Assign {
-        target: Target,
-        value: Expression,
-        line: usize,
-    },
-    /// `if (condition) then else else?`
-    If {
-        condition: Expression,
-        then: Program,
-        otherwise: Option<Program>,
-        line: usize,
-    },
-    /// `while (condition) body`
-    While {
-        condition: Expression,
-        body: Program,
-        line: usize,
-    },
-    /// `for (init?; condition?; update?) body`
-    For {
-        init: Option<Box<Statement>>,
-        condition: Option<Expression>,
-        update: Option<Box<Statement>>,
-        body: Program,
-        line: usize,
-    },
-    /// `function name(params) { body }`
-    Function {
-        name: String,
-        parameters: Vec<String>,
-        body: Program,
-        line: usize,
-    },
-    /// `return` or `return value`.
-    Return {
-        value: Option<Expression>,
-        line: usize,
-    },
-    /// `break`.
-    Break {
-        line: usize,
-    },
-    /// `continue`.
-    Continue {
-        line: usize,
-    },
-    /// `{ statements }`
-    Block {
-        body: Program,
-        line: usize,
-    },
+    Variable { kind: VarKind, name: String, value: Option<Expression>, line: usize },
+    Block(Program),
+    If { condition: Expression, then: Box<Statement>, otherwise: Option<Box<Statement>>, line: usize },
+    While { condition: Expression, body: Box<Statement>, line: usize },
+    For { init: Option<ForInit>, condition: Option<Expression>, update: Option<Expression>, body: Box<Statement>, line: usize },
+    ForOf { name: String, iterable: Expression, body: Box<Statement>, line: usize },
+    Function { name: String, parameters: Vec<String>, body: Program, line: usize },
+    Return { value: Option<Expression>, line: usize },
+    Break { line: usize }, Continue { line: usize },
+    Expression { expression: Expression, line: usize }, Empty { line: usize },
 }
-
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarKind { Var, Let, Const }
 #[derive(Debug, Clone)]
-pub enum Target {
-    Name(String),
-    /// `obj.prop`
-    Member {
-        object: Box<Expression>,
-        property: String,
-        line: usize,
-    },
-}
-
+pub enum ForInit { Variable(VarKind, String, Option<Expression>), Expression(Expression) }
 #[derive(Debug, Clone)]
 pub enum Expression {
-    Number(f64, usize),
-    Str(String, usize),
-    Bool(bool, usize),
-    Null(usize),
-    Name(String, usize),
-    Unary {
-        operator: Unary,
-        of: Box<Expression>,
-        line: usize,
-    },
-    Binary {
-        operator: Binary,
-        left: Box<Expression>,
-        right: Box<Expression>,
-        line: usize,
-    },
-    /// `callee(arguments)` or `obj.prop(arguments)`.
-    Call {
-        callee: Box<Expression>,
-        arguments: Vec<Expression>,
-        line: usize,
-    },
-    /// `obj.prop`.
-    Member {
-        object: Box<Expression>,
-        property: String,
-        line: usize,
-    },
+    Number(f64), Str(String), Bool(bool), Null, Undefined, Name(String, usize),
+    Unary { operator: Unary, of: Box<Expression>, line: usize },
+    Binary { operator: Binary, left: Box<Expression>, right: Box<Expression>, line: usize },
+    Assignment { target: AssignmentTarget, value: Box<Expression>, line: usize },
+    Call { base: Box<Expression>, arguments: Vec<Expression>, line: usize },
+    Member { base: Box<Expression>, property: String, line: usize },
+    Index { base: Box<Expression>, index: Box<Expression>, line: usize },
+    Array { elements: Vec<Expression>, line: usize },
+    Object { entries: Vec<(String, Expression)>, line: usize },
+    Function { name: Option<String>, parameters: Vec<String>, body: Program, line: usize },
 }
-
-impl Expression {
-    pub fn line(&self) -> usize {
-        match self {
-            Expression::Number(_, line)
-            | Expression::Str(_, line)
-            | Expression::Bool(_, line)
-            | Expression::Null(line)
-            | Expression::Name(_, line)
-            | Expression::Unary { line, .. }
-            | Expression::Binary { line, .. }
-            | Expression::Call { line, .. }
-            | Expression::Member { line, .. } => *line,
-        }
-    }
-}
-
+#[derive(Debug, Clone)]
+pub enum AssignmentTarget { Name(String), Member { base: Box<Expression>, property: String, line: usize } }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unary {
-    Negate,
-    Not,
-}
-
+pub enum Unary { Negate, Not }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binary {
-    Add,
-    Subtract,
-    Multiply,
-    Divide,
-    Remainder,
-    Equal,
-    NotEqual,
-    Less,
-    LessOrEqual,
-    Greater,
-    GreaterOrEqual,
-    And,
-    Or,
+    Add, Subtract, Multiply, Divide, Remainder, Equal, NotEqual, Less, LessOrEqual,
+    Greater, GreaterOrEqual, LogicalOr, LogicalAnd,
 }
-
-/// A position and an error are reported together.
-struct Parser {
-    tokens: Vec<Spanned>,
-    pos: usize,
+pub fn parse(tokens: &[Spanned]) -> Result<Program, Trouble> {
+    let mut parser = Parser { tokens, at: 0 }; let mut program = Vec::new();
+    loop { match parser.peek() { Token::End=>break, Token::Semicolon=>{ let line=parser.line(); parser.take(); program.push(Statement::Empty{line}); } _=>program.push(parser.statement()?) } }
+    Ok(program)
 }
-
-impl Parser {
-    fn new(tokens: Vec<Spanned>) -> Self {
-        Self { tokens, pos: 0 }
-    }
-
-    fn peek(&self) -> &Token {
-        &self.tokens[self.pos].token
-    }
-
-    fn line_of(&self) -> usize {
-        self.tokens[self.pos].line
-    }
-
-    fn advance(&mut self) -> Spanned {
-        let token = self.tokens[self.pos].clone();
-        if self.pos + 1 < self.tokens.len() {
-            self.pos += 1;
-        }
-        token
-    }
-
-    fn expect(&mut self, wanted: Token) -> Result<(), Trouble> {
+struct Parser<'a> { tokens: &'a [Spanned], at: usize }
+impl Parser<'_> {
+    fn peek(&self)->&Token { &self.tokens[self.at.min(self.tokens.len()-1)].token }
+    fn line(&self)->usize { self.tokens[self.at.min(self.tokens.len()-1)].line }
+    fn take(&mut self)->Token { let t=self.peek().clone(); if self.at<self.tokens.len()-1 { self.at+=1; } t }
+    fn accept(&mut self, token:&Token)->bool { if self.peek()==token { self.take(); true } else { false } }
+    fn want(&mut self, token:&Token, called:&str)->Result<(),Trouble>{ if self.accept(token){ Ok(()) } else { Err(Trouble::at(self.line(), alloc::format!("expected {called}, found {:?}", self.peek()))) } }
+    fn block(&mut self)->Result<Program,Trouble>{ let mut out=Vec::new(); loop { match self.peek(){ Token::CloseBrace|Token::End=>return Ok(out), _=>out.push(self.statement()?) } } }
+    fn statement(&mut self)->Result<Statement,Trouble> {
+        let line=self.line();
         match self.peek() {
-            token if *token == wanted => {
-                self.advance();
-                Ok(())
+            Token::Var|Token::Let|Token::Const=>{
+                let kind=match self.take(){ Token::Var=>VarKind::Var, Token::Let=>VarKind::Let, Token::Const=>VarKind::Const, _=>unreachable!() };
+                let Token::Name(name)=self.take() else { return Err(Trouble::at(line,"a declaration wants a name")); };
+                let value=if self.accept(&Token::Assign){ Some(self.expression()?) } else { None };
+                if kind==VarKind::Const&&value.is_none(){ return Err(Trouble::at(line,"`const` requires an initializer")); }
+                self.want(&Token::Semicolon,"`;`")?;
+                Ok(Statement::Variable { kind, name, value, line })
             }
-            token => Err(Trouble::at(
-                self.line_of(),
-                format!("expected {wanted:?}, found {token:?}"),
-            )),
-        }
-    }
-
-    /// A semicolon, or the end of a block or program.
-    fn end_of_statement(&mut self) -> Result<(), Trouble> {
-        match self.peek() {
-            Token::Semicolon => {
-                self.advance();
-                Ok(())
+            Token::Function=>{
+                self.take();
+                let Token::Name(name)=self.take() else { return Err(Trouble::at(line,"`function` wants a name")); };
+                self.want(&Token::OpenParen,"`(`")?;
+                let parameters=self.parameters()?;
+                self.want(&Token::OpenBrace,"`{`")?;
+                let body=self.block()?;
+                self.want(&Token::CloseBrace,"`}`")?;
+                Ok(Statement::Function { name, parameters, body, line })
             }
-            Token::CloseBrace | Token::End => Ok(()),
-            other => Err(Trouble::at(
-                self.line_of(),
-                format!("expected ';', found {other:?}"),
-            )),
-        }
-    }
-
-    fn is_binary(token: &Token) -> bool {
-        matches!(
-            token,
-            Token::LogicalOr
-                | Token::LogicalAnd
-                | Token::Equal
-                | Token::NotEqual
-                | Token::Less
-                | Token::LessOrEqual
-                | Token::Greater
-                | Token::GreaterOrEqual
-                | Token::Plus
-                | Token::Minus
-                | Token::Star
-                | Token::Slash
-                | Token::Percent
-        )
-    }
-
-    fn precedence(token: &Token) -> usize {
-        match token {
-            Token::LogicalOr => 1,
-            Token::LogicalAnd => 2,
-            Token::Equal | Token::NotEqual => 3,
-            Token::Less | Token::LessOrEqual | Token::Greater | Token::GreaterOrEqual => 4,
-            Token::Plus | Token::Minus => 5,
-            Token::Star | Token::Slash | Token::Percent => 6,
-            _ => 0,
-        }
-    }
-
-    pub fn parse(tokens: &[Spanned]) -> Result<Program, Trouble> {
-        let last_line = tokens.last().map(|t| t.line).unwrap_or(1);
-        let mut tokens = tokens.to_vec();
-        tokens.push(Spanned {
-            token: Token::End,
-            line: last_line,
-        });
-        let mut this = Self::new(tokens);
-        let mut body = Vec::new();
-        while *this.peek() != Token::End {
-            body.push(this.parse_statement()?);
-        }
-        Ok(body)
-    }
-
-    fn parse_statement(&mut self) -> Result<Statement, Trouble> {
-        let line = self.line_of();
-        match self.peek() {
-            Token::Let | Token::Const | Token::Var => self.var_decl(),
-            Token::If => self.if_stmt(),
-            Token::While => self.while_stmt(),
-            Token::For => self.for_stmt(),
-            Token::Function => self.function_decl(),
-            Token::Return => self.return_stmt(),
-            Token::Break => {
-                let _ = self.advance();
-                self.end_of_statement()?;
-                Ok(Statement::Break { line })
+            Token::Return=>{
+                self.take();
+                let value=match self.peek(){ Token::Semicolon|Token::CloseBrace=>None, _=>Some(self.expression()?) };
+                self.want(&Token::Semicolon,"`;`")?;
+                Ok(Statement::Return { value, line })
             }
-            Token::Continue => {
-                let _ = self.advance();
-                self.end_of_statement()?;
-                Ok(Statement::Continue { line })
+            Token::If=>{
+                self.take();
+                self.want(&Token::OpenParen,"`(`")?;
+                let condition=self.expression()?;
+                self.want(&Token::CloseParen,"`)`")?;
+                let then=Box::new(self.statement()?);
+                let otherwise=if self.accept(&Token::Else){ Some(Box::new(self.statement()?)) } else { None };
+                Ok(Statement::If { condition, then, otherwise, line })
             }
-            Token::OpenBrace => {
-                let _ = self.advance();
-                let mut body = Vec::new();
-                while *self.peek() != Token::CloseBrace && *self.peek() != Token::End {
-                    body.push(self.parse_statement()?);
+            Token::While=>{
+                self.take();
+                self.want(&Token::OpenParen,"`(`")?;
+                let condition=self.expression()?;
+                self.want(&Token::CloseParen,"`)`")?;
+                let body=Box::new(self.statement()?);
+                Ok(Statement::While { condition, body, line })
+            }
+            Token::For=>{
+                self.take();
+                self.want(&Token::OpenParen,"`(`")?;
+                let mut init:Option<ForInit>=None; let mut condition:Option<Expression>=None; let mut update:Option<Expression>=None;
+                match self.peek() {
+                    Token::Semicolon=>{}
+                    Token::Var|Token::Let|Token::Const=>{
+                        let kind=match self.take(){ Token::Var=>VarKind::Var, Token::Let=>VarKind::Let, Token::Const=>VarKind::Const, _=>unreachable!() };
+                        let Token::Name(name)=self.take() else { return Err(Trouble::at(line,"`for` wants a name")); };
+                        if matches!(self.peek(), Token::Name(n) if n=="of") {
+                            self.take(); let iterable=self.expression()?;
+                            self.want(&Token::CloseParen,"`)`")?;
+                            let body=Box::new(self.statement()?);
+                            return Ok(Statement::ForOf { name, iterable, body, line });
+                        }
+                        let value=if self.accept(&Token::Assign){ Some(self.expression()?) } else { None };
+                        self.want(&Token::Semicolon,"`;`")?;
+                        init=Some(ForInit::Variable(kind, name, value));
+                    }
+                    _=>{
+                        let expr=self.expression()?;
+                        if matches!(self.peek(), Token::Name(n) if n=="of") {
+                            let Expression::Name(name,_)=expr else { return Err(Trouble::at(line,"for-of expects a variable")); };
+                            self.take(); let iterable=self.expression()?;
+                            self.want(&Token::CloseParen,"`)`")?;
+                            let body=Box::new(self.statement()?);
+                            return Ok(Statement::ForOf { name, iterable, body, line });
+                        }
+                        self.want(&Token::Semicolon,"`;`")?;
+                        init=Some(ForInit::Expression(expr));
+                    }
                 }
-                self.expect(Token::CloseBrace)?;
-                Ok(Statement::Block { body, line })
+                if !self.accept(&Token::Semicolon){ condition=Some(self.expression()?); self.want(&Token::Semicolon,"`;`")?; }
+                if !self.accept(&Token::CloseParen){ update=Some(self.expression()?); self.want(&Token::CloseParen,"`)`")?; }
+                let body=Box::new(self.statement()?);
+                Ok(Statement::For { init, condition, update, body, line })
             }
-            _ => {
-                let first = self.parse_expression()?;
-                if matches!(self.peek(), Token::Assign) && is_assignable(&first) {
-                    let target = target_of(first)?;
-                    let _ = self.advance();
-                    let value = self.parse_expression()?;
-                    self.end_of_statement()?;
-                    Ok(Statement::Assign {
-                        target,
-                        value,
-                        line,
-                    })
-                } else {
-                    self.end_of_statement()?;
-                    Ok(Statement::Expr { expression: first, line })
-                }
+            Token::Break=>{ self.take(); self.want(&Token::Semicolon,"`;`")?; Ok(Statement::Break { line }) }
+            Token::Continue=>{ self.take(); self.want(&Token::Semicolon,"`;`")?; Ok(Statement::Continue { line }) }
+            Token::OpenBrace=>{
+                self.take(); let body=self.block()?; self.want(&Token::CloseBrace,"`}`")?; Ok(Statement::Block(body))
+            }
+            Token::Semicolon=>{ let line=self.line(); self.take(); Ok(Statement::Empty { line }) }
+            _=>{
+                let expression=self.expression()?;
+                self.want(&Token::Semicolon,"`;`")?;
+                Ok(Statement::Expression { expression, line })
             }
         }
     }
-
-    fn var_decl(&mut self) -> Result<Statement, Trouble> {
-        let kind = self.advance().token;
-        let line = self.line_of();
-        let name = match self.advance().token {
-            Token::Name(name) => name,
-            token => return Err(Trouble::at(line, format!("expected a name, found {token:?}"))),
-        };
-        let value = if matches!(self.peek(), Token::Assign) {
-            let _ = self.advance();
-            Some(self.parse_expression()?)
-        } else {
-            None
-        };
-        self.end_of_statement()?;
-        Ok(Statement::VarDecl {
-            kind,
-            name,
-            value,
-            line,
-        })
-    }
-
-    fn if_stmt(&mut self) -> Result<Statement, Trouble> {
-        let _ = self.advance();
-        let line = self.line_of();
-        self.expect(Token::OpenParen)?;
-        let condition = self.parse_expression()?;
-        self.expect(Token::CloseParen)?;
-        let then = self.parse_statement_or_block()?;
-        let otherwise = if matches!(self.peek(), Token::Else) {
-            let _ = self.advance();
-            Some(self.parse_statement_or_block()?)
-        } else {
-            None
-        };
-        Ok(Statement::If {
-            condition,
-            then,
-            otherwise,
-            line,
-        })
-    }
-
-    fn while_stmt(&mut self) -> Result<Statement, Trouble> {
-        let _ = self.advance();
-        let line = self.line_of();
-        self.expect(Token::OpenParen)?;
-        let condition = self.parse_expression()?;
-        self.expect(Token::CloseParen)?;
-        let body = self.parse_statement_or_block()?;
-        Ok(Statement::While {
-            condition,
-            body,
-            line,
-        })
-    }
-
-    fn for_stmt(&mut self) -> Result<Statement, Trouble> {
-        let _ = self.advance();
-        let line = self.line_of();
-        self.expect(Token::OpenParen)?;
-        let init = if matches!(self.peek(), Token::Semicolon) {
-            None
-        } else if matches!(self.peek(), Token::Let | Token::Const | Token::Var) {
-            Some(Box::new(self.var_decl()?))
-        } else {
-            let expr = self.parse_expression()?;
-            self.end_of_statement()?;
-            Some(Box::new(Statement::Expr { expression: expr, line }))
-        };
-        let condition = if matches!(self.peek(), Token::Semicolon) {
-            None
-        } else {
-            Some(self.parse_expression()?)
-        };
-        self.expect(Token::Semicolon)?;
-        // The update may be a plain expression or an assignment such as
-        // `i = i + 1`. Parse the left-hand side first, then check for `=`.
-        let update = if matches!(self.peek(), Token::CloseParen) {
-            None
-        } else {
-            let first_line = self.line_of();
-            let first = self.parse_expression()?;
-            if matches!(self.peek(), Token::Assign) && is_assignable(&first) {
-                let target = target_of(first)?;
-                let _ = self.advance();
-                let value = self.parse_expression()?;
-                Some(Box::new(Statement::Assign {
-                    target,
-                    value,
-                    line: first_line,
-                }))
-            } else {
-                Some(Box::new(Statement::Expr {
-                    expression: first,
-                    line: first_line,
-                }))
-            }
-        };
-        self.expect(Token::CloseParen)?;
-        let body = self.parse_statement_or_block()?;
-        Ok(Statement::For {
-            init,
-            condition,
-            update,
-            body,
-            line,
-        })
-    }
-
-    fn function_decl(&mut self) -> Result<Statement, Trouble> {
-        let _ = self.advance();
-        let line = self.line_of();
-        let name = match self.advance().token {
-            Token::Name(name) => name,
-            token => return Err(Trouble::at(line, format!("expected a name, found {token:?}"))),
-        };
-        self.expect(Token::OpenParen)?;
-        let mut parameters = Vec::new();
-        while !matches!(self.peek(), Token::CloseParen) {
-            match self.advance().token {
-                Token::Name(parameter) => parameters.push(parameter),
-                token => {
-                    return Err(Trouble::at(
-                        line,
-                        format!("expected a parameter, found {token:?}"),
-                    ))
-                }
-            }
-            if matches!(self.peek(), Token::Comma) {
-                let _ = self.advance();
-            }
+    fn parameters(&mut self)->Result<Vec<String>,Trouble>{
+        let mut out=Vec::new();
+        while !self.accept(&Token::CloseParen) {
+            let Token::Name(parameter)=self.take() else { return Err(Trouble::at(self.line(),"a parameter has to be a name")); };
+            out.push(parameter);
+            if !self.accept(&Token::Comma)&&self.peek()!=&Token::CloseParen { return Err(Trouble::at(self.line(),"expected `,` or `)`")); }
         }
-        self.expect(Token::CloseParen)?;
-        let body = self.parse_statement_or_block()?;
-        Ok(Statement::Function {
-            name,
-            parameters,
-            body,
-            line,
-        })
+        Ok(out)
     }
-
-    fn return_stmt(&mut self) -> Result<Statement, Trouble> {
-        let _ = self.advance();
-        let line = self.line_of();
-        let value = if matches!(
-            self.peek(),
-            Token::Semicolon | Token::CloseBrace | Token::End
-        ) {
-            None
-        } else {
-            Some(self.parse_expression()?)
-        };
-        self.end_of_statement()?;
-        Ok(Statement::Return { value, line })
-    }
-
-    /// A single statement, or a braced block.
-    fn parse_statement_or_block(&mut self) -> Result<Program, Trouble> {
-        if matches!(self.peek(), Token::OpenBrace) {
-            let _ = self.advance();
-            let mut body = Vec::new();
-            while *self.peek() != Token::CloseBrace && *self.peek() != Token::End {
-                body.push(self.parse_statement()?);
-            }
-            self.expect(Token::CloseBrace)?;
-            Ok(body)
-        } else {
-            Ok(vec![self.parse_statement()?])
-        }
-    }
-
-    fn parse_expression(&mut self) -> Result<Expression, Trouble> {
-        self.parse_binary(0)
-    }
-
-    fn parse_binary(&mut self, min_precedence: usize) -> Result<Expression, Trouble> {
-        let mut left = self.parse_unary()?;
-        let mut left_line = left.line();
-        loop {
-            let token = self.peek();
-            let Some(precedence) = binary_precedence(token) else {
-                break;
+    fn expression(&mut self)->Result<Expression,Trouble>{ self.assignment() }
+    fn assignment(&mut self)->Result<Expression,Trouble>{
+        let line=self.line(); let left=self.logical_or()?;
+        if self.accept(&Token::Assign) {
+            let target=match left {
+                Expression::Name(name,_)=>AssignmentTarget::Name(name),
+                Expression::Member { base, property, line: mline }=>AssignmentTarget::Member { base, property, line: mline },
+                _=>return Err(Trouble::at(line,"assignment target must be a name or a property")),
             };
-            if precedence < min_precedence {
-                break;
-            }
-            let operator = binary_operator(token)?;
-            let _ = self.advance();
-            let mut right = self.parse_binary(precedence + 1)?;
-            while let Some(next) = binary_precedence(self.peek()) {
-                if next <= precedence {
-                    break;
-                }
-                right = self.parse_binary(next)?;
-            }
-            left = Expression::Binary {
-                operator,
-                left: Box::new(left),
-                right: Box::new(right),
-                line: left_line,
-            };
-            left_line = left.line();
+            let value=self.assignment()?;
+            return Ok(Expression::Assignment { target, value: Box::new(value), line });
         }
         Ok(left)
     }
-
-    fn parse_unary(&mut self) -> Result<Expression, Trouble> {
-        let line = self.line_of();
-        match self.peek() {
-            Token::Plus => {
-                let _ = self.advance();
-                self.parse_unary()
-            }
-            Token::Minus => {
-                let _ = self.advance();
-                let of = self.parse_unary()?;
-                Ok(Expression::Unary {
-                    operator: Unary::Negate,
-                    of: Box::new(of),
-                    line,
-                })
-            }
-            Token::Not => {
-                let _ = self.advance();
-                let of = self.parse_unary()?;
-                Ok(Expression::Unary {
-                    operator: Unary::Not,
-                    of: Box::new(of),
-                    line,
-                })
-            }
-            _ => self.parse_postfix(),
-        }
+    fn logical_or(&mut self)->Result<Expression,Trouble>{
+        let mut left=self.logical_and()?;
+        while self.peek()==&Token::LogicalOr { let line=self.line(); self.take(); let right=self.logical_and()?; left=Expression::Binary { operator: Binary::LogicalOr, left: Box::new(left), right: Box::new(right), line }; }
+        Ok(left)
     }
-
-    fn parse_postfix(&mut self) -> Result<Expression, Trouble> {
-        let mut expression = self.parse_primary()?;
-        loop {
-            match self.peek() {
-                Token::OpenParen => {
-                    let _ = self.advance();
-                    let mut arguments = Vec::new();
-                    while !matches!(self.peek(), Token::CloseParen) {
-                        arguments.push(self.parse_expression()?);
-                        if matches!(self.peek(), Token::Comma) {
-                            let _ = self.advance();
-                        }
-                    }
-                    self.expect(Token::CloseParen)?;
-                    let line = expression.line();
-                    expression = Expression::Call {
-                        callee: Box::new(expression),
-                        arguments,
-                        line,
-                    };
-                }
-                Token::Dot => {
-                    let _ = self.advance();
-                    let property = match self.advance().token {
-                        Token::Name(property) => property,
-                        token => {
-                            return Err(Trouble::at(
-                                self.line_of(),
-                                format!("expected a property name, found {token:?}"),
-                            ))
-                        }
-                    };
-                    let line = expression.line();
-                    expression = Expression::Member {
-                        object: Box::new(expression),
-                        property,
-                        line,
-                    };
-                }
-                _ => break,
+    fn logical_and(&mut self)->Result<Expression,Trouble>{
+        let mut left=self.equality()?;
+        while self.peek()==&Token::LogicalAnd { let line=self.line(); self.take(); let right=self.equality()?; left=Expression::Binary { operator: Binary::LogicalAnd, left: Box::new(left), right: Box::new(right), line }; }
+        Ok(left)
+    }
+    fn equality(&mut self)->Result<Expression,Trouble>{
+        let mut left=self.relational()?;
+        loop { let operator=match self.peek(){ Token::Equal=>Binary::Equal, Token::NotEqual=>Binary::NotEqual, _=>return Ok(left) }; let line=self.line(); self.take(); let right=self.relational()?; left=Expression::Binary { operator, left: Box::new(left), right: Box::new(right), line }; }
+    }
+    fn relational(&mut self)->Result<Expression,Trouble>{
+        let mut left=self.additive()?;
+        loop { let operator=match self.peek(){ Token::Less=>Binary::Less, Token::LessOrEqual=>Binary::LessOrEqual, Token::Greater=>Binary::Greater, Token::GreaterOrEqual=>Binary::GreaterOrEqual, _=>return Ok(left) }; let line=self.line(); self.take(); let right=self.additive()?; left=Expression::Binary { operator, left: Box::new(left), right: Box::new(right), line }; }
+    }
+    fn additive(&mut self)->Result<Expression,Trouble>{
+        let mut left=self.multiplicative()?;
+        loop { let operator=match self.peek(){ Token::Plus=>Binary::Add, Token::Minus=>Binary::Subtract, _=>return Ok(left) }; let line=self.line(); self.take(); let right=self.multiplicative()?; left=Expression::Binary { operator, left: Box::new(left), right: Box::new(right), line }; }
+    }
+    fn multiplicative(&mut self)->Result<Expression,Trouble>{
+        let mut left=self.unary()?;
+        loop { let operator=match self.peek(){ Token::Star=>Binary::Multiply, Token::Slash=>Binary::Divide, Token::Percent=>Binary::Remainder, _=>return Ok(left) }; let line=self.line(); self.take(); let right=self.unary()?; left=Expression::Binary { operator, left: Box::new(left), right: Box::new(right), line }; }
+    }
+    fn unary(&mut self)->Result<Expression,Trouble>{
+        let line=self.line();
+        let operator=match self.peek(){ Token::Minus=>Unary::Negate, Token::Not=>Unary::Not, _=>return self.call_member() };
+        self.take(); let of=self.unary()?;
+        Ok(Expression::Unary { operator, of: Box::new(of), line })
+    }
+    fn call_member(&mut self)->Result<Expression,Trouble>{
+        let line=self.line(); let mut expression=self.primary()?;
+        loop { match self.peek() {
+            Token::OpenParen=>{
+                self.take(); let mut arguments=Vec::new();
+                while !self.accept(&Token::CloseParen) { arguments.push(self.expression()?); if !self.accept(&Token::Comma)&&self.peek()!=&Token::CloseParen { return Err(Trouble::at(self.line(),"expected `,` or `)`")); } }
+                expression=Expression::Call { base: Box::new(expression), arguments, line };
             }
-        }
+            Token::Dot=>{
+                self.take(); let Token::Name(property)=self.take() else { return Err(Trouble::at(self.line(),"expected a property name")); };
+                expression=Expression::Member { base: Box::new(expression), property, line };
+            }
+            Token::OpenBracket=>{
+                self.take(); let index=self.expression()?;
+                self.want(&Token::CloseBracket,"`]`")?;
+                expression=Expression::Index { base: Box::new(expression), index: Box::new(index), line };
+            }
+            _=>return Ok(expression),
+        } }
+    }
+    fn primary(&mut self)->Result<Expression,Trouble>{
+        let line=self.line();
+        let expression=match self.take() {
+            Token::Number(v)=>Expression::Number(v), Token::Str(v)=>Expression::Str(v),
+            Token::True=>Expression::Bool(true), Token::False=>Expression::Bool(false),
+            Token::Null=>Expression::Null, Token::Undefined=>Expression::Undefined,
+            Token::OpenParen=>{
+                let saved=self.at;
+                let mut params=Vec::new(); let mut ok=true;
+                loop { match self.peek() {
+                    Token::CloseParen=>{ self.take(); break; }
+                    Token::Name(name)=>{ params.push(name.clone()); self.take(); if self.accept(&Token::CloseParen){ break; } if !self.accept(&Token::Comma){ ok=false; break; } }
+                    _=>{ ok=false; break; }
+                } }
+                if ok&&self.accept(&Token::Arrow){ let body=self.arrow_body()?; Expression::Function { name: None, parameters: params, body, line } }
+                else { self.at=saved; let inner=self.expression()?; self.want(&Token::CloseParen,"`)`")?; inner }
+            }
+            Token::OpenBracket=>{
+                let mut elements=Vec::new();
+                while !self.accept(&Token::CloseBracket){ elements.push(self.expression()?); if !self.accept(&Token::Comma)&&self.peek()!=&Token::CloseBracket { return Err(Trouble::at(self.line(),"expected `,` or `]`")); } }
+                Expression::Array { elements, line }
+            }
+            Token::OpenBrace=>{
+                let mut entries=Vec::new();
+                while !self.accept(&Token::CloseBrace) {
+                    let key=match self.take(){ Token::Name(k)=>k, Token::Str(k)=>k, other=>return Err(Trouble::at(line, alloc::format!("expected a property name, found {other:?}"))), };
+                    self.want(&Token::Colon,"`:`")?;
+                    let value=self.expression()?;
+                    entries.push((key, value));
+                    if !self.accept(&Token::Comma)&&self.peek()!=&Token::CloseBrace { return Err(Trouble::at(self.line(),"expected `,` or `}`")); }
+                }
+                Expression::Object { entries, line }
+            }
+            Token::Function=>{
+                self.want(&Token::OpenParen,"`(`")?;
+                let parameters=self.parameters()?;
+                self.want(&Token::OpenBrace,"`{`")?;
+                let body=self.block()?;
+                self.want(&Token::CloseBrace,"`}`")?;
+                Expression::Function { name: None, parameters, body, line }
+            }
+            Token::Name(name)=>{
+                if self.accept(&Token::Arrow){ let body=self.arrow_body()?; return Ok(Expression::Function { name: None, parameters: alloc::vec![name], body, line }); }
+                Expression::Name(name, line)
+            }
+            other=>return Err(Trouble::at(line, alloc::format!("expected a value, found {other:?}"))),
+        };
         Ok(expression)
     }
-
-    fn parse_primary(&mut self) -> Result<Expression, Trouble> {
-        let line = self.line_of();
-        let token = self.advance().token;
-        Ok(match token {
-            Token::Number(value) => Expression::Number(value, line),
-            Token::Str(text) => Expression::Str(text, line),
-            Token::True => Expression::Bool(true, line),
-            Token::False => Expression::Bool(false, line),
-            Token::Null => Expression::Null(line),
-            Token::Name(name) => Expression::Name(name, line),
-            Token::OpenParen => {
-                let expression = self.parse_expression()?;
-                self.expect(Token::CloseParen)?;
-                expression
-            }
-            token => {
-                return Err(Trouble::at(
-                    line,
-                    format!("expected an expression, found {token:?}"),
-                ))
-            }
-        })
+    fn arrow_body(&mut self)->Result<Program,Trouble>{
+        if self.accept(&Token::OpenBrace){ let body=self.block()?; self.want(&Token::CloseBrace,"`}`")?; Ok(body) }
+        else { let expression=self.expression()?; Ok(alloc::vec![Statement::Return { value: Some(expression), line: self.line() }]) }
     }
-}
-
-fn is_assignable(expression: &Expression) -> bool {
-    matches!(
-        expression,
-        Expression::Name(..) | Expression::Member { .. }
-    )
-}
-
-fn target_of(expression: Expression) -> Result<Target, Trouble> {
-    match expression {
-        Expression::Name(name, _line) => Ok(Target::Name(name)),
-        Expression::Member {
-            object,
-            property,
-            line,
-        } => Ok(Target::Member {
-            object,
-            property,
-            line,
-        }),
-        _ => Err(Trouble::at(0, "cannot assign to that")),
-    }
-}
-
-fn binary_precedence(token: &Token) -> Option<usize> {
-    if Parser::is_binary(token) {
-        Some(Parser::precedence(token))
-    } else {
-        None
-    }
-}
-
-fn binary_operator(token: &Token) -> Result<Binary, Trouble> {
-    Ok(match token {
-        Token::Plus => Binary::Add,
-        Token::Minus => Binary::Subtract,
-        Token::Star => Binary::Multiply,
-        Token::Slash => Binary::Divide,
-        Token::Percent => Binary::Remainder,
-        Token::Equal => Binary::Equal,
-        Token::NotEqual => Binary::NotEqual,
-        Token::Less => Binary::Less,
-        Token::LessOrEqual => Binary::LessOrEqual,
-        Token::Greater => Binary::Greater,
-        Token::GreaterOrEqual => Binary::GreaterOrEqual,
-        Token::LogicalAnd => Binary::And,
-        Token::LogicalOr => Binary::Or,
-        token => return Err(Trouble::at(0, format!("not an operator: {token:?}"))),
-    })
-}
-
-/// エントリポイント: トークン列をプログラム木に変換する。
-pub fn parse(tokens: &[Spanned]) -> Result<Program, Trouble> {
-    Parser::parse(tokens)
 }
