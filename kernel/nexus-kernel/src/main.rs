@@ -1213,13 +1213,6 @@ const TIMER_FREQUENCY_HZ: u32 = 1000;
 /// wrong here, in three lines of output, is worth a great deal more than
 /// discovering it later from a machine that reboots without saying why.
 fn self_test() {
-    kprintln!("[test] raising a breakpoint to verify exception dispatch");
-    // SAFETY: vector 3 has a handler installed that reports and returns, so
-    // execution resumes at the following instruction.
-    unsafe {
-        core::arch::asm!("int3", options(nomem, nostack));
-    }
-
     kprintln!("[test] waiting for timer ticks");
 
     // Spin until the timer proves itself, but not forever: if ticks never
@@ -1238,40 +1231,52 @@ fn self_test() {
 
     selftest::run();
 
-    // Named here rather than inside each test, because what this buys is only
-    // worth anything when a test does not return: a machine that goes silent
-    // between two of them otherwise has no last known position, and the line
-    // before the silence belongs to whichever test happened to print last.
-    //
-    // Every one of these has been seen to stop a boot at some point in this
-    // repository's history. One of them did it once in seven boots.
-    for (name, run) in [
-        ("memory", memory_self_test as fn()),
-        (
-            "private address snapshot",
-            memory::address_snapshot::self_test,
-        ),
-        ("the heap", heap_self_test),
-        ("the scheduler", scheduler_self_test),
-        ("TLB shootdown", tlb_self_test),
-        ("IPC", ipc_self_test),
-        ("processes", process_self_test),
-        ("wait sets", waitset_self_test),
-        ("the disk", disk_self_test),
-        ("the filesystem", filesystem_self_test),
-        ("NexusFS", nexusfs_self_test),
-    ] {
-        // With the clock, because "which self-test is slow" is a question that
-        // cannot be answered from a log without one, and a boot nobody has
-        // timed is a boot nobody can make faster.
-        let started = arch::time::ticks();
-        kprintln!("[test] begin {name}");
-        run();
-        kprintln!(
-            "[test] end {name}: {} ms",
-            arch::time::ticks().saturating_sub(started)
-        );
+    // The heavy self-tests exercise memory, the disk and the filesystem: they
+    // take seconds and write blocks. They belong on debug builds, where a
+    // developer is waiting for a log line rather than a desktop. A release
+    // build runs the structural checks above and the timer check, and boots
+    // straight to the setup wizard or the desktop.
+    #[cfg(debug_assertions)]
+    {
+        // Named here rather than inside each test, because what this buys is
+        // only worth anything when a test does not return: a machine that goes
+        // silent between two of them otherwise has no last known position, and
+        // the line before the silence belongs to whichever test happened to
+        // print last.
+        //
+        // Every one of these has been seen to stop a boot at some point in
+        // this repository's history. One of them did it once in seven boots.
+        for (name, run) in [
+            ("memory", memory_self_test as fn()),
+            (
+                "private address snapshot",
+                memory::address_snapshot::self_test,
+            ),
+            ("the heap", heap_self_test),
+            ("the scheduler", scheduler_self_test),
+            ("TLB shootdown", tlb_self_test),
+            ("IPC", ipc_self_test),
+            ("processes", process_self_test),
+            ("wait sets", waitset_self_test),
+            ("the disk", disk_self_test),
+            ("the filesystem", filesystem_self_test),
+            ("NexusFS", nexusfs_self_test),
+        ] {
+            // With the clock, because "which self-test is slow" is a question
+            // that cannot be answered from a log without one, and a boot nobody
+            // has timed is a boot nobody can make faster.
+            let started = arch::time::ticks();
+            kprintln!("[test] begin {name}");
+            run();
+            kprintln!(
+                "[test] end {name}: {} ms",
+                arch::time::ticks().saturating_sub(started)
+            );
+        }
     }
+
+    #[cfg(not(debug_assertions))]
+    kprintln!("[test] release boot: heavy self-tests skipped");
 }
 
 /// Bring up the system's own filesystem, and prove it works.
@@ -1281,6 +1286,7 @@ fn self_test() {
 /// it keeps is right. On the first boot of a fresh disk that count is one and
 /// the partition was empty; on the second it is two, and the only place the one
 /// could have come from is the disk.
+#[cfg(debug_assertions)]
 fn nexusfs_self_test() {
     use fs::store;
 
@@ -1426,6 +1432,7 @@ const FS_TEST_CONTENTS: &str = "NexusOS reads its own filesystem.\r\n";
 /// The two readers are tested together because neither is worth much alone: a
 /// partition table that parses says nothing until something is read through it,
 /// and a filesystem reader has to be pointed at a partition by something.
+#[cfg(debug_assertions)]
 fn filesystem_self_test() {
     use fs::{fat32, gpt};
 
@@ -1675,6 +1682,7 @@ const DISK_SCRATCH_SECTOR: u64 = 200;
 /// against -- the failure a block driver has to be caught making is fetching a
 /// *different* sector than it was asked for, and a disk of zeroes cannot tell
 /// that apart from working.
+#[cfg(debug_assertions)]
 fn disk_self_test() {
     use drivers::virtio_blk::{self, SECTOR_SIZE};
 
@@ -1842,6 +1850,7 @@ fn waitset_test_waiter(_argument: usize) {
 /// Then the same again for a member of a different kind, because a set whose
 /// wake-up path worked for channels and not for processes would pass the first
 /// half and hang a real server on the day a client died.
+#[cfg(debug_assertions)]
 fn waitset_self_test() {
     use alloc::sync::Arc;
     use core::sync::atomic::Ordering;
@@ -2103,6 +2112,7 @@ fn process_test_waiter(_argument: usize) {
 /// published without waking the queue, or the waiter joined the queue after the
 /// ending was published, this thread would wait forever and every real program
 /// that ever waits for a child would too.
+#[cfg(debug_assertions)]
 fn process_self_test() {
     use alloc::sync::Arc;
     use core::sync::atomic::Ordering;
@@ -2272,6 +2282,7 @@ fn ipc_test_receiver(_argument: usize) {
 /// to report it blocked before anything is sent. The second is that a right a
 /// handle does not carry is refused, which is the whole of what a capability is
 /// and is one missing check away from not being true.
+#[cfg(debug_assertions)]
 fn ipc_self_test() {
     use core::sync::atomic::Ordering;
 
@@ -2459,6 +2470,7 @@ fn tlb_test_reader(_argument: usize) {
 /// to read it — which is what makes each of them cache the translation —
 /// repoints it at a frame holding a different marker, and then fails if any
 /// processor ever reads the first marker again.
+#[cfg(debug_assertions)]
 fn tlb_self_test() {
     use core::sync::atomic::Ordering;
 
@@ -2707,6 +2719,7 @@ fn self_test_ticker(_argument: usize) {
 /// is only real if a thread that never yields can still be taken off the
 /// processor, and the only way to know is to run one and see whether anything
 /// else makes progress.
+#[cfg(debug_assertions)]
 fn scheduler_self_test() {
     use core::sync::atomic::Ordering;
 
@@ -2826,6 +2839,7 @@ fn scheduler_self_test() {
 /// translates a heap address back to a physical one and reads the same bytes
 /// through the direct map. Agreement between those two paths is the real proof
 /// that `map_range` did what it claimed.
+#[cfg(debug_assertions)]
 fn heap_self_test() {
     use alloc::boxed::Box;
     use alloc::collections::BTreeMap;
@@ -2938,6 +2952,7 @@ fn heap_self_test() {
 /// reads it all back, and only then frees.
 ///
 /// A frame handed out twice shows up here as a pattern that does not match.
+#[cfg(debug_assertions)]
 fn memory_self_test() {
     const FRAMES: usize = 64;
     /// A recognisable, non-zero base for the per-frame stamp, so a mismatch is

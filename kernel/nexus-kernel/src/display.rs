@@ -112,7 +112,7 @@ const MUTED: Color = Color(0x0084_9AB8);
 /// The bar along the bottom.
 const BAR: Color = Color(0x0008_0E18);
 /// The height of the boot progress bar's track, in pixels.
-const BAR_TRACK_HEIGHT: u32 = 8;
+const BAR_TRACK_HEIGHT: u32 = 14;
 
 /// Whether the adopted framebuffer belongs to the GPU driver rather than the
 /// firmware.
@@ -251,10 +251,12 @@ fn paint_logo() {
                 // Brighter towards the middle, which is where the eye goes.
                 let fade = 255 - (step - inner) * 200 / radius.max(1);
                 let colour = Color::BLACK.blend(ACCENT, fade as u8);
-                // Two pixels thick, so the mark reads at any size the firmware
-                // happens to have given us.
-                fb.put_pixel(x as u32, y as u32, colour);
-                fb.put_pixel((x + 1) as u32, y as u32, colour);
+                // A two-by-two block at each step makes the spoke a solid line
+                // even on diagonal directions where individual pixels would
+                // otherwise skip and read as a dotted stitch.
+                let from_x = x.saturating_sub(1) as u32;
+                let from_y = y.saturating_sub(1) as u32;
+                fb.fill_rect(from_x, from_y, 2, 2, colour);
             }
         }
 
@@ -296,10 +298,12 @@ fn paint_logo() {
 fn paint_glow_node(fb: &mut Framebuffer, centre_x: u32, centre_y: u32, radius: u32) {
     let width = fb.width();
     let height = fb.height();
-    let node = (radius / 10).max(4);
+    // The bright core: larger than before so the mark has a clear focal point
+    // instead of a lost pixel in the middle of the spokes.
+    let node = (radius / 6).max(8);
     // The halo's radius: big enough to read as a glow, capped so a large
     // surface does not turn the boot screen into a per-pixel exercise.
-    let halo = (radius / 3).min(96).max(node * 2);
+    let halo = (radius / 3).min(120).max(node * 2);
     let radius2 = (halo as i64) * (halo as i64);
     let centre_x = centre_x as i32;
     let centre_y = centre_y as i32;
@@ -464,9 +468,9 @@ fn draw_timeline(fb: &mut Framebuffer, place: &BootGeometry, done: usize) {
             (PANEL, None, MUTED)
         };
         if let Some(ring) = ring {
-            disc(fb, x, place.nodes_y, 9, ring);
+            disc(fb, x, place.nodes_y, 11, ring);
         }
-        disc(fb, x, place.nodes_y, 6, fill);
+        disc(fb, x, place.nodes_y, 8, fill);
         let label = i18n::text(key);
         let width = Framebuffer::text_width(label, place.label_scale);
         fb.draw_text(
@@ -518,8 +522,18 @@ pub fn progress(done: u32, total: u32) {
         let bar_x = place.centre_x.saturating_sub(place.bar_width / 2);
         let radius = place.bar_height / 2;
         if filled > 0 {
-            fb.fill_rect(bar_x, place.bar_y, filled, place.bar_height, ACCENT);
-            disc(fb, bar_x + filled, place.bar_y + radius, radius, ACCENT);
+            // A slightly brighter edge at the leading rim, so the bar looks
+            // like it is being drawn in rather than just filled.
+            let rim = ACCENT.blend(TEXT, 120);
+            fb.fill_rect(bar_x, place.bar_y, filled.saturating_sub(radius), place.bar_height, rim);
+            fb.fill_rect(bar_x, place.bar_y, radius, place.bar_height, ACCENT);
+            disc(fb, bar_x + filled, place.bar_y + radius, radius, rim);
+            // A soft glow just past the leading edge, fading into the track.
+            let glow_x = bar_x + filled + radius;
+            if glow_x < bar_x + place.bar_width {
+                let glow = ACCENT.blend(PANEL, 160);
+                fb.fill_rect(glow_x, place.bar_y, radius, place.bar_height, glow);
+            }
         }
         // The stage after the firmware's is the first step, so step `done`
         // has finished stage `done`.
