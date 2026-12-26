@@ -86,12 +86,16 @@ pub enum Display {
 }
 
 /// One run of text, with how it is drawn and where it leads.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Span {
     pub text: String,
     pub style: Style,
     /// The `href` of the innermost `<a>` this run is inside, if any.
     pub link: Option<String>,
+    /// The element's `class` attribute, for CSS class selectors.
+    pub class: Option<String>,
+    /// The element's `id` attribute, for CSS ID selectors.
+    pub id: Option<String>,
 }
 
 /// One thing that is drawn on a line of its own.
@@ -548,6 +552,12 @@ struct Builder {
     quote: usize,
     /// Whether the last thing added was a space, so runs of space collapse.
     space: bool,
+    /// The `class` attribute of the element currently being built, for CSS
+    /// class selectors.
+    current_class: Option<String>,
+    /// The `id` attribute of the element currently being built, for CSS ID
+    /// selectors.
+    current_id: Option<String>,
 }
 
 /// What the block being built will become.
@@ -571,6 +581,8 @@ impl Builder {
             lists: Vec::new(),
             quote: 0,
             space: true,
+            current_class: None,
+            current_id: None,
         }
     }
 
@@ -617,6 +629,8 @@ impl Builder {
                 text: String::new(),
                 style: self.style,
                 link,
+                class: self.current_class.clone(),
+                id: self.current_id.clone(),
             });
         }
         if let Some(span) = self.spans.last_mut() {
@@ -868,12 +882,34 @@ fn apply_rule_style(style: &mut Style, rule: &Style) {
 }
 
 /// Act on one tag.
+/// Whether a stylesheet selector is a class selector (`.foo`).
+fn is_class_selector(selector: &str) -> bool {
+    selector.starts_with('.') && selector.len() > 1
+}
+
+/// Whether a stylesheet selector is an ID selector (`#foo`).
+fn is_id_selector(selector: &str) -> bool {
+    selector.starts_with('#') && selector.len() > 1
+}
+
+/// The class name part of a `.class` selector, without the leading dot.
+fn class_name(selector: &str) -> &str {
+    &selector[1..]
+}
+
+/// The ID part of a `#id` selector, without the leading hash.
+fn id_name(selector: &str) -> &str {
+    &selector[1..]
+}
+
 fn apply(builder: &mut Builder, tag: &Tag) {
     let name = tag.name.as_str();
 
     if is_void(name) {
         // Void elements have no closing tag: apply inline style directly
         // without scoping, matching existing inline-style behaviour.
+        builder.current_class = tag.attribute("class").map(|s| s.to_string());
+        builder.current_id = tag.attribute("id").map(|s| s.to_string());
         if let Some(style_attr) = tag.attribute("style") {
             parse_css_style(style_attr, &mut builder.style);
         }
@@ -882,12 +918,26 @@ fn apply(builder: &mut Builder, tag: &Tag) {
         if !builder.style_stack.is_empty() {
             builder.style = builder.style_stack.pop().unwrap();
         }
+        builder.current_class = None;
+        builder.current_id = None;
     } else {
-        // Save the enclosing style, then apply matching stylesheet rules
-        // before the inline attribute (the attribute always wins).
+        // Save the enclosing style and class/id, then apply matching
+        // stylesheet rules before the inline attribute (the attribute always
+        // wins).
         builder.style_stack.push(builder.style);
+        builder.current_class = tag.attribute("class").map(|s| s.to_string());
+        builder.current_id = tag.attribute("id").map(|s| s.to_string());
         for (selector, rule) in &builder.stylesheets {
-            if selector == name {
+            let matches = if selector == name {
+                true
+            } else if is_class_selector(selector) {
+                builder.current_class.as_deref() == Some(class_name(selector))
+            } else if is_id_selector(selector) {
+                builder.current_id.as_deref() == Some(id_name(selector))
+            } else {
+                false
+            };
+            if matches {
                 apply_rule_style(&mut builder.style, rule);
             }
         }
@@ -1169,6 +1219,7 @@ pub fn execute_simple_js(document: &mut Document, script: &str) {
                     text: val.to_string(),
                     style: Style::default(),
                     link: None,
+                    ..Default::default()
                 }]));
             }
         } else if let Some(inner) = line.strip_prefix("document.writeln(") {
@@ -1178,6 +1229,7 @@ pub fn execute_simple_js(document: &mut Document, script: &str) {
                     text: alloc::format!("{val}\n"),
                     style: Style::default(),
                     link: None,
+                    ..Default::default()
                 }]));
             }
         }
@@ -1329,7 +1381,8 @@ mod tests {
                     vec![Span {
                         text: String::from("big"),
                         style: Style::default(),
-                        link: None
+                        link: None,
+                        ..Default::default()
                     }]
                 ),
                 Block::Heading(
@@ -1337,7 +1390,8 @@ mod tests {
                     vec![Span {
                         text: String::from("small"),
                         style: Style::default(),
-                        link: None
+                        link: None,
+                        ..Default::default()
                     }]
                 ),
             ]
@@ -1690,7 +1744,8 @@ mod tests {
                 vec![Span {
                     text: String::from("Example Domain"),
                     style: Style::default(),
-                    link: None
+                    link: None,
+                    ..Default::default()
                 }]
             )
         );
