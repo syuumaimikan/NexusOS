@@ -67,6 +67,14 @@ pub struct Style {
     pub width: Option<u32>,
     /// A height in pixels, when the author set one.
     pub height: Option<u32>,
+    /// Space around the box, outside the border.
+    pub margin: Option<u32>,
+    /// Space inside the border, around the content.
+    pub padding: Option<u32>,
+    /// Border width in pixels, drawn around the padding box.
+    pub border: Option<u32>,
+    /// Border colour, defaulting to the element's text colour.
+    pub border_color: Option<u32>,
 }
 
 /// Whether a box takes its own line or flows inline with its neighbours.
@@ -840,6 +848,18 @@ fn apply_rule_style(style: &mut Style, rule: &Style) {
     if let Some(h) = rule.height {
         style.height = Some(h);
     }
+    if let Some(m) = rule.margin {
+        style.margin = Some(m);
+    }
+    if let Some(p) = rule.padding {
+        style.padding = Some(p);
+    }
+    if let Some(b) = rule.border {
+        style.border = Some(b);
+    }
+    if let Some(c) = rule.border_color {
+        style.border_color = Some(c);
+    }
 }
 
 /// Act on one tag.
@@ -1073,6 +1093,10 @@ pub fn parse_css_style(style_attr: &str, style: &mut Style) {
                         Some(Display::Block)
                     };
                 }
+                "margin" => style.margin = parse_length(&val),
+                "padding" => style.padding = parse_length(&val),
+                "border" => style.border = parse_length(&val),
+                "border-color" => style.border_color = parse_colour(&val),
                 _ => {}
             }
         }

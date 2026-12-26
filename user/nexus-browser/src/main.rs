@@ -61,7 +61,7 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 
 use fetch::{Fetch, Stage};
-use nexus_html::{Block, Document};
+use nexus_html::{Block, Document, Style};
 use nexus_image::{decode, Picture};
 use nexus_netclient as net;
 use nexus_ui::{Canvas, Colour, Rect};
@@ -188,6 +188,11 @@ enum LinePart {
         index: usize,
         width: u32,
         height: u32,
+    },
+    /// A horizontal border line, drawn across the line's width at `y`.
+    Border {
+        width: u32,
+        colour: Colour,
     },
 }
 
@@ -1684,6 +1689,16 @@ impl Browser {
                         cx += *width;
                         line_height = line_height.max(*height);
                     }
+                    LinePart::Border { width, colour } => {
+                        // A horizontal rule: a thin line across the line's
+                        // allocated width, centred vertically in the line.
+                        let rule_y = y + (line_height.saturating_sub(2)) / 2;
+                        canvas.fill(
+                            Rect::new(cx, rule_y, *width, 2),
+                            *colour,
+                        );
+                        line_height = line_height.max(4);
+                    }
                 }
             }
             y += line_height;
@@ -1852,35 +1867,82 @@ impl Browser {
                     let scale = if *level <= 2 { 2 } else { 1 };
                     let text = join(spans);
                     let mut col = heading;
+                    let mut style = Style::default();
                     if let Some(span) = spans.iter().find(|s| s.style.color.is_some()) {
                         if let Some(c) = span.style.color {
                             col = Colour(c);
                         }
+                        style = span.style;
                     }
-                    for piece in nexus_ui::wrap(&text, width / scale) {
+                    let border_col = style.border_color.map(Colour).unwrap_or(col);
+                    let m = style.margin.unwrap_or(0);
+                    let p = style.padding.unwrap_or(0);
+                    let b = style.border.unwrap_or(0);
+                    let line_h = nexus_ui::LINE_HEIGHT * scale;
+                    // Top margin, padding, border.
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..p / line_h {
+                        lines.push(blank());
+                    }
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    // Content, indented by horizontal padding and wrapped to the
+                    // content box width.
+                    let content_w = width.saturating_sub(p * 2);
+                    for piece in nexus_ui::wrap(&text, content_w / scale) {
                         lines.push(text_line(
                             piece.to_string(),
-                            0,
+                            p,
                             scale,
                             col,
                             None,
                             false,
-                            nexus_ui::LINE_HEIGHT * scale,
+                            line_h,
                         ));
                     }
-                    lines.push(blank());
+                    // Bottom border, padding, margin.
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    for _ in 0..p / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
                 }
                 Block::Item {
                     depth,
                     marker,
                     spans,
                 } => {
-                    let indent = 16 + *depth as u32 * 20;
+                    let mut style = Style::default();
+                    if let Some(span) = spans.first() {
+                        style = span.style;
+                    }
+                    let border_col = style.border_color.map(Colour).unwrap_or(ink);
+                    let m = style.margin.unwrap_or(0);
+                    let p = style.padding.unwrap_or(0);
+                    let b = style.border.unwrap_or(0);
+                    let line_h = nexus_ui::LINE_HEIGHT;
+                    let base_indent = 16 + *depth as u32 * 20;
+                    // Top margin, padding, border.
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..p / line_h {
+                        lines.push(blank());
+                    }
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    let indent = base_indent.saturating_add(p);
                     let text = format!("{marker} {}", self.number(spans, &mut link_number));
-                    for (index, piece) in nexus_ui::wrap(&text, width.saturating_sub(indent))
-                        .iter()
-                        .enumerate()
-                    {
+                    let content_w = width.saturating_sub(indent.saturating_add(p));
+                    for (index, piece) in nexus_ui::wrap(&text, content_w).iter().enumerate() {
                         lines.push(text_line(
                             (*piece).to_string(),
                             if index == 0 { indent } else { indent + 16 },
@@ -1888,14 +1950,45 @@ impl Browser {
                             ink,
                             None,
                             false,
-                            nexus_ui::LINE_HEIGHT,
+                            line_h,
                         ));
+                    }
+                    // Bottom border, padding, margin.
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    for _ in 0..p / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
                     }
                 }
                 Block::Quote(depth, spans) => {
-                    let indent = 16 + (*depth as u32).min(4) * 16;
+                    let mut style = Style::default();
+                    if let Some(span) = spans.first() {
+                        style = span.style;
+                    }
+                    let border_col = style.border_color.map(Colour).unwrap_or(dim.blend(ink, 120));
+                    let m = style.margin.unwrap_or(0);
+                    let p = style.padding.unwrap_or(0);
+                    let b = style.border.unwrap_or(0);
+                    let line_h = nexus_ui::LINE_HEIGHT;
+                    let base_indent = 16 + (*depth as u32).min(4) * 16;
+                    // Top margin, padding, border.
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..p / line_h {
+                        lines.push(blank());
+                    }
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    let indent = base_indent.saturating_add(p);
                     let text = self.number(spans, &mut link_number);
-                    for piece in nexus_ui::wrap(&text, width.saturating_sub(indent)) {
+                    let content_w = width.saturating_sub(indent.saturating_add(p));
+                    for piece in nexus_ui::wrap(&text, content_w) {
                         lines.push(text_line(
                             format!("│ {piece}"),
                             indent,
@@ -1903,16 +1996,26 @@ impl Browser {
                             dim.blend(ink, 120),
                             None,
                             false,
-                            nexus_ui::LINE_HEIGHT,
+                            line_h,
                         ));
                     }
-                    lines.push(blank());
+                    // Bottom border, padding, margin.
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    for _ in 0..p / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
                 }
                 Block::Paragraph(spans) => {
                     let text = self.number(spans, &mut link_number);
                     let mut col = ink;
                     let mut bg = None;
                     let mut ul = false;
+                    let mut style = Style::default();
                     if let Some(span) = spans.iter().find(|s| {
                         s.style.color.is_some() || s.style.bg_color.is_some() || s.style.underline
                     }) {
@@ -1923,21 +2026,64 @@ impl Browser {
                             bg = Some(Colour(b));
                         }
                         ul = span.style.underline;
+                        style = span.style;
                     }
-                    for piece in nexus_ui::wrap(&text, width) {
+                    let border_col = style.border_color.map(Colour).unwrap_or(col);
+                    let m = style.margin.unwrap_or(0);
+                    let p = style.padding.unwrap_or(0);
+                    let b = style.border.unwrap_or(0);
+                    let line_h = nexus_ui::LINE_HEIGHT;
+                    // Top margin, padding, border.
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..p / line_h {
+                        lines.push(blank());
+                    }
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    // Content, indented by horizontal padding and wrapped to the
+                    // content box width.
+                    let content_w = width.saturating_sub(p * 2);
+                    for piece in nexus_ui::wrap(&text, content_w) {
                         lines.push(text_line(
                             piece.to_string(),
-                            0,
+                            p,
                             1,
                             col,
                             bg,
                             ul,
-                            nexus_ui::LINE_HEIGHT,
+                            line_h,
                         ));
                     }
-                    lines.push(blank());
+                    // Bottom border, padding, margin.
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    for _ in 0..p / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
                 }
                 Block::Image { src, alt, style } => {
+                    let border_col = style.border_color.map(Colour).unwrap_or(ink);
+                    let m = style.margin.unwrap_or(0);
+                    let pad = style.padding.unwrap_or(0);
+                    let b = style.border.unwrap_or(0);
+                    let line_h = nexus_ui::LINE_HEIGHT;
+                    // Top margin, padding, border.
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..pad / line_h {
+                        lines.push(blank());
+                    }
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
                     let index = self.images.iter().position(|image| image.src == *src);
                     let Some(index) = index else {
                         // Not fetched yet, or it failed: the alt text stands in.
@@ -1948,7 +2094,7 @@ impl Browser {
                         };
                         lines.push(text_line(
                             text,
-                            0,
+                            pad,
                             1,
                             dim,
                             None,
@@ -1959,27 +2105,36 @@ impl Browser {
                         continue;
                     };
                     let picture = &self.images[index];
-                    let (display_w, display_h) = match (&picture.picture, style) {
-                        (Some(p), style) => {
+                    let (display_w, display_h) = match (&picture.picture, &style) {
+                        (Some(pic), style) => {
                             // The author's box, if given, otherwise fit to the
                             // line width while keeping the aspect ratio.
-                            let max_w = style.width.unwrap_or(width);
-                            let max_h = style.height.unwrap_or(width);
-                            let mut w = p.width.min(max_w);
-                            let mut h = p.height * w / p.width.max(1);
+                            let max_w = style.width.unwrap_or(width.saturating_sub(pad * 2));
+                            let max_h = style.height.unwrap_or(width.saturating_sub(pad * 2));
+                            let mut w = pic.width.min(max_w);
+                            let mut h = pic.height * w / pic.width.max(1);
                             if h == 0 {
                                 h = 1;
                             }
                             if h > max_h {
                                 h = max_h;
-                                w = p.width * h / p.height.max(1);
+                                w = pic.width * h / pic.height.max(1);
                             }
                             (w.max(1), h.max(1))
                         }
                         _ => (width, nexus_ui::LINE_HEIGHT),
                     };
                     lines.push(picture_line(index, display_w, display_h));
-                    lines.push(blank());
+                    // Bottom border, padding, margin.
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    for _ in 0..pad / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
                 }
             }
         }
@@ -2084,6 +2239,20 @@ fn picture_line(index: usize, width: u32, height: u32) -> Line {
     }
 }
 
+/// One line holding a horizontal border, drawn across `width` at `colour`.
+fn border_line(width: u32, thickness: u32, colour: Colour) -> Line {
+    Line {
+        parts: alloc::vec![LinePart::Border {
+            width,
+            colour,
+        }],
+        x: 0,
+        bg_colour: None,
+        height: thickness.max(2),
+    }
+}
+
+
 /// The text of every run, joined.
 fn join(spans: &[nexus_html::Span]) -> String {
     spans.iter().map(|span| span.text.as_str()).collect()
@@ -2151,6 +2320,9 @@ fn find_links_in_line(parts: &[LinePart], origin_x: u32) -> Vec<(usize, u32, u32
                 cursor += nexus_ui::measure(text) * scale;
             }
             LinePart::Picture { width, .. } => {
+                cursor += width;
+            }
+            LinePart::Border { width, .. } => {
                 cursor += width;
             }
         }
