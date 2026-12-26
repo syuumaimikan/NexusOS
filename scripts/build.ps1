@@ -137,10 +137,6 @@ $AiElf = Join-Path $RepoRoot "target/x86_64-nexus-user/$Profile/nexus-ai"
 $StagedAi = Publish-Program -Elf $AiElf -ProgramDir $ProgramDir -Name 'ai.elf'
 $aiSize = [math]::Round((Get-Item $StagedAi).Length / 1KB, 1)
 
-$GeminiElf = Join-Path $RepoRoot "target/x86_64-nexus-user/$Profile/nexus-gemini"
-$StagedGemini = Publish-Program -Elf $GeminiElf -ProgramDir $ProgramDir -Name 'gemini.elf'
-$geminiSize = [math]::Round((Get-Item $StagedGemini).Length / 1KB, 1)
-
 $ViewElf = Join-Path $RepoRoot "target/x86_64-nexus-user/$Profile/nexus-view"
 $StagedView = Publish-Program -Elf $ViewElf -ProgramDir $ProgramDir -Name 'view.elf'
 $viewSize = [math]::Round((Get-Item $StagedView).Length / 1KB, 1)
@@ -393,7 +389,6 @@ Write-Host "  launcher   : $launchSize KiB  -> BIN\LAUNCH.ELF on the disk"
 Write-Host "  editor     : $editSize KiB  -> BIN\EDIT.ELF on the disk"
 Write-Host "  assistant  : $assistSize KiB  -> BIN\ASSIST.ELF on the disk"
 Write-Host "  ai service : $aiSize KiB  -> BIN\AI.ELF on the disk"
-Write-Host "  gemini agt : $geminiSize KiB  -> BIN\GEMINI.ELF on the disk"
 Write-Host "  picture    : $pictureSize KiB  -> PICTURES\NEXUS.PNG on the disk"
 Write-Host "  recording  : $videoSize KiB  -> PICTURES\NEXUS.AVI on the disk"
 Write-Host "  root store : $rootsSize KiB  -> SYSTEM\ROOTS.NXR on the disk"
