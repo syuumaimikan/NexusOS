@@ -1810,24 +1810,54 @@ impl Browser {
                     text,
                     color,
                     bg_color,
+                    style,
                     ..
                 } => {
                     let btn_col = color.map(Colour).unwrap_or(Colour::rgb(0xff, 0xff, 0xff));
                     let bg = bg_color
                         .map(Colour)
                         .unwrap_or(Colour::rgb(0x25, 0x63, 0xeb));
+                    let border_col = style.border_color.map(Colour).unwrap_or(btn_col);
+                    let m = style.margin.unwrap_or(0);
+                    let pad = style.padding.unwrap_or(0);
+                    let b = style.border.unwrap_or(0);
+                    let line_h = nexus_ui::LINE_HEIGHT;
+                    // Top margin, padding, border.
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..pad / line_h {
+                        lines.push(blank());
+                    }
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    let btn_text = format!(" [ {text} ] ");
                     lines.push(text_line(
-                        format!(" [ {text} ] "),
-                        8,
+                        btn_text,
+                        pad,
                         1,
                         btn_col,
                         Some(bg),
                         false,
-                        nexus_ui::LINE_HEIGHT,
+                        line_h,
                     ));
-                    lines.push(blank());
+                    // Bottom border, padding, margin.
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    for _ in 0..pad / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
                 }
-                Block::Input { placeholder, value } => {
+                Block::Input {
+                    placeholder,
+                    value,
+                    style,
+                } => {
                     let display_val = if value.is_empty() {
                         if placeholder.is_empty() {
                             "..."
@@ -1837,16 +1867,41 @@ impl Browser {
                     } else {
                         value.as_str()
                     };
+                    let border_col = style.border_color.map(Colour).unwrap_or(Colour::rgb(0x94, 0xa3, 0xb8));
+                    let m = style.margin.unwrap_or(0);
+                    let pad = style.padding.unwrap_or(0);
+                    let b = style.border.unwrap_or(0);
+                    let line_h = nexus_ui::LINE_HEIGHT;
+                    // Top margin, padding, border.
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..pad / line_h {
+                        lines.push(blank());
+                    }
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    let input_text = format!(" 🔲 {display_val} ");
                     lines.push(text_line(
-                        format!(" 🔲 {display_val} "),
-                        8,
+                        input_text,
+                        pad,
                         1,
                         Colour::rgb(0x94, 0xa3, 0xb8),
                         Some(Colour::rgb(0x16, 0x20, 0x32)),
                         false,
-                        nexus_ui::LINE_HEIGHT,
+                        line_h,
                     ));
-                    lines.push(blank());
+                    // Bottom border, padding, margin.
+                    if b > 0 {
+                        lines.push(border_line(width, b, border_col));
+                    }
+                    for _ in 0..pad / line_h {
+                        lines.push(blank());
+                    }
+                    for _ in 0..m / line_h {
+                        lines.push(blank());
+                    }
                 }
                 Block::Preformatted(text) => {
                     for row in text.split('\n') {

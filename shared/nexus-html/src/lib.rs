@@ -119,9 +119,14 @@ pub enum Block {
         href: Option<String>,
         color: Option<u32>,
         bg_color: Option<u32>,
+        style: Style,
     },
     /// An input field.
-    Input { placeholder: String, value: String },
+    Input {
+        placeholder: String,
+        value: String,
+        style: Style,
+    },
     /// A picture: where to fetch it from, the words that stand for it until
     /// the picture arrives (or if it never does), and how the author sized it.
     Image { src: String, alt: String, style: Style },
@@ -146,7 +151,7 @@ impl Block {
             Self::Preformatted(text) => text.clone(),
             Self::Rule => String::new(),
             Self::Button { text, .. } => text.clone(),
-            Self::Input { placeholder, value } => {
+            Self::Input { placeholder, value, .. } => {
                 if value.is_empty() {
                     placeholder.clone()
                 } else {
@@ -918,6 +923,7 @@ fn apply(builder: &mut Builder, tag: &Tag) {
                     href,
                     color: builder.style.color,
                     bg_color: builder.style.bg_color.or(Some(0x1e293b)),
+                    style: builder.style,
                 });
             }
         }
@@ -933,12 +939,17 @@ fn apply(builder: &mut Builder, tag: &Tag) {
                     href: tag.attribute("formaction").map(|s| s.to_string()),
                     color: Some(0xffffff),
                     bg_color: Some(0x2563eb),
+                    style: builder.style,
                 });
             } else {
                 builder
                     .document
                     .blocks
-                    .push(Block::Input { placeholder, value });
+                    .push(Block::Input {
+                        placeholder,
+                        value,
+                        style: builder.style,
+                    });
             }
         }
         "a" => {
