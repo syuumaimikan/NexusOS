@@ -1168,6 +1168,22 @@ impl App for Assistant {
                     }
                 }
             }
+        } else if key == Some(nexus_window::FIRST_KEY + 1) {
+            // Gemini エージェントからの応答。単純エコーを返すだけなので、
+            // 何が飛んできたかをそのままトランスクリプトに書く。
+            if let Some(gemini) = self.gemini {
+                let mut reply = [0u8; 128];
+                let mut handles = [Handle(0); 4];
+                if let Ok(received) = nexus_user::receive(gemini, &mut reply, &mut handles) {
+                    for handle in &handles[..received.handles] {
+                        nexus_user::close(*handle).ok();
+                    }
+                    if let Ok(text) = core::str::from_utf8(&reply[..received.bytes]) {
+                        self.say(text, Kindness::Said);
+                    }
+                    return true;
+                }
+            }
         }
         false
     }

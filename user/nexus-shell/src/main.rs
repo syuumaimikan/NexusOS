@@ -50,7 +50,8 @@ use alloc::string::{String, ToString as _};
 use core::panic::PanicInfo;
 
 use nexus_config::{key, Settings};
-use nexus_look::Look;
+use nexus_ime::Script;
+use nexus_look::{Font, Look};
 use nexus_time::Zone;
 use nexus_ui::{Canvas, Colour, Rect};
 use nexus_user::Handle;
@@ -105,8 +106,10 @@ mod wire {
     pub const CLICK: &[u8] = b"clk";
     /// The interface language is now this.
     pub const LANGUAGE: &[u8] = b"lng";
-    /// The active input script is now this: 0 = Latin, 1 = hiragana, 2 = katakana.
-    pub const INPUT_SCRIPT: &[u8] = b"inp";
+    /// The text face is now this: `crisp` (0) or `smooth` (1), four bytes.
+    pub const FONT_FACE: &[u8] = b"fnt ";
+    /// The input script is now this: `Direct` (0), `Hiragana` (1), `Katakana` (2).
+    pub const IME_SCRIPT: &[u8] = b"ime ";
 
     /// This program has drawn.
     pub const DAMAGED: &[u8] = b"damaged";
@@ -200,6 +203,17 @@ struct Desktop {
     /// minute tick as the clock -- because somebody changing the accent expects
     /// the strip to follow the windows, and the windows follow it already.
     look: Look,
+    /// The face text is drawn in, and whether its edges are soft.
+    ///
+    /// What the settings said at startup, until the compositor announces
+    /// another -- then the strip redraws in the face the machine is set to,
+    /// not the one that happened to be saved when it started.
+    text_style: (nexus_ui::font::Face, bool),
+    /// What script typing goes through: `Direct`, `Hiragana`, `Katakana`.
+    ///
+    /// The compositor owns the one machine-wide script and announces it on
+    /// `ime `; this is what the bottom-right indicator shows.
+    ime_script: Script,
     /// The directory the settings and the update record live in, if this
     /// program was given one.
     settings: Option<Handle>,
@@ -231,10 +245,6 @@ struct Desktop {
     occupied: u16,
     /// Today's date, worded for the interface language. Kept with the clock.
     date: String,
-    /// The active input script: 0 = Latin letters, 1 = hiragana, 2 = katakana.
-    /// Told by the compositor whenever the settings say, and shown in the
-    /// strip so the active input script is visible at a glance.
-    script: u8,
     /// Audio volume level text from settings.
     volume: String,
 }
@@ -327,6 +337,22 @@ impl Desktop {
             right.y,
             width,
             right.height,
+        )
+    }
+
+    /// Where the input-script indicator lives: bottom-right of the strip,
+    /// like a language bar on a taskbar.
+    ///
+    /// Small, always visible, and clear of the session controls at the top
+    /// right and of the dock buttons.
+    fn ime_rect(&self) -> Rect {
+        let width = 28;
+        let height = 20;
+        Rect::new(
+            self.width.saturating_sub(width + GAP * 2),
+            self.height.saturating_sub(height + GAP * 2),
+            width,
+            height,
         )
     }
 
@@ -588,6 +614,17 @@ extern "C" fn main() -> ! {
         nexus_i18n::set_locale(tag);
     }
 
+    // The defaults only when there is genuinely nothing to read, which on
+    // a machine nobody has configured is the truth.
+    let look = read_look(settings).unwrap_or_default();
+    let text_style = (
+        match look.font {
+            Font::Smooth => nexus_ui::font::Face::Smooth,
+            Font::Crisp => nexus_ui::font::Face::Crisp,
+        },
+        look.smooth,
+    );
+
     let mut desktop = Desktop {
         slots: (read_u32(&buffer, 8) as usize).min(MAX_WINDOWS),
         windows: [state::GONE; MAX_WINDOWS],
@@ -595,9 +632,7 @@ extern "C" fn main() -> ! {
         height: read_u32(&buffer, 4),
         owner,
         zone,
-        // The defaults only when there is genuinely nothing to read, which on
-        // a machine nobody has configured is the truth.
-        look: read_look(settings).unwrap_or_default(),
+        look,
         settings,
         stopping: None,
         pending: 0,
@@ -607,8 +642,9 @@ extern "C" fn main() -> ! {
         layout: 0,
         occupied: 0,
         date: String::new(),
-        script: 0,
         volume,
+        text_style,
+        ime_script: Script::Direct,
     };
     let surface = handles[0];
 
@@ -900,12 +936,35 @@ fn run(desktop: &mut Desktop) {
             continue;
         }
 
-        if message.starts_with(wire::INPUT_SCRIPT) && message.len() >= 4 {
-            let script = message[3];
-            if script <= 2 && desktop.script != script {
-                desktop.script = script;
-                stale = true;
-            }
+        // The compositor announcing the text face: switch at once so the
+        // strip redraws in the face the machine is set to.
+        if message.starts_with(wire::FONT_FACE) && message.len() >= 8 {
+            let face = read_u32(message, 4);
+            desktop.text_style = if face == 1 {
+                (nexus_ui::font::Face::Smooth, true)
+            } else {
+                (nexus_ui::font::Face::Crisp, true)
+            };
+            nexus_user::log("shell: text face changed").ok();
+            stale = true;
+            continue;
+        }
+
+        // The compositor announcing the input script: switch at once so the
+        // strip's indicator agrees with what typing produces.
+        if message.starts_with(wire::IME_SCRIPT) && message.len() >= 8 {
+            let script = read_u32(message, 4);
+            desktop.ime_script = match script {
+                1 => Script::Hiragana,
+                2 => Script::Katakana,
+                _ => Script::Direct,
+            };
+            nexus_user::log(&alloc::format!(
+                "shell: input script is now {}",
+                desktop.ime_script.name()
+            ))
+            .ok();
+            stale = true;
             continue;
         }
 
@@ -1054,6 +1113,16 @@ fn clicked(desktop: &mut Desktop, x: u32, y: u32) -> Option<bool> {
             .map(|_| true);
     }
 
+    if desktop.ime_rect().contains(x, y) {
+        // Click the indicator to cycle the input script, like clicking the
+        // language bar on a Windows taskbar. The compositor owns the script
+        // and broadcasts the result on `ime `, so this just asks.
+        nexus_user::log("shell: clicked the input-script indicator").ok();
+        return nexus_user::send(COMPOSITOR, wire::IME_SCRIPT, &[])
+            .ok()
+            .map(|_| false);
+    }
+
     if desktop.leave().contains(x, y) {
         nexus_user::log("shell: somebody pressed the button that ends the session").ok();
         return nexus_user::send(COMPOSITOR, wire::QUIT, &[])
@@ -1126,7 +1195,7 @@ fn clicked(desktop: &mut Desktop, x: u32, y: u32) -> Option<bool> {
 fn draw(desktop: &Desktop) {
     let mut canvas = unsafe { Canvas::packed(SURFACE_AT, desktop.width, desktop.height) };
     canvas.set_layer(true);
-    canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
+    canvas.set_text_style(desktop.text_style.0, desktop.text_style.1);
     // Zero is transparent only for the desktop overlay. All app surfaces
     // retain their original opaque pixel format.
     canvas.fill(canvas.bounds(), Colour(0));
@@ -1164,27 +1233,6 @@ fn draw(desktop: &Desktop) {
     ] {
         canvas.text_centred(area, nexus_i18n::text(label), muted);
     }
-
-    // The input-script indicator: what typed letters are turned into, beside
-    // the session controls at the right edge. A person glancing at the bottom
-    // right of the screen can see whether letters go through as Latin, as
-    // hiragana or as katakana without having to type anything.
-    let name = script_name(desktop.script);
-    let width = nexus_ui::measure(name) + GAP * 2;
-    let area = Rect::new(
-        desktop.sleep().x.saturating_sub(width + GAP * 3),
-        1,
-        width,
-        TOP - 2,
-    );
-    canvas.fill_rounded(area, area.height / 2, Colour(0x78ff_ffff));
-    canvas.fill_rounded(
-        area.inset(1),
-        (area.height / 2).saturating_sub(1),
-        Colour(0xbcf4_f5fb),
-    );
-    canvas.text_centred(area, name, ink);
-
     let dock = Rect::new(desktop.dock_left(), TOP, desktop.dock_width(), 66);
     canvas.fill_rounded(dock, 18, Colour(0xaef5f3ff));
     canvas.fill_rounded(
@@ -1279,16 +1327,17 @@ fn draw(desktop: &Desktop) {
     if let Some(text) = desktop.update_line() {
         canvas.text(dock.x + 250, TOP + 52, &text, muted);
     }
-}
 
-/// What the indicator shows for each script: letters, hiragana, katakana.
-#[must_use]
-fn script_name(script: u8) -> &'static str {
-    match script {
-        1 => "あ",
-        2 => "ア",
-        _ => "A",
-    }
+    // The input-script indicator: bottom-right, like a language bar.
+    // Pill-shaped, glass-filled, with the current script's name inside.
+    let ime = desktop.ime_rect();
+    canvas.fill_rounded(ime, ime.height / 2, Colour(0x78ff_ffff));
+    canvas.fill_rounded(
+        ime.inset(1),
+        (ime.height / 2).saturating_sub(1),
+        Colour(0xbcf4_f5fb),
+    );
+    canvas.text_centred(ime, desktop.ime_script.name(), ink);
 }
 
 /// The floating top bar: a glass island in the middle of the screen.

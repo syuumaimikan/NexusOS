@@ -98,10 +98,10 @@ pub mod key {
     pub const BRIGHTNESS: &str = "display.brightness";
     /// Warm the composed frame, for evenings. `yes` or `no`.
     pub const NIGHT_SHIFT: &str = "display.night_shift";
-    /// Whether the compositor shrinks the composed frame to fit the display
-    /// when `display.resolution` or `display.scale` does not match the
-    /// framebuffer the kernel handed over. `yes` or `no`.
-    pub const AUTO_FIT: &str = "display.auto_fit";
+    /// The text face programs draw with: `crisp` (sharp pixel bitmap) or
+    /// `smooth` (anti-aliased, softer). Applied at client start-up and whenever
+    /// the setting changes.
+    pub const FONT_FACE: &str = "look.font";
 }
 
 /// A settings file, in memory.

@@ -71,7 +71,6 @@ param(
     [ValidateRange(0, 65535)][int]$HostHttpPort = 18080,
     [ValidateRange(0, 65535)][int]$MonitorPort = 0,
     [switch]$FullScreen,
-    [switch]$NoScale,
     [switch]$Release,
     [switch]$Gdb,
     # Give the guest the GPU's 3D path (virgl through the host's OpenGL).
@@ -253,11 +252,16 @@ if ($Headless) {
     $QemuArgs += @('-display', 'egl-headless', '-vnc', '127.0.0.1:5')
     Write-Host '==> 3D GPU: no QEMU window; view the desktop with a VNC viewer at 127.0.0.1:5905' -ForegroundColor Cyan
 } elseif ($FullScreen) {
-    $QemuArgs += @('-display', 'gtk,full-screen=on,zoom-to-fit=on')
-} elseif ($NoScale) {
-    $QemuArgs += @('-display', 'gtk,zoom-to-fit=off')
+    # sdl keeps the scanout QEMU was given and shows it one-to-one; full-screen
+    # makes the window the size of the host display, so a full-size window shows
+    # the guest at its native resolution instead of stretching a small scanout.
+    $QemuArgs += @('-display', 'sdl,full-screen=on')
 } else {
-    $QemuArgs += @('-display', 'gtk,zoom-to-fit=on')
+    # gtk sizes the virtio-gpu scanout to its own window -- 640x480 by default --
+    # and ignores xres/yres, so a window enlarged to full screen stretches a tiny
+    # scanout and everything on it looks coarse. sdl honours the resolution QEMU
+    # was given and opens the window at that size, one pixel for one.
+    $QemuArgs += @('-display', 'sdl')
 }
 
 if ($Gdb) {

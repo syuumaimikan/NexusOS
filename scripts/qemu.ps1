@@ -404,7 +404,9 @@ function Get-NexusQemuArgs {
     # reporting `1280x764` where every test that knew the machine expected
     # `1920x1164`, and as three input tests clicking where a window no longer
     # was. The display is part of what this machine *is*, so it is stated here
-    # with the rest of it.
+    # with the rest of it -- and QEMU is told which backend shows it: run.ps1
+    # uses sdl, because gtk sizes the scanout to its own window and ignores
+    # xres/yres, which made an enlarged window stretch a tiny scanout.
     $resMatch = $Resolution -match '^(\d+)x(\d+)$'
     $xres = if ($resMatch) { [int]$Matches[1] } else { 1920 }
     $yres = if ($resMatch) { [int]$Matches[2] } else { 1200 }

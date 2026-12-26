@@ -111,6 +111,8 @@ const TEXT: Color = Color(0x00E6_EDF5);
 const MUTED: Color = Color(0x0084_9AB8);
 /// The bar along the bottom.
 const BAR: Color = Color(0x0008_0E18);
+/// The height of the boot progress bar's track, in pixels.
+const BAR_TRACK_HEIGHT: u32 = 8;
 
 /// Whether the adopted framebuffer belongs to the GPU driver rather than the
 /// firmware.
@@ -213,9 +215,10 @@ fn paint_logo() {
         // wide screen and a tall one.
         let radius = (width.min(height) / 6).max(40);
 
-        // Twelve spokes, converging. Drawn as points along each line rather
-        // than with a line routine, because there is no line routine here and
-        // twelve of these is less code than one that is general.
+        // Twelve spokes, converging on the node rather than crossing in a
+        // smear. Drawn as points along each line rather than with a line
+        // routine, because there is no line routine here and twelve of these
+        // is less code than one that is general.
         for spoke in 0..12u32 {
             // A twelfth of a turn each, as sixteenths of a right angle in a
             // fixed-point table: there is no floating point in the kernel and
@@ -255,15 +258,10 @@ fn paint_logo() {
             }
         }
 
-        // The node itself.
-        let node = (radius / 10).max(3);
-        fb.fill_rect(
-            centre_x.saturating_sub(node),
-            centre_y.saturating_sub(node),
-            node * 2,
-            node * 2,
-            TEXT,
-        );
+        // The node: a filled disc with a halo that fades into the gradient
+        // behind it, painted on top of the spokes so it always reads as the
+        // centre of the mark.
+        paint_glow_node(fb, centre_x, centre_y, radius);
 
         let scale = (width / 240).clamp(3, 10);
         let name_y = centre_y + radius + radius / 3;
@@ -271,24 +269,84 @@ fn paint_logo() {
         let version_y = name_y + Framebuffer::line_height(scale) + 10;
         fb.draw_text_centered(version_y, &version, MUTED, (scale / 2).max(2));
 
-        // A line under it all, which is the only part that will move: the
-        // machine is starting and something on screen should say so.
+        // The track the progress bar fills as bring-up passes each stage: a
+        // capsule rather than a hairline, so the bar reads as something
+        // substantial instead of a scratch on the screen.
         let place = BootGeometry::of(width, height);
         debug_assert_eq!(
             place.bar_y,
             version_y + Framebuffer::line_height(2) + radius / 2
         );
-        fb.fill_rect(
-            place.centre_x.saturating_sub(place.bar_width / 2),
-            place.bar_y,
-            place.bar_width,
-            2,
-            PANEL,
-        );
+        paint_bar_track(fb, &place);
+
         // And the stages under it, of which the firmware's is already done.
         draw_timeline(fb, &place, 0);
     });
     LOGO_SHOWING.store(true, core::sync::atomic::Ordering::Release);
+}
+
+/// A filled white node with a halo, composited over the gradient background.
+///
+/// The halo has no alpha channel: at each pixel it blends the accent colour
+/// with the background colour the gradient already put there, at an opacity
+/// that falls off with the squared distance from the centre. That background
+/// colour is recomputed row by row exactly as `vertical_gradient` computes it,
+/// so the halo matches what is on screen whatever the row -- and no floating
+/// point is needed, only squared distances and 255-step blending.
+fn paint_glow_node(fb: &mut Framebuffer, centre_x: u32, centre_y: u32, radius: u32) {
+    let width = fb.width();
+    let height = fb.height();
+    let node = (radius / 10).max(4);
+    // The halo's radius: big enough to read as a glow, capped so a large
+    // surface does not turn the boot screen into a per-pixel exercise.
+    let halo = (radius / 3).min(96).max(node * 2);
+    let radius2 = (halo as i64) * (halo as i64);
+    let centre_x = centre_x as i32;
+    let centre_y = centre_y as i32;
+
+    for dy in -(halo as i32)..=(halo as i32) {
+        let row = centre_y + dy;
+        if row < 0 || row >= height as i32 {
+            continue;
+        }
+        // The background colour at this row: the same ramp `vertical_gradient`
+        // painted, row for row.
+        let amount = ((row as u64) * 255 / (height as u64).max(1)) as u8;
+        let background = BACKGROUND_TOP.blend(LOGO_BOTTOM, amount);
+        let dy2 = (dy as i64) * (dy as i64);
+        let mut half = 0i64;
+        while (half + 1) * (half + 1) + dy2 <= radius2 {
+            half += 1;
+        }
+        for dx in -half..=half {
+            let distance2 = dx * dx + dy2;
+            let alpha = (255 * (radius2 - distance2) / radius2) as u32;
+            if alpha < 24 {
+                continue;
+            }
+            let x = centre_x + dx;
+            if x < 0 || x >= width as i32 {
+                continue;
+            }
+            let colour = background.blend(ACCENT, alpha as u8);
+            fb.put_pixel(x as u32, row as u32, colour);
+        }
+    }
+
+    // The bright core in the middle of the halo.
+    disc(fb, centre_x as u32, centre_y as u32, node, TEXT);
+}
+
+/// The track the progress bar fills: a rounded capsule above the timeline.
+fn paint_bar_track(fb: &mut Framebuffer, place: &BootGeometry) {
+    let bar_x = place.centre_x.saturating_sub(place.bar_width / 2);
+    let radius = place.bar_height / 2;
+    fb.fill_rect(bar_x, place.bar_y, place.bar_width, place.bar_height, PANEL);
+    // Semicircular ends turn the rectangle into a capsule.
+    if place.bar_width >= radius * 2 {
+        disc(fb, bar_x, place.bar_y + radius, radius, PANEL);
+        disc(fb, bar_x + place.bar_width, place.bar_y + radius, radius, PANEL);
+    }
 }
 
 /// Where the boot screen's moving parts are, worked out from the surface size
@@ -298,6 +356,8 @@ struct BootGeometry {
     centre_x: u32,
     bar_y: u32,
     bar_width: u32,
+    /// The height of the progress bar's track.
+    bar_height: u32,
     /// The row of stage nodes, and the width of the row.
     nodes_y: u32,
     span: u32,
@@ -326,6 +386,7 @@ impl BootGeometry {
             centre_x,
             bar_y,
             bar_width,
+            bar_height: BAR_TRACK_HEIGHT,
             nodes_y: bar_y + radius / 4 + 12,
             span,
             label_scale: if widest + 8 <= slot { 2 } else { 1 },
@@ -384,12 +445,14 @@ fn draw_timeline(fb: &mut Framebuffer, place: &BootGeometry, done: usize) {
     );
 
     let node_x = |index: u32| left + slot * index + slot / 2;
-    // The line through them: lit as far as the last stage done.
+    // The line through them: thicker than a hairline, lit as far as the last
+    // stage done.
+    let line_y = place.nodes_y.saturating_sub(2);
     let first = node_x(0);
     let last = node_x(count - 1);
-    fb.fill_rect(first, place.nodes_y, last - first, 2, PANEL);
+    fb.fill_rect(first, line_y, last - first, 4, PANEL);
     let lit = node_x((done as u32).min(count - 1));
-    fb.fill_rect(first, place.nodes_y, lit - first, 2, ACCENT);
+    fb.fill_rect(first, line_y, lit - first, 4, ACCENT);
 
     for (index, key) in BOOT_STAGES.iter().enumerate() {
         let x = node_x(index as u32);
@@ -401,9 +464,9 @@ fn draw_timeline(fb: &mut Framebuffer, place: &BootGeometry, done: usize) {
             (PANEL, None, MUTED)
         };
         if let Some(ring) = ring {
-            disc(fb, x, place.nodes_y + 1, 8, ring);
+            disc(fb, x, place.nodes_y, 9, ring);
         }
-        disc(fb, x, place.nodes_y + 1, 5, fill);
+        disc(fb, x, place.nodes_y, 6, fill);
         let label = i18n::text(key);
         let width = Framebuffer::text_width(label, place.label_scale);
         fb.draw_text(
@@ -449,14 +512,15 @@ pub fn progress(done: u32, total: u32) {
     }
     with(|fb| {
         let place = BootGeometry::of(fb.width(), fb.height());
+        // The filled part of the track: bar height, with a rounded leading
+        // edge while it is still filling.
         let filled = place.bar_width * done.min(total) / total.max(1);
-        fb.fill_rect(
-            place.centre_x.saturating_sub(place.bar_width / 2),
-            place.bar_y,
-            filled,
-            2,
-            ACCENT,
-        );
+        let bar_x = place.centre_x.saturating_sub(place.bar_width / 2);
+        let radius = place.bar_height / 2;
+        if filled > 0 {
+            fb.fill_rect(bar_x, place.bar_y, filled, place.bar_height, ACCENT);
+            disc(fb, bar_x + filled, place.bar_y + radius, radius, ACCENT);
+        }
         // The stage after the firmware's is the first step, so step `done`
         // has finished stage `done`.
         draw_timeline(fb, &place, done.min(total) as usize);
@@ -577,7 +641,38 @@ fn paint_chrome() {
 
         // The bar along the bottom, where the Nexus Desktop's dock will go.
         let bar_y = height - bar_height;
-        fb.fill_rect(0, bar_y, width, bar_height, BAR);
+        let corner = (bar_height / 2).max(2);
+        // The background under the whole bar first, so the rounded corners
+        // reveal the gradient behind the bar instead of whatever happened to
+        // be on screen before.
+        let background = Gradient {
+            top: BACKGROUND_TOP,
+            bottom: BACKGROUND_BOTTOM,
+            surface_height: height,
+        };
+        fb.vertical_gradient_region(bar_y, height, background);
+
+        // The straight middle of the bar.
+        fb.fill_rect(0, bar_y, width, bar_height.saturating_sub(corner), BAR);
+
+        // The bottom rows: a semicircle at each corner rounds the bottom edge
+        // into the background. Row by row, since there is no rounded-rectangle
+        // primitive and no floating point for one -- just squared distances.
+        let centre_row = bar_y + bar_height - corner;
+        let corner2 = corner as i64 * corner as i64;
+        for row in centre_row..height {
+            let dy = (row as i64) - (centre_row as i64);
+            let mut half = 0i64;
+            while (half + 1) * (half + 1) + dy * dy <= corner2 {
+                half += 1;
+            }
+            let from = (corner as i64 - half).max(0) as u32;
+            let to = (width as i64 - corner as i64 + half).min(width as i64) as u32;
+            if to > from {
+                fb.fill_rect(from, row, to - from, 1, BAR);
+            }
+        }
+
         fb.fill_rect(0, bar_y, width, 2, ACCENT);
 
         let label_scale = (bar_height / 22).clamp(1, 2);

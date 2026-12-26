@@ -66,7 +66,8 @@ def main():
         (ROOT / "control.txt").write_bytes(control)
     with tarfile.open(fileobj=io.BytesIO(members["data.tar.xz"]), mode="r:xz") as package:
         bootstrap = regular(package, "./usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz")
-        (ROOT / "copyright.txt").write_bytes(regular(package, "./usr/share/doc/steam-launcher/copyright", 1024 * 1024))
+        copyright = regular(package, "./usr/share/doc/steam-launcher/copyright", 1024 * 1024)
+        (ROOT / "copyright.txt").write_bytes(copyright)
     selected = {
         "steam": "ubuntu12_32/steam",
         "bootstrap.tar.xz": None,
@@ -76,6 +77,11 @@ def main():
         "libstdc++.so.6": "ubuntu12_32/steam-runtime/usr/lib/i386-linux-gnu/libstdc++.so.6.0.21",
     }
     evidence = {"url": URL, "package_sha256": SHA256, "version": VERSION, "files": {}}
+    evidence["files"]["copyright.txt"] = {
+        "member": "./usr/share/doc/steam-launcher/copyright",
+        "bytes": len(copyright),
+        "sha256": hashlib.sha256(copyright).hexdigest(),
+    }
     (ROOT / "bootstrap.tar.xz").write_bytes(bootstrap)
     evidence["files"]["bootstrap.tar.xz"] = {
         "member": "./usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz",

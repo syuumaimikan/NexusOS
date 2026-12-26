@@ -190,6 +190,30 @@ static MODIFIERS: IrqSpinLock<Modifiers> = IrqSpinLock::new(Modifiers {
     extended: false,
 });
 
+/// The scancode layout in use: the United States 101/104 keyboard, or the
+/// Japanese 106/109 keyboard. Which table a byte is read from is a layout
+/// question, and the machine's `input.keyboard` setting decides it at start-up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Us,
+    Jis,
+}
+
+static LAYOUT: AtomicUsize = AtomicUsize::new(Layout::Us as usize);
+
+/// Record which layout the machine is using.
+///
+/// Called once at start-up, from the settings file; after that the decoder is
+/// a pure function of the scancodes and the layout.
+pub fn set_layout(layout: Layout) {
+    LAYOUT.store(layout as usize, Ordering::Relaxed);
+}
+
+/// Whether the Japanese table is in effect.
+fn layout_is_jis() -> bool {
+    LAYOUT.load(Ordering::Relaxed) == Layout::Jis as usize
+}
+
 /// Unshifted characters for scancode set 1, indexed by scancode.
 ///
 /// Zero means the scancode is not a character key; those are handled by name.
@@ -214,6 +238,36 @@ const SHIFTED: [u8; 0x40] = [
     b'O', b'P', b'{', b'}', 0,    0,    b'A', b'S',
     b'D', b'F', b'G', b'H', b'J', b'K', b'L', b':',
     b'"', b'~', 0,    b'|', b'Z', b'X', b'C', b'V',
+    b'B', b'N', b'M', b'<', b'>', b'?', 0,    b'*',
+    0,    b' ', 0,    0,    0,    0,    0,    0,
+];
+
+/// Unshifted characters for the Japanese 106/109 keyboard, where its keys
+/// differ from the United States table: `¥` where US has `=`, `@` where US
+/// has `[`, `[` where US has `]`, `:` where US has `;`, `^` where US has
+/// `'`, and Hankaku/Zenkaku where US has grave. Every other scancode is read
+/// from [`UNSHIFTED`] instead.
+#[rustfmt::skip]
+const UNSHIFTED_JIS: [u8; 0x40] = [
+    0,    0,    b'1', b'2', b'3', b'4', b'5', b'6',
+    b'7', b'8', b'9', b'0', b'-', b'\xA5', 0,    0,
+    b'q', b'w', b'e', b'r', b't', b'y', b'u', b'i',
+    b'o', b'p', b'@', b'[', 0,    0,    b'a', b's',
+    b'd', b'f', b'g', b'h', b'j', b'k', b'l', b':',
+    b'^', b'`', 0,   b'\\', b'z', b'x', b'c', b'v',
+    b'b', b'n', b'm', b',', b'.', b'/', 0,    b'*',
+    0,    b' ', 0,    0,    0,    0,    0,    0,
+];
+
+/// Shifted characters for the Japanese 106/109 keyboard, in the same order.
+#[rustfmt::skip]
+const SHIFTED_JIS: [u8; 0x40] = [
+    0,    0,    b'!', b'@', b'#', b'$', b'%', b'^',
+    b'&', b'*', b'(', b')', b'_', b'\xA5', 0,    0,
+    b'Q', b'W', b'E', b'R', b'T', b'Y', b'U', b'I',
+    b'O', b'P', b'{', b'}', 0,    0,    b'A', b'S',
+    b'D', b'F', b'G', b'H', b'J', b'K', b'L', b':',
+    b'~', b'`', 0,   b'|', b'Z', b'X', b'C', b'V',
     b'B', b'N', b'M', b'<', b'>', b'?', 0,    b'*',
     0,    b' ', 0,    0,    0,    0,    0,    0,
 ];
@@ -323,14 +377,17 @@ pub fn next_key() -> Option<Key> {
         0x3B..=0x44 => Key::Function(code - 0x3B + 1),
         0x57 => Key::Function(11),
         0x58 => Key::Function(12),
-        // Japanese 106/109 keyboard keys and universal IME switching chords
-        0x70 => Key::Function(2),    // Hiragana / Katakana key
-        0x79 => Key::Character(' '), // Henkan (conversion) key
-        0x7B => Key::Function(2),    // Muhenkan (non-conversion) key
+        // Japanese 106/109 keyboard keys and universal IME switching chords.
+        // The 0x29 key is where a United States board has grave and tilde and
+        // a Japanese board has Hankaku/Zenkaku, so the layout decides it:
+        // plain it toggles the input script, with shift it is still tilde.
+        0x29 if modifiers.shift => Key::Character('~'),
+        0x29 if layout_is_jis() || modifiers.alt => Key::Function(2), // Hankaku/Zenkaku, or Alt+grave
+        0x70 => Key::Function(2),                                     // Hiragana / Katakana key
+        0x79 => Key::Character(' '),                                  // Henkan (conversion) key
+        0x7B => Key::Function(2), // Muhenkan (non-conversion) key
         0x7D => Key::Character(if modifiers.shift { '|' } else { '\\' }), // Yen (¥) key
         0x73 => Key::Character(if modifiers.shift { '_' } else { '\\' }), // Ro (ろ) / backslash
-        0x29 if modifiers.shift => Key::Character('~'),
-        0x29 if modifiers.alt || crate::i18n::current().tag == "ja-JP" => Key::Function(2), // Hankaku/Zenkaku toggle
         0x39 if modifiers.control => Key::Function(2), // Ctrl+Space (IME toggle)
         // The extended set, which is where the arrows and the page keys live.
         // Only meaningful with the prefix: the same scancodes without it are
@@ -351,10 +408,15 @@ pub fn next_key() -> Option<Key> {
                 return Some(Key::Unknown(code));
             }
 
-            let base = if modifiers.shift {
-                SHIFTED[index]
+            let (unshifted, shifted) = if layout_is_jis() {
+                (&UNSHIFTED_JIS, &SHIFTED_JIS)
             } else {
-                UNSHIFTED[index]
+                (&UNSHIFTED, &SHIFTED)
+            };
+            let base = if modifiers.shift {
+                shifted[index]
+            } else {
+                unshifted[index]
             };
             if base == 0 {
                 return Some(Key::Unknown(code));

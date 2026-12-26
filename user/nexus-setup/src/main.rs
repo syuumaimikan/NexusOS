@@ -81,7 +81,9 @@ mod key_kind {
 enum Page {
     Language,
     Timezone,
-    AccountPassword,
+    Account,
+    Password,
+    Confirm,
     Network,
     Done,
 }
@@ -91,8 +93,10 @@ impl Page {
     fn next(self) -> Option<Self> {
         Some(match self {
             Self::Language => Self::Timezone,
-            Self::Timezone => Self::AccountPassword,
-            Self::AccountPassword => Self::Network,
+            Self::Timezone => Self::Account,
+            Self::Account => Self::Password,
+            Self::Password => Self::Confirm,
+            Self::Confirm => Self::Network,
             Self::Network => Self::Done,
             Self::Done => return None,
         })
@@ -103,8 +107,13 @@ impl Page {
         Some(match self {
             Self::Language => return None,
             Self::Timezone => Self::Language,
-            Self::AccountPassword => Self::Timezone,
-            Self::Network => Self::AccountPassword,
+            Self::Account => Self::Timezone,
+            Self::Password => Self::Account,
+            // Going back from the confirmation means typing the password
+            // again, not editing the one that is already there -- because
+            // there is nothing to edit: it was never kept as text.
+            Self::Confirm => Self::Password,
+            Self::Network => Self::Confirm,
             Self::Done => Self::Network,
         })
     }
@@ -114,7 +123,9 @@ impl Page {
         let order = [
             Self::Language,
             Self::Timezone,
-            Self::AccountPassword,
+            Self::Account,
+            Self::Password,
+            Self::Confirm,
             Self::Network,
             Self::Done,
         ];
@@ -130,8 +141,7 @@ struct Answers {
     zone: usize,
     name: String,
     password: String,
-    /// Which field on the AccountPassword page is being edited: 0 = name, 1 = password.
-    active_field: usize,
+    confirmation: String,
     /// What went wrong with the last thing that was typed, if anything.
     complaint: Option<String>,
     /// What the kernel says the network is doing.
@@ -197,7 +207,7 @@ extern "C" fn main() -> ! {
         zone: 0,
         name: String::new(),
         password: String::new(),
-        active_field: 0,
+        confirmation: String::new(),
         complaint: None,
         network: read_network(directory),
         network_dhcp: true,
@@ -294,38 +304,44 @@ fn typed(answers: &mut Answers, message: &[u8], directory: Handle) -> bool {
             // one key everybody already knows means "not that".
             if let Some(previous) = answers.page.previous() {
                 answers.page = previous;
+                if answers.page == Page::Password {
+                    // Both are cleared: a confirmation left over from a
+                    // password that is being retyped would confirm the wrong
+                    // thing.
+                    answers.password.clear();
+                    answers.confirmation.clear();
+                }
                 return true;
             }
             false
         }
-        key_kind::TAB => match answers.page {
-            Page::Language => {
-                answers.language = (answers.language + 1) % nexus_i18n::LOCALES.len();
-                // Applied at once rather than at the end, so the rest of the
-                // wizard is in the language being chosen -- which is the
-                // only way to tell whether the right one was chosen.
-                nexus_i18n::set_locale(nexus_i18n::LOCALES[answers.language].tag);
-                true
+        key_kind::TAB => {
+            // The one key that moves a choice on the pages that have one.
+            match answers.page {
+                Page::Language => {
+                    answers.language = (answers.language + 1) % nexus_i18n::LOCALES.len();
+                    // Applied at once rather than at the end, so the rest of the
+                    // wizard is in the language being chosen -- which is the
+                    // only way to tell whether the right one was chosen.
+                    nexus_i18n::set_locale(nexus_i18n::LOCALES[answers.language].tag);
+                    true
+                }
+                Page::Timezone => {
+                    answers.zone = (answers.zone + 1) % nexus_time::ZONES.len();
+                    true
+                }
+                Page::Network => {
+                    answers.network_dhcp = !answers.network_dhcp;
+                    true
+                }
+                _ => false,
             }
-            Page::Timezone => {
-                answers.zone = (answers.zone + 1) % nexus_time::ZONES.len();
-                true
-            }
-            Page::AccountPassword => {
-                // Toggle between the name and password fields.
-                answers.active_field = (answers.active_field + 1) % 2;
-                true
-            }
-            Page::Network => {
-                answers.network_dhcp = !answers.network_dhcp;
-                true
-            }
-            _ => false,
-        },
+        }
         key_kind::BACKSPACE => {
             let field = match answers.page {
-                Page::AccountPassword if answers.active_field == 0 => Some(&mut answers.name),
-                Page::AccountPassword if answers.active_field == 1 => Some(&mut answers.password),
+                Page::Account => Some(&mut answers.name),
+                Page::Password => Some(&mut answers.password),
+                Page::Confirm => Some(&mut answers.confirmation),
                 _ => None,
             };
             match field {
@@ -341,8 +357,9 @@ fn typed(answers: &mut Answers, message: &[u8], directory: Handle) -> bool {
                 return false;
             };
             let field = match answers.page {
-                Page::AccountPassword if answers.active_field == 0 => Some(&mut answers.name),
-                Page::AccountPassword if answers.active_field == 1 => Some(&mut answers.password),
+                Page::Account => Some(&mut answers.name),
+                Page::Password => Some(&mut answers.password),
+                Page::Confirm => Some(&mut answers.confirmation),
                 _ => None,
             };
             match field {
@@ -363,18 +380,27 @@ fn typed(answers: &mut Answers, message: &[u8], directory: Handle) -> bool {
 /// Enter: check this page's answer and move on if it holds.
 fn forward(answers: &mut Answers, directory: Handle) -> bool {
     match answers.page {
-        Page::AccountPassword => {
+        Page::Account => {
             let trimmed = answers.name.trim().to_string();
             if trimmed.is_empty() {
                 answers.complaint = Some(nexus_i18n::text("setup.name_empty").to_string());
                 return true;
             }
             answers.name = trimmed;
+        }
+        Page::Password => {
             // Short enough to guess is the failure this catches. Eight is not a
             // strong rule and it is a rule: a machine that accepted an empty
             // password would have an account anybody can open.
             if answers.password.chars().count() < 8 {
                 answers.complaint = Some(nexus_i18n::text("setup.password_short").to_string());
+                return true;
+            }
+        }
+        Page::Confirm => {
+            if answers.confirmation != answers.password {
+                answers.complaint = Some(nexus_i18n::text("setup.password_differs").to_string());
+                answers.confirmation.clear();
                 return true;
             }
         }
@@ -412,6 +438,8 @@ fn save(answers: &Answers, directory: Handle) -> Result<(), String> {
     let mut settings = Settings::new();
     settings.set(key::CONFIGURED, "yes");
     settings.set(key::LANGUAGE, nexus_i18n::LOCALES[answers.language].tag);
+    settings.set(key::KEYBOARD, nexus_i18n::LOCALES[answers.language].tag);
+    settings.set(key::NETWORK, if answers.network_dhcp { "dhcp" } else { "off" });
     settings.set(key::TIMEZONE, nexus_time::ZONES[answers.zone].name);
     settings.set(key::USER_NAME, &answers.name);
     settings.set(key::VERSION, env!("CARGO_PKG_VERSION"));
@@ -619,43 +647,39 @@ fn page_text(answers: &Answers) -> (String, Vec<String>) {
             }
             (nexus_i18n::text("setup.timezone").to_string(), lines)
         }
-        Page::AccountPassword => {
-            let name_prompt = nexus_i18n::text("setup.name");
-            let pass_prompt = nexus_i18n::text("setup.password");
-            let name_line = format!(
-                "{}: {}",
-                name_prompt,
-                if answers.active_field == 0 {
-                    format!("{}_", answers.name)
-                } else {
-                    answers.name.clone()
-                }
-            );
-            let pass_line = format!(
-                "{}: {}",
-                pass_prompt,
-                if answers.active_field == 1 {
-                    format!("{}_", masked(&answers.password))
-                } else {
-                    masked(&answers.password)
-                }
-            );
-            (String::new(), alloc::vec![name_line, pass_line])
-        }
+        Page::Account => (
+            nexus_i18n::text("setup.name").to_string(),
+            alloc::vec![format!("{}_", answers.name)],
+        ),
+        Page::Password => (
+            nexus_i18n::text("setup.password").to_string(),
+            alloc::vec![masked(&answers.password)],
+        ),
+        Page::Confirm => (
+            nexus_i18n::text("setup.password_again").to_string(),
+            alloc::vec![masked(&answers.confirmation)],
+        ),
         Page::Network => {
-            let lines: Vec<String> = if answers.network.is_empty() {
-                alloc::vec![nexus_i18n::text("setup.network_none").to_string()]
+            let mode = if answers.network_dhcp {
+                nexus_i18n::text("setup.network_dhcp")
             } else {
-                answers
-                    .network
-                    .iter()
-                    .filter_map(|line| line.split_once('='))
-                    .map(|(name, value)| {
-                        format!("{}: {}", name.trim().replace("network.", ""), value.trim())
-                    })
-                    .collect()
+                nexus_i18n::text("setup.network_off")
             };
-            (nexus_i18n::text("setup.network").to_string(), lines)
+            let mut lines: Vec<String> = alloc::vec![format!("{}: {}", nexus_i18n::text("setup.network"), mode)];
+            if answers.network.is_empty() {
+                lines.push(nexus_i18n::text("setup.network_none").to_string());
+            } else {
+                lines.extend(
+                    answers
+                        .network
+                        .iter()
+                        .filter_map(|line| line.split_once('='))
+                        .map(|(name, value)| {
+                            format!("{}: {}", name.trim().replace("network.", ""), value.trim())
+                        }),
+                );
+            }
+            (String::new(), lines)
         }
         Page::Done => (
             nexus_i18n::text("setup.done").to_string(),
@@ -693,7 +717,9 @@ fn masked(password: &str) -> String {
 /// Which keys do something on this page.
 fn keys_for(page: Page) -> String {
     match page {
-        Page::Language | Page::Timezone => nexus_i18n::text("setup.keys_choose").to_string(),
+        Page::Language | Page::Timezone | Page::Network => {
+            nexus_i18n::text("setup.keys_choose").to_string()
+        }
         Page::Done => nexus_i18n::text("setup.keys_done").to_string(),
         _ => nexus_i18n::text("setup.keys_type").to_string(),
     }
