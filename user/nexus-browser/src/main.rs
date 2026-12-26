@@ -577,20 +577,10 @@ extern "C" fn main() -> ! {
     .ok();
     browser.resolver = resolver;
     browser.myself = myself;
-    // This machine's own server, which is running on this machine and reached
-    // through the stack rather than around it. A browser that shows it has
-    // proved the whole path: the address bar, the parser, the connection, the
-    // request, the server, the loop back and the reader.
-    let home = myself.map_or_else(
-        || HOME.to_string(),
-        |address| {
-            format!(
-                "http://{}.{}.{}.{}/",
-                address[0], address[1], address[2], address[3]
-            )
-        },
-    );
-    browser.go(home);
+    // Start on the home page: a search-engine-ready screen with links to
+    // DuckDuckGo, Wikipedia and the local service, so a person can web-search
+    // straight away instead of landing on this machine's own server.
+    browser.show_home_page();
     browser.run(surface);
     finish()
 }
@@ -1032,6 +1022,10 @@ impl Browser {
         self.decoded_pixels = 0;
         self.document = nexus_html::parse(home_html);
         self.links = self.document.links();
+        // A base URL so that clicking a link on this page resolves against
+        // something: every link here is absolute, but `follow` still needs a
+        // `here` to resolve from.
+        self.here = nexus_http::parse("https://html.duckduckgo.com/html/").ok();
         self.scroll = 0;
         self.typing = "about:home".to_string();
         self.status = "Ready - Nexus Browser".to_string();
