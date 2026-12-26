@@ -2402,8 +2402,15 @@ fn take_the_display() -> Option<Screen> {
         failed("compositor: FAILED: could not ask how large the framebuffer is");
         return None;
     };
-    if nexus_user::memory_map(framebuffer, FRAMEBUFFER_AT, true) != Ok(size) {
+    // The kernel maps whole pages, so a framebuffer whose byte size is not a
+    // page multiple comes back rounded up. Accept anything at least as large as
+    // the object -- the browser maps its surface the same way.
+    let Ok(mapped) = nexus_user::memory_map(framebuffer, FRAMEBUFFER_AT, true) else {
         failed("compositor: FAILED: could not map the framebuffer");
+        return None;
+    };
+    if mapped < size {
+        failed("compositor: FAILED: the framebuffer mapped fewer bytes than it holds");
         return None;
     }
 
