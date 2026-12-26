@@ -368,6 +368,18 @@ fn kernel_main(boot_info: &BootInfo) -> ! {
     display::progress(1, BOOT_STEPS);
 
     self_test();
+    // Mount (or, on a fresh disk, format) NexusFS so programs have a place to
+    // keep things. This used to happen as a side effect of the NexusFS
+    // self-test, which is debug-only; the store is needed on every boot.
+    use fs::store;
+    if let Err(error) = store::mount() {
+        kprintln!("[test] FAILED: could not bring up NexusFS: {error}");
+    } else {
+        // Copy packages from the image onto the store, as the self-test used
+        // to do on every boot. Needed on a fresh disk so programs have
+        // something to run.
+        seed_packages();
+    }
     // The store is now mounted, so the persisted settings are readable. Apply
     // the interface language the machine was set up with so the kernel panel
     // boots in the chosen language instead of the build-default en-US.
@@ -1796,8 +1808,9 @@ fn disk_self_test() {
     );
 }
 
-/// State for the IPC self-test.
-/// Shared state for the wait-set self-test.
+/// Shared state for the wait-set self-test. Only used by `waitset_self_test`,
+/// which is debug-only.
+#[cfg(debug_assertions)]
 mod waitset_test {
     use alloc::sync::Arc;
     use core::sync::atomic::AtomicU64;
@@ -1823,6 +1836,7 @@ const KEY_SECOND: u64 = 0x2222_0000;
 const KEY_PROCESS: u64 = 0x3333_0000;
 
 /// A thread that blocks on a wait set and records the first thing it hears.
+#[cfg(debug_assertions)]
 fn waitset_test_waiter(_argument: usize) {
     use core::sync::atomic::Ordering;
 
@@ -2062,7 +2076,9 @@ fn waitset_self_test() {
     );
 }
 
-/// Shared state for the process-lifetime self-test.
+/// Shared state for the process-lifetime self-test. Only used by
+/// `process_self_test`, which is debug-only.
+#[cfg(debug_assertions)]
 mod process_test {
     use alloc::sync::Arc;
     use core::sync::atomic::AtomicU64;
@@ -2088,6 +2104,7 @@ mod process_test {
 const PROCESS_STATUS: u64 = 0x5A;
 
 /// A thread that blocks until a process ends.
+#[cfg(debug_assertions)]
 fn process_test_waiter(_argument: usize) {
     use core::sync::atomic::Ordering;
 
@@ -2223,6 +2240,9 @@ fn process_self_test() {
     );
 }
 
+/// State for the IPC self-test. Only used by `ipc_self_test`, which is
+/// debug-only.
+#[cfg(debug_assertions)]
 mod ipc_test {
     use alloc::sync::Arc;
     use core::sync::atomic::AtomicU64;
@@ -2248,6 +2268,7 @@ mod ipc_test {
 const IPC_MESSAGE: &[u8] = b"a message that crossed a channel";
 
 /// A thread that blocks on a channel until a message arrives.
+#[cfg(debug_assertions)]
 fn ipc_test_receiver(_argument: usize) {
     use core::sync::atomic::Ordering;
 
@@ -2385,6 +2406,9 @@ fn ipc_self_test() {
 }
 
 /// State for the TLB shootdown self-test.
+///
+/// Only used by `tlb_self_test`, which is debug-only.
+#[cfg(debug_assertions)]
 mod tlb_test {
     use core::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -2421,6 +2445,7 @@ mod tlb_test {
 }
 
 /// A thread that reads the test page and records what it saw, and where.
+#[cfg(debug_assertions)]
 fn tlb_test_reader(_argument: usize) {
     use core::sync::atomic::Ordering;
 
@@ -2631,6 +2656,9 @@ fn tlb_self_test() {
 }
 
 /// Work counters for the scheduler self-test.
+///
+/// Only used by `scheduler_self_test`, which is debug-only.
+#[cfg(debug_assertions)]
 mod sched_test {
     use core::sync::atomic::AtomicU64;
 
@@ -2663,6 +2691,7 @@ const WORKER_COUNT: u64 = 4;
 ///
 /// Half of them yield between iterations and half do not, so the test covers
 /// both cooperative hand-off and timer preemption.
+#[cfg(debug_assertions)]
 fn self_test_worker(argument: usize) {
     use core::sync::atomic::Ordering;
 
@@ -2694,6 +2723,7 @@ fn self_test_worker(argument: usize) {
 ///
 /// The point of the preemption test: if the timer cannot take the processor
 /// away from this, nothing else in the system will ever run again.
+#[cfg(debug_assertions)]
 fn self_test_hog(_argument: usize) {
     use core::sync::atomic::Ordering;
 
@@ -2703,6 +2733,7 @@ fn self_test_hog(_argument: usize) {
 }
 
 /// A thread that sleeps in a loop while the hog spins.
+#[cfg(debug_assertions)]
 fn self_test_ticker(_argument: usize) {
     use core::sync::atomic::Ordering;
 
