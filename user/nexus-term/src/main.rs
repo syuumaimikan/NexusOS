@@ -37,6 +37,7 @@ use core::panic::PanicInfo;
 
 use nexus_abi::gpu::*;
 use nexus_api::process::{Child, Spawn};
+use nexus_c;
 use nexus_ui::{Canvas, Colour, Rect};
 use nexus_user::{Handle, Kind};
 
@@ -291,6 +292,7 @@ const BUILT_IN: &[&str] = &[
     "echo",
     "pwd",
     "dir",
+    "cc",
     "cd",
     "type",
     "write",
@@ -335,6 +337,7 @@ const BUILT_IN: &[&str] = &[
     "play",
     "py",
     "python",
+    "js",
     "music",
     "paint",
     "archive",
@@ -887,6 +890,7 @@ impl Terminal {
                 }
             }
             "py" | "python" => self.run_python_file(words.argument(0)),
+            "js" => self.exec_js_file(words.argument(0)),
             "c" | "cc" => self.compile_and_run_c(words.argument(0), words.arguments()),
             "rust" | "rustc" => self.compile_and_run_rust(words.argument(0), words.arguments()),
             "game" => self.game_command(words.argument(0)),
@@ -1068,6 +1072,7 @@ impl Terminal {
         }
         self.plain("dev             -- developer environment and starter templates");
         self.plain("py / python     -- interactive Python REPL or script runner");
+        self.plain("js / javascript -- run a JavaScript file");
         self.plain("cc / c          -- C/C++ compiler and runner");
         self.plain("rust / rustc    -- Rust compiler and runner");
         self.plain("game [play|test]-- local game demo, not a Steam title");
@@ -2424,6 +2429,44 @@ impl Terminal {
         }
     }
 
+    /// `js` / `javascript`: Run a JavaScript file through the small JS engine.
+    fn exec_js_file(&mut self, filename: Option<&str>) {
+        let Some(name) = filename else {
+            self.trouble("js: expected a file, e.g. `js hello.js`");
+            return;
+        };
+        let Some(dir) = self.directory() else {
+            self.trouble("js: no working directory available");
+            return;
+        };
+        let Ok(file) = nexus_user::open(dir, name) else {
+            self.trouble(&format!("js: can't open file '{name}'"));
+            return;
+        };
+        let size = nexus_user::size(file).unwrap_or(0).min(MAX_FILE);
+        let mut bytes = alloc::vec![0u8; size];
+        let read = nexus_user::read_at(file, 0, &mut bytes).unwrap_or(0);
+        bytes.truncate(read);
+        nexus_user::close(file).ok();
+        let Ok(code) = String::from_utf8(bytes) else {
+            self.trouble(&format!("js: '{name}' is not valid UTF-8"));
+            return;
+        };
+        self.exec_js(&code);
+    }
+
+    /// Execute JavaScript source code, showing whatever it prints.
+    fn exec_js(&mut self, code: &str) {
+        match nexus_js::run(code, &|_| {}) {
+            Ok(lines) => {
+                for line in lines {
+                    self.plain(&line);
+                }
+            }
+            Err(trouble) => self.trouble(&alloc::format!("js: {trouble}")),
+        }
+    }
+
     /// `cc` / `c`: Compile and run a C source file.
     fn compile_and_run_c(&mut self, filename: Option<&str>, args: &[String]) {
         let Some(name) = filename else {
@@ -2465,42 +2508,51 @@ impl Terminal {
         }
     }
 
-    /// Execute C statements.
+    /// Compile `code` to a real NexusOS ELF with `nexus-c`, write it to a
+    /// temporary file in the working directory, and run it through the spawn
+    /// service so its standard output appears in the window.
     fn exec_c(&mut self, code: &str) {
-        let mut vars = alloc::collections::BTreeMap::new();
-        for raw_line in code.lines() {
-            let line = raw_line.trim();
-            if line.is_empty()
-                || line.starts_with("//")
-                || line.starts_with('#')
-                || line.starts_with('{')
-                || line == "}"
-            {
-                continue;
+        let Some(directory) = self.directory() else {
+            self.trouble("cc: no working directory available");
+            return;
+        };
+        let elf = match nexus_c::compile(code) {
+            Ok(elf) => elf,
+            Err(error) => {
+                self.trouble(&format!("cc: {error}"));
+                return;
             }
-            if let Some(rest) = line
-                .strip_prefix("printf(")
-                .and_then(|s| s.strip_suffix(");").or_else(|| s.strip_suffix(')')))
-            {
-                let out = format_c_printf(rest, &vars);
-                self.plain(&out);
-            } else if (line.starts_with("int ") || line.starts_with("long ")) && line.contains('=')
-            {
-                let decl = line.trim_start_matches("int ").trim_start_matches("long ");
-                if let Some((name, val)) = decl.trim_end_matches(';').split_once('=') {
-                    let val_s = evaluate_py_value(val.trim(), &vars);
-                    vars.insert(name.trim().to_string(), val_s);
+        };
+        const TEMP: &str = ".cc-out.elf";
+        // The filesystem cannot truncate, so drop any stale copy first.
+        let _ = nexus_user::remove(directory, TEMP);
+        let file = match nexus_user::create(directory, TEMP, Kind::File) {
+            Ok(file) => file,
+            Err(error) => {
+                self.trouble(&format!("cc: cannot create {TEMP}: {error}"));
+                return;
+            }
+        };
+        let mut offset = 0u64;
+        while offset < elf.len() as u64 {
+            match nexus_user::write_at(file, offset, &elf[offset as usize..]) {
+                Ok(n) if n > 0 => offset += n as u64,
+                Ok(_) => {
+                    nexus_user::close(file).ok();
+                    self.trouble("cc: the temporary executable was not fully written");
+                    return;
                 }
-            } else if line.starts_with("return ") {
-                let ret_val = line
-                    .trim_start_matches("return ")
-                    .trim_end_matches(';')
-                    .trim();
-                if ret_val != "0" {
-                    self.plain(&format!("Process returned {ret_val}"));
+                Err(error) => {
+                    nexus_user::close(file).ok();
+                    self.trouble(&format!("cc: cannot write {TEMP}: {error}"));
+                    return;
                 }
             }
         }
+        nexus_user::close(file).ok();
+        self.note(&format!("[CC] Compiled {TEMP}; running..."));
+        self.run_program(TEMP, "");
+        let _ = nexus_user::remove(directory, TEMP);
     }
 
     /// `rustc` / `rust`: Compile and run a Rust source file.
@@ -4006,38 +4058,6 @@ fn evaluate_py_value(val: &str, vars: &alloc::collections::BTreeMap<String, Stri
         return v.clone();
     }
     val.to_string()
-}
-
-fn format_c_printf(args: &str, vars: &alloc::collections::BTreeMap<String, String>) -> String {
-    let args = args.trim();
-    if let Some((fmt, rest)) = args.split_once(',') {
-        let fmt = fmt.trim().trim_matches('"').replace("\\n", "");
-        let rest_vals: Vec<String> = rest
-            .split(',')
-            .map(|s| evaluate_py_value(s.trim(), vars))
-            .collect();
-        let mut out = String::new();
-        let mut val_idx = 0;
-        let mut chars = fmt.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '%' {
-                if let Some(&next) = chars.peek() {
-                    if next == 'd' || next == 'i' || next == 's' || next == 'f' {
-                        chars.next();
-                        if let Some(v) = rest_vals.get(val_idx) {
-                            out.push_str(v);
-                            val_idx += 1;
-                        }
-                        continue;
-                    }
-                }
-            }
-            out.push(c);
-        }
-        out
-    } else {
-        args.trim_matches('"').replace("\\n", "")
-    }
 }
 
 fn format_rust_println(args: &str, vars: &alloc::collections::BTreeMap<String, String>) -> String {

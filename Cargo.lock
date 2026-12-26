@@ -99,6 +99,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-c"
+version = "0.1.0"
+
+[[package]]
 name = "nexus-calc"
 version = "0.1.0"
 dependencies = [
@@ -253,6 +257,9 @@ dependencies = [
 [[package]]
 name = "nexus-html"
 version = "0.1.0"
+dependencies = [
+ "nexus-js",
+]
 
 [[package]]
 name = "nexus-http"
@@ -304,6 +311,10 @@ dependencies = [
  "nexus-update",
  "nexus-user",
 ]
+
+[[package]]
+name = "nexus-js"
+version = "0.1.0"
 
 [[package]]
 name = "nexus-json"
@@ -560,10 +571,12 @@ version = "0.1.0"
 dependencies = [
  "nexus-abi",
  "nexus-api",
+ "nexus-c",
  "nexus-config",
  "nexus-dns",
  "nexus-i18n",
  "nexus-ime",
+ "nexus-js",
  "nexus-look",
  "nexus-machine",
  "nexus-netclient",

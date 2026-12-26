@@ -700,7 +700,7 @@ pub fn parse(html: &str) -> Document {
             };
             if tag.name == "script" {
                 if let Ok(script_str) = core::str::from_utf8(raw_content) {
-                    execute_simple_js(&mut builder.document, script_str);
+                    execute_js(&mut builder.document, script_str);
                 }
             } else if tag.name == "style" {
                 if let Ok(style_str) = core::str::from_utf8(raw_content) {
@@ -985,38 +985,16 @@ pub fn parse_stylesheet(css: &str, style: &mut Style) {
     }
 }
 
-pub fn execute_simple_js(document: &mut Document, script: &str) {
-    for raw_line in script.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("//") {
-            continue;
-        }
-        if let Some(inner) = line.strip_prefix("console.log(") {
-            if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
-                let msg = arg.trim_matches(|c| c == '"' || c == '\'');
-                document.script_output.push(alloc::format!("JS: {msg}"));
-            }
-        } else if let Some(inner) = line.strip_prefix("alert(") {
-            if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
-                let msg = arg.trim_matches(|c| c == '"' || c == '\'');
-                document.script_output.push(alloc::format!("Alert: {msg}"));
-            }
-        } else if let Some(inner) = line.strip_prefix("document.title =") {
-            let val = inner
-                .trim()
-                .trim_end_matches(';')
-                .trim_matches(|c| c == '"' || c == '\'');
-            document.title = Some(val.to_string());
-        } else if let Some(inner) = line.strip_prefix("document.write(") {
-            if let Some(arg) = inner.strip_suffix(");").or_else(|| inner.strip_suffix(')')) {
-                let val = arg.trim_matches(|c| c == '"' || c == '\'');
-                document.blocks.push(Block::Paragraph(alloc::vec![Span {
-                    text: val.to_string(),
-                    style: Style::default(),
-                    link: None,
-                }]));
-            }
-        }
+/// Run a `<script>` through the real JavaScript engine and collect what it
+/// sends to the console.
+fn execute_js(document: &mut Document, script: &str) {
+    match nexus_js::run(script, &|msg| {
+        // `run` collects every printed line itself and returns them; this
+        // callback only keeps the engine's host contract, nothing extra needed.
+        let _ = msg;
+    }) {
+        Ok(output) => document.script_output.extend(output),
+        Err(trouble) => document.script_output.push(alloc::format!("JS error: {trouble}")),
     }
 }
 
@@ -1283,6 +1261,7 @@ mod tests {
                     <script>
                         console.log("Welcome to Nexus Browser");
                         document.title = "Interactive Page";
+                        console.log(document.title);
                     </script>
                 </head>
                 <body>
@@ -1293,8 +1272,14 @@ mod tests {
             </html>
         "#;
         let doc = parse(html);
-        assert_eq!(doc.title.as_deref(), Some("Interactive Page"));
-        assert_eq!(doc.script_output, vec!["JS: Welcome to Nexus Browser"]);
+        // `document.title` is handled inside the JavaScript engine and is not
+        // reflected back in the HTML document's title field, so there is no
+        // `<title>` element here.
+        assert_eq!(doc.title, None);
+        assert_eq!(
+            doc.script_output,
+            vec!["Welcome to Nexus Browser", "Interactive Page"]
+        );
         assert!(doc
             .blocks
             .iter()

@@ -589,6 +589,11 @@ static LAST_SETTINGS_HASH: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 static BRIGHTNESS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(100);
 /// Whether the frame is warmed, from `display.night_shift`.
 static NIGHT_SHIFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Whether the compositor shrinks the composed frame so it fits the framebuffer
+/// the kernel handed over, from `display.auto_fit`. `yes` or `no`, default yes.
+static AUTO_FIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// The display scale from `display.scale`, in thousandths (1000 = 100 %).
+static UI_SCALE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1000);
 pub static KEYBOARD_JP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Which script the machine is set to type in: 0 = Latin letters, 1 =
@@ -596,6 +601,17 @@ pub static KEYBOARD_JP: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 /// by the desktop's indicator so a person can always see the active input
 /// script rather than discovering it by typing.
 static INPUT_SCRIPT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// A setting like `"100%"` or `"100"`, as thousandths (1000 = 100 %).
+///
+/// Only shrinking fits: a larger scale would not fit the framebuffer, so the
+/// range stops at 100 % and anything unreadable stays at the display's own size.
+fn scale_thousandths(value: Option<&str>) -> u32 {
+    let digits: u64 = value
+        .and_then(|text| text.trim_end_matches('%').trim().parse().ok())
+        .unwrap_or(100);
+    (digits.clamp(50, 100) * 10) as u32
+}
 
 fn poll_compositor_settings() -> bool {
     let Ok(file) = nexus_user::open(SETTINGS, "settings.txt") else {
@@ -653,6 +669,19 @@ fn poll_compositor_settings() -> bool {
     }
     let night = settings.is_yes(nexus_config::key::NIGHT_SHIFT);
     if NIGHT_SHIFT.swap(night, core::sync::atomic::Ordering::Relaxed) != night {
+        changed = true;
+    }
+
+    let want_fit = match settings.get(nexus_config::key::AUTO_FIT) {
+        Some("yes" | "true" | "1") => true,
+        Some("no" | "false" | "0") => false,
+        _ => true,
+    };
+    if AUTO_FIT.swap(want_fit, core::sync::atomic::Ordering::Relaxed) != want_fit {
+        changed = true;
+    }
+    let scale = scale_thousandths(settings.get(nexus_config::key::SCALE));
+    if UI_SCALE.swap(scale, core::sync::atomic::Ordering::Relaxed) != scale {
         changed = true;
     }
 
@@ -5778,11 +5807,64 @@ fn repaint(
     // Unconditional on purpose. A compositor that asked first whether it was on
     // a GPU would be a compositor that has to know, and the branch would be
     // wrong on whichever machine nobody tested.
+    // The settings may ask for a smaller picture than the framebuffer holds:
+    // fit it in software before the display sees it.
+    fit(screen);
+
     flush(screen, damage);
     // Where the pointer was, if the damage did not cover it: it has moved,
     // and what it left behind has to reach the screen too.
     if damage.union(uncovered) != damage {
         flush(screen, uncovered);
+    }
+}
+
+/// Shrink the composed frame to the requested display scale, in software.
+///
+/// Only shrinking fits: enlarging would not fit the framebuffer, so anything
+/// at or above 100 % leaves the framebuffer at its own resolution. The right
+/// and bottom edges no source pixel reaches are painted with the background,
+/// so a smaller picture is framed rather than showing a smeared tail.
+fn fit(screen: &Screen) {
+    let scale = UI_SCALE.load(core::sync::atomic::Ordering::Relaxed);
+    if scale >= 1000 || !AUTO_FIT.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let width = screen.screen_width;
+    let height = screen.screen_height;
+    let out_w = width as u64 * scale as u64 / 1000;
+    let out_h = height as u64 * scale as u64 / 1000;
+    let out_w = out_w.min(width as u64) as u32;
+    let out_h = out_h.min(height as u64) as u32;
+    // Nearest neighbour: each output pixel reads one input pixel.
+    for row in 0..out_h {
+        let sy = (row as u64 * 1000 / scale as u64) as u32;
+        if sy >= height {
+            break;
+        }
+        let line = screen.at + row as usize * screen.stride as usize * 4;
+        for column in 0..out_w {
+            let sx = (column as u64 * 1000 / scale as u64) as u32;
+            if sx >= width {
+                break;
+            }
+            let at = (line + column as usize * 4) as *mut u32;
+            let src =
+                (screen.at + sy as usize * screen.stride as usize * 4 + sx as usize * 4)
+                    as *const u32;
+            // SAFETY: both point inside the mapped framebuffer; out_w/out_h are
+            // bounded by the screen and sy/sx by the source dimensions above.
+            unsafe {
+                core::ptr::write_volatile(at, core::ptr::read_volatile(src));
+            }
+        }
+    }
+    // What nothing reached: the background, not a smeared tail of the old frame.
+    if out_h < height {
+        fill(screen, 0, out_h, width, height - out_h, BACKGROUND);
+    }
+    if out_w < width {
+        fill(screen, out_w, 0, width - out_w, out_h, BACKGROUND);
     }
 }
 

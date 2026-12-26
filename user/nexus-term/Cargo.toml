@@ -18,11 +18,13 @@ nexus-ui = { path = "../nexus-ui" }
 nexus-i18n = { path = "../../shared/nexus-i18n" }
 nexus-time = { path = "../../shared/nexus-time" }
 nexus-shellwords = { path = "../../shared/nexus-shellwords" }
+nexus-c = { path = "../../shared/nexus-c" }
 nexus-config = { path = "../../shared/nexus-config" }
 nexus-look = { path = "../../shared/nexus-look" }
 nexus-ime = { path = "../../shared/nexus-ime" }
 nexus-machine = { path = "../../shared/nexus-machine" }
 nexus-netclient = { path = "../../shared/nexus-netclient" }
 nexus-python = { path = "../../shared/nexus-python" }
+nexus-js = { path = "../../shared/nexus-js" }
 nexus-dns = { path = "../../shared/nexus-dns" }
 nexus-abi = { path = "../../shared/nexus-abi" }
