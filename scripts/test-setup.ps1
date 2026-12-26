@@ -141,12 +141,12 @@ try {
         # Timezone: one press of tab moves off UTC, so the choice is visibly a
         # choice rather than the default surviving.
         Send-Keys @('tab', 'ret')
-        # A name.
+        # Account+Password: type the name, Enter. Password is still empty so the
+        # wizard complains and keeps us on the same page.
         Send-Keys @('n', 'e', 'x', 'u', 's', 'ret')
-        # A password, twice. Eight characters, because the wizard refuses fewer
-        # -- which the test below checks by looking for the complaint.
-        Send-Keys @('p', 'a', 's', 's', 'ret')
-        Send-Keys @('w', 'o', 'r', 'd', 'ret')
+        # Tab switches the active field from name to password, then type the
+        # password and Enter to advance to the network page.
+        Send-Keys @('tab')
         Send-Keys @('p', 'a', 's', 's', 'w', 'o', 'r', 'd', 'ret')
         # The network page, and then it writes.
         Send-Keys @('ret')
