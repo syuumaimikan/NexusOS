@@ -268,6 +268,7 @@ settings.hostname = ホスト名
 settings.dockautohide = ドックの自動非表示
 settings.devices = 検出したデバイス
 settings.wifi = Wi-Fi
+settings.auto_fit = 画面に合わせる
 settings.bluetooth = Bluetooth
 settings.graphics = グラフィックス
 settings.device.none = デバイスが見つかりません

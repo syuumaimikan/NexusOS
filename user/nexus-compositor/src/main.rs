@@ -1250,6 +1250,17 @@ impl Screen {
     fn taskbar_y(&self) -> u32 {
         self.y + self.usable_height()
     }
+
+    /// The size the compositor lays out from: the framebuffer the kernel handed
+    /// over when `display.auto_fit` is on (yes by default), and the configured
+    /// resolution rectangle when it is off. Both come from `take_the_display()`.
+    fn display_size(&self) -> (u32, u32) {
+        if AUTO_FIT.load(core::sync::atomic::Ordering::Relaxed) {
+            (self.screen_width, self.screen_height)
+        } else {
+            (self.width, self.height)
+        }
+    }
 }
 
 /// One client, and everything this program knows about it.
@@ -1473,13 +1484,19 @@ extern "C" fn main() -> ! {
             finish();
         }
     };
+    // The strip runs the width of what is actually on the display and sits at
+    // its bottom. When `display.auto_fit` is on the compositor fills the whole
+    // framebuffer the kernel handed over, so the shell is laid out from the
+    // framebuffer's own dimensions rather than the smaller rectangle the
+    // configured resolution asked for.
+    let (width, height) = screen.display_size();
     let shell = start_program(
         SHELL,
         Placement {
             index: CLIENTS,
             x: screen.x,
-            y: screen.taskbar_y(),
-            width: screen.width,
+            y: screen.y + height.saturating_sub(TASKBAR),
+            width,
             height: TASKBAR,
         },
         CLIENTS as u32,

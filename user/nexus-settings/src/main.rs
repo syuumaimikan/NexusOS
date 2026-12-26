@@ -448,6 +448,12 @@ impl Settings {
                 "1920x1080",
             )),
             Item::Row(Row::choice(
+                key::AUTO_FIT,
+                "settings.auto_fit",
+                alloc::vec!["no".to_string(), "yes".to_string()],
+                "yes",
+            )),
+            Item::Row(Row::choice(
                 key::REFRESH_RATE,
                 "settings.refreshrate",
                 alloc::vec!["60Hz".to_string(), "120Hz".to_string(), "144Hz".to_string()],
