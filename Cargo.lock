@@ -17,9 +17,6 @@ name = "nexus-ai"
 version = "0.1.0"
 dependencies = [
  "nexus-ai-core",
- "nexus-http",
- "nexus-json",
- "nexus-tls",
  "nexus-user",
 ]
 
