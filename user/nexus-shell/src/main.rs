@@ -105,6 +105,8 @@ mod wire {
     pub const CLICK: &[u8] = b"clk";
     /// The interface language is now this.
     pub const LANGUAGE: &[u8] = b"lng";
+    /// The active input script is now this: 0 = Latin, 1 = hiragana, 2 = katakana.
+    pub const INPUT_SCRIPT: &[u8] = b"inp";
 
     /// This program has drawn.
     pub const DAMAGED: &[u8] = b"damaged";
@@ -229,6 +231,10 @@ struct Desktop {
     occupied: u16,
     /// Today's date, worded for the interface language. Kept with the clock.
     date: String,
+    /// The active input script: 0 = Latin letters, 1 = hiragana, 2 = katakana.
+    /// Told by the compositor whenever the settings say, and shown in the
+    /// strip so the active input script is visible at a glance.
+    script: u8,
     /// Audio volume level text from settings.
     volume: String,
 }
@@ -601,6 +607,7 @@ extern "C" fn main() -> ! {
         layout: 0,
         occupied: 0,
         date: String::new(),
+        script: 0,
         volume,
     };
     let surface = handles[0];
@@ -893,6 +900,15 @@ fn run(desktop: &mut Desktop) {
             continue;
         }
 
+        if message.starts_with(wire::INPUT_SCRIPT) && message.len() >= 4 {
+            let script = message[3];
+            if script <= 2 && desktop.script != script {
+                desktop.script = script;
+                stale = true;
+            }
+            continue;
+        }
+
         if message.starts_with(wire::CLICK) && message.len() >= 11 {
             let x = read_u32(message, 3);
             let y = read_u32(message, 7);
@@ -1148,6 +1164,27 @@ fn draw(desktop: &Desktop) {
     ] {
         canvas.text_centred(area, nexus_i18n::text(label), muted);
     }
+
+    // The input-script indicator: what typed letters are turned into, beside
+    // the session controls at the right edge. A person glancing at the bottom
+    // right of the screen can see whether letters go through as Latin, as
+    // hiragana or as katakana without having to type anything.
+    let name = script_name(desktop.script);
+    let width = nexus_ui::measure(name) + GAP * 2;
+    let area = Rect::new(
+        desktop.sleep().x.saturating_sub(width + GAP * 3),
+        1,
+        width,
+        TOP - 2,
+    );
+    canvas.fill_rounded(area, area.height / 2, Colour(0x78ff_ffff));
+    canvas.fill_rounded(
+        area.inset(1),
+        (area.height / 2).saturating_sub(1),
+        Colour(0xbcf4_f5fb),
+    );
+    canvas.text_centred(area, name, ink);
+
     let dock = Rect::new(desktop.dock_left(), TOP, desktop.dock_width(), 66);
     canvas.fill_rounded(dock, 18, Colour(0xaef5f3ff));
     canvas.fill_rounded(
@@ -1241,6 +1278,16 @@ fn draw(desktop: &Desktop) {
     }
     if let Some(text) = desktop.update_line() {
         canvas.text(dock.x + 250, TOP + 52, &text, muted);
+    }
+}
+
+/// What the indicator shows for each script: letters, hiragana, katakana.
+#[must_use]
+fn script_name(script: u8) -> &'static str {
+    match script {
+        1 => "あ",
+        2 => "ア",
+        _ => "A",
     }
 }
 

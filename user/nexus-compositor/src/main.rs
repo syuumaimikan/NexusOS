@@ -591,6 +591,12 @@ static BRIGHTNESS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32
 static NIGHT_SHIFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static KEYBOARD_JP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
+/// Which script the machine is set to type in: 0 = Latin letters, 1 =
+/// hiragana, 2 = katakana. What `input.ime` says in the settings file, shown
+/// by the desktop's indicator so a person can always see the active input
+/// script rather than discovering it by typing.
+static INPUT_SCRIPT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn poll_compositor_settings() -> bool {
     let Ok(file) = nexus_user::open(SETTINGS, "settings.txt") else {
         return false;
@@ -655,6 +661,17 @@ fn poll_compositor_settings() -> bool {
         KEYBOARD_JP.store(is_jp, core::sync::atomic::Ordering::Relaxed);
     }
 
+    if let Some(mode) = settings.get(nexus_config::key::IME_MODE) {
+        let script = match mode {
+            "Hiragana" => 1,
+            "Katakana" => 2,
+            _ => 0,
+        };
+        if INPUT_SCRIPT.swap(script, core::sync::atomic::Ordering::Relaxed) != script {
+            changed = true;
+        }
+    }
+
     changed
 }
 
@@ -667,6 +684,15 @@ fn tell_language(channel: Handle) {
     let mut forward = [0u8; desk::LANGUAGE.len() + 4];
     forward[..desk::LANGUAGE.len()].copy_from_slice(desk::LANGUAGE);
     forward[desk::LANGUAGE.len()..].copy_from_slice(&index.to_le_bytes());
+    nexus_user::send(channel, &forward, &[]).ok();
+}
+
+/// Tell the desktop which input script is active, so its strip can show it.
+fn tell_script(channel: Handle) {
+    let script = INPUT_SCRIPT.load(core::sync::atomic::Ordering::Relaxed) as u8;
+    let mut forward = [0u8; 4];
+    forward[..3].copy_from_slice(b"inp");
+    forward[3] = script;
     nexus_user::send(channel, &forward, &[]).ok();
 }
 
@@ -1354,6 +1380,10 @@ extern "C" fn main() -> ! {
         BACKGROUND,
     );
 
+    // The boot load screen: the machine's name and how far bring-up has got,
+    // before the setup wizard or the lock screen takes the screen.
+    draw_boot(&screen, "starting", 0, 3);
+
     // A machine nobody has set up gets one window and one program, filling the
     // rectangle this owns. Nothing else is started until it has finished: there
     // is no desktop to put anything on until somebody has said what language it
@@ -1363,6 +1393,10 @@ extern "C" fn main() -> ! {
     } else {
         run_login(&screen);
     }
+
+    // The wizard or the lock screen is done: the desktop's windows and its
+    // strip are starting, and they will replace this screen in a moment.
+    draw_boot(&screen, "services", 1, 3);
 
     // Two tiles side by side, with a gap around and between them. Laid out
     // before any client exists, because a client is told the size of its
@@ -1424,6 +1458,7 @@ extern "C" fn main() -> ! {
     );
     if let Some(shell) = &shell {
         tell_language(shell.channel);
+        tell_script(shell.channel);
     }
     let mut shell = match shell {
         Some(shell) => Some(shell),
@@ -1432,6 +1467,10 @@ extern "C" fn main() -> ! {
             finish();
         }
     };
+
+    // The desktop's own programs are up; the boot screen's last stage before
+    // serve() takes over and paints the first real frame.
+    draw_boot(&screen, "desktop", 2, 3);
 
     serve(&screen, &mut tiles, &mut shell, &mut wallpaper);
     finish()
@@ -1667,6 +1706,57 @@ enum Note {
     NoPassword,
     /// The greeting at boot, which continues on its own.
     Welcome,
+}
+
+/// The boot load screen: the machine's name and which stage of bring-up has
+/// finished, with a bar that fills as each stage does. Drawn straight into the
+/// framebuffer like the lock screen, before the desktop or the setup wizard
+/// exists, so the screen never shows the kernel's leftover pixels.
+fn draw_boot(screen: &Screen, stage: &str, done: usize, total: usize) {
+    use nexus_ui::{Colour, Rect};
+    clip::set(everything(screen));
+    fill(screen, screen.x, screen.y, screen.width, screen.height, BACKGROUND);
+    let (width, height) = (screen.width, screen.height);
+    let base = screen.at + ((screen.y as usize * screen.stride as usize) + screen.x as usize) * 4;
+    // SAFETY: the framebuffer is mapped writable, and this rectangle is the
+    // one the kernel handed over, at the stride it said.
+    let mut canvas = unsafe { nexus_ui::Canvas::strided(base, width, height, screen.stride) };
+    let look = nexus_look::Look::default();
+    canvas.gradient(
+        canvas.bounds(),
+        Colour(look.top.packed()),
+        Colour(look.bottom.packed()),
+    );
+    canvas.set_layer(true);
+    canvas.set_text_style(nexus_ui::font::Face::Smooth, true);
+
+    let title = "NexusOS";
+    let title_width = nexus_ui::measure(title);
+    canvas.text(
+        width.saturating_sub(title_width) / 2,
+        height * 2 / 5,
+        title,
+        Colour(0x00ff_ffff),
+    );
+
+    let stage_width = nexus_ui::measure(stage);
+    canvas.text(
+        width.saturating_sub(stage_width) / 2,
+        height * 3 / 5,
+        stage,
+        Colour(0x00dc_e0f4),
+    );
+
+    // The progress bar: `done` of `total` stages, centred low on the screen.
+    let bar_w = width / 2;
+    let bar_x = width.saturating_sub(bar_w) / 2;
+    let bar_y = height * 7 / 10;
+    let bar_h = 8;
+    canvas.fill(Rect::new(bar_x, bar_y, bar_w, bar_h), Colour(0x80ff_ffff));
+    let filled = ((bar_w as u64).saturating_mul(done as u64).saturating_div(total as u64)) as u32;
+    canvas.fill(Rect::new(bar_x, bar_y, filled, bar_h), Colour(0x00ff_ffff));
+
+    flush(screen, everything(screen));
 }
 
 /// The lock screen and the boot greeting: the time, large, over the desktop's
@@ -2830,6 +2920,9 @@ fn serve(
 
         if poll_compositor_settings() {
             pending = pending.union(everything(screen));
+            if let Some(shell) = shell.as_mut() {
+                tell_script(shell.channel);
+            }
         }
 
         for key in &keys[..count] {
