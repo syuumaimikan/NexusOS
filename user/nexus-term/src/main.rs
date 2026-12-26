@@ -186,8 +186,8 @@ struct Terminal {
     style: (nexus_ui::font::Face, bool),
     /// Active interactive REPL if running one.
     repl_lang: Option<ReplLanguage>,
-    /// Environment variables for Python REPL.
-    py_vars: alloc::collections::BTreeMap<String, String>,
+    /// Lines typed into the Python REPL while a block is still open.
+    py_buffer: String,
     /// Terminal clipboard content for copy/paste.
     clipboard: String,
 }
@@ -259,7 +259,7 @@ extern "C" fn main() -> ! {
         choosing: None,
         style: (nexus_ui::font::Face::Crisp, false),
         repl_lang: None,
-        py_vars: alloc::collections::BTreeMap::new(),
+        py_buffer: String::new(),
         clipboard: String::new(),
     };
     terminal.style = terminal.read_style();
@@ -333,6 +333,8 @@ const BUILT_IN: &[&str] = &[
     "bench",
     "ps",
     "play",
+    "py",
+    "python",
     "music",
     "paint",
     "archive",
@@ -2348,14 +2350,38 @@ impl Terminal {
     }
 
     /// Obey one line in interactive Python REPL mode.
+    ///
+    /// A header line (`if x:`) opens a block: the lines that follow are kept
+    /// until a blank line runs the whole block at once. An ordinary line runs
+    /// at once, so `print(1 + 1)` needs no extra blank line.
     fn obey_python(&mut self, line: &str) {
         let trimmed = line.trim();
         if trimmed == "quit()" || trimmed == "exit()" || trimmed == "quit" || trimmed == "exit" {
             self.repl_lang = None;
+            self.py_buffer.clear();
             self.plain("Exited Python.");
             return;
         }
-        self.exec_python(line);
+        // A blank line finishes a multi-line block.
+        if trimmed.is_empty() {
+            if !self.py_buffer.is_empty() {
+                let code = core::mem::take(&mut self.py_buffer);
+                self.exec_python(&code);
+            }
+            return;
+        }
+        let was_collecting = !self.py_buffer.is_empty();
+        self.py_buffer.push_str(line);
+        self.py_buffer.push('\n');
+        if was_collecting {
+            return;
+        }
+        // A header line waits for its block; anything else runs at once.
+        if trimmed.ends_with(':') {
+            return;
+        }
+        let code = core::mem::take(&mut self.py_buffer);
+        self.exec_python(&code);
     }
 
     /// `python` / `py`: Run a Python file or enter interactive REPL.
@@ -2386,28 +2412,15 @@ impl Terminal {
         self.exec_python(&code);
     }
 
-    /// Execute Python source code.
+    /// Execute Python source code, showing whatever it prints.
     fn exec_python(&mut self, code: &str) {
-        for raw_line in code.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+        match nexus_python::run(code) {
+            Ok(lines) => {
+                for line in lines {
+                    self.plain(&line);
+                }
             }
-            if let Some(rest) = line
-                .strip_prefix("print(")
-                .and_then(|s| s.strip_suffix(')'))
-            {
-                let out = parse_print_args(rest, &self.py_vars);
-                self.plain(&out);
-            } else if let Some((var, val)) = line.split_once('=') {
-                let var_name = var.trim().to_string();
-                let evaluated = evaluate_py_value(val.trim(), &self.py_vars);
-                self.py_vars.insert(var_name, evaluated);
-            } else if let Some(n) = evaluate_math_expr(line, &self.py_vars) {
-                self.plain(&format!("{n}"));
-            } else {
-                self.plain(&format!("py: executed {line}"));
-            }
+            Err(trouble) => self.trouble(&alloc::format!("py: {trouble}")),
         }
     }
 
@@ -3978,75 +3991,6 @@ fn write_text(directory: Handle, name: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn evaluate_math_expr(
-    expr: &str,
-    vars: &alloc::collections::BTreeMap<String, String>,
-) -> Option<i64> {
-    let expr = expr.trim();
-    if let Ok(n) = expr.parse::<i64>() {
-        return Some(n);
-    }
-    if let Some(val) = vars.get(expr) {
-        if let Ok(n) = val.parse::<i64>() {
-            return Some(n);
-        }
-    }
-    let chars: Vec<char> = expr.chars().collect();
-    let mut depth = 0;
-    for (i, &c) in chars.iter().enumerate().rev() {
-        if c == ')' {
-            depth += 1;
-        } else if c == '(' {
-            depth -= 1;
-        } else if depth == 0 && (c == '+' || c == '-') && i > 0 {
-            let left_s = expr[..i].trim();
-            let right_s = expr[i + 1..].trim();
-            let left = evaluate_math_expr(left_s, vars)?;
-            let right = evaluate_math_expr(right_s, vars)?;
-            return if c == '+' {
-                Some(left + right)
-            } else {
-                Some(left - right)
-            };
-        }
-    }
-    depth = 0;
-    for (i, &c) in chars.iter().enumerate().rev() {
-        if c == ')' {
-            depth += 1;
-        } else if c == '(' {
-            depth -= 1;
-        } else if depth == 0 && (c == '*' || c == '/' || c == '%') && i > 0 {
-            let left_s = expr[..i].trim();
-            let right_s = expr[i + 1..].trim();
-            let left = evaluate_math_expr(left_s, vars)?;
-            let right = evaluate_math_expr(right_s, vars)?;
-            return match c {
-                '*' => Some(left * right),
-                '/' => {
-                    if right != 0 {
-                        Some(left / right)
-                    } else {
-                        None
-                    }
-                }
-                '%' => {
-                    if right != 0 {
-                        Some(left % right)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-        }
-    }
-    if expr.starts_with('(') && expr.ends_with(')') && expr.len() >= 2 {
-        return evaluate_math_expr(&expr[1..expr.len() - 1], vars);
-    }
-    None
-}
-
 fn evaluate_py_value(val: &str, vars: &alloc::collections::BTreeMap<String, String>) -> String {
     let val = val.trim();
     if ((val.starts_with('"') && val.ends_with('"'))
@@ -4055,42 +3999,13 @@ fn evaluate_py_value(val: &str, vars: &alloc::collections::BTreeMap<String, Stri
     {
         return String::from(&val[1..val.len() - 1]);
     }
-    if let Some(n) = evaluate_math_expr(val, vars) {
+    if let Some(n) = evaluate_math(val) {
         return format!("{n}");
     }
     if let Some(v) = vars.get(val) {
         return v.clone();
     }
     val.to_string()
-}
-
-fn parse_print_args(inner: &str, vars: &alloc::collections::BTreeMap<String, String>) -> String {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut in_quote = false;
-    let mut quote_char = '"';
-    for c in inner.chars() {
-        if in_quote {
-            if c == quote_char {
-                in_quote = false;
-            }
-            current.push(c);
-        } else if c == '"' || c == '\'' {
-            in_quote = true;
-            quote_char = c;
-            current.push(c);
-        } else if c == ',' {
-            let trimmed = current.trim();
-            parts.push(evaluate_py_value(trimmed, vars));
-            current.clear();
-        } else {
-            current.push(c);
-        }
-    }
-    if !current.trim().is_empty() {
-        parts.push(evaluate_py_value(current.trim(), vars));
-    }
-    parts.join(" ")
 }
 
 fn format_c_printf(args: &str, vars: &alloc::collections::BTreeMap<String, String>) -> String {

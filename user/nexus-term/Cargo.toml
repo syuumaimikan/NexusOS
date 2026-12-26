@@ -23,5 +23,6 @@ nexus-look = { path = "../../shared/nexus-look" }
 nexus-ime = { path = "../../shared/nexus-ime" }
 nexus-machine = { path = "../../shared/nexus-machine" }
 nexus-netclient = { path = "../../shared/nexus-netclient" }
+nexus-python = { path = "../../shared/nexus-python" }
 nexus-dns = { path = "../../shared/nexus-dns" }
 nexus-abi = { path = "../../shared/nexus-abi" }

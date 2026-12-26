@@ -17,6 +17,7 @@ members = [
     "shared/nexus-config",
     "shared/nexus-update",
     "shared/nexus-netclient",
+    "shared/nexus-python",
     "shared/nexus-shellwords",
     "shared/nexus-utf8",
     "shared/nexus-archive",

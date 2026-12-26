@@ -57,7 +57,7 @@ user = """\
     -p nexus-text -p nexus-nex -p nexus-unpack -p nexus-solid -p nexus-netool \
     -p nexus-assist -p nexus-ai -p nexus-idle -p nexus-game -p nexus-steam -p nexus-taskmgr \
     -p nexus-calc -p nexus-cube -p nexus-devmgr -p nexus-music -p nexus-paint \
-    -p nexus-archiver --target targets/x86_64-nexus-user.json \
+    -p nexus-archiver -p nexus-python --target targets/x86_64-nexus-user.json \
     -Zbuild-std=core,compiler_builtins,alloc -Zbuild-std-features=compiler-builtins-mem"""
 
 [target.x86_64-nexus-user]

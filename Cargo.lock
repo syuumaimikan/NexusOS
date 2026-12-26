@@ -449,6 +449,10 @@ name = "nexus-probe"
 version = "0.1.0"
 
 [[package]]
+name = "nexus-python"
+version = "0.1.0"
+
+[[package]]
 name = "nexus-render3d"
 version = "0.1.0"
 
@@ -563,6 +567,7 @@ dependencies = [
  "nexus-look",
  "nexus-machine",
  "nexus-netclient",
+ "nexus-python",
  "nexus-shellwords",
  "nexus-time",
  "nexus-ui",
